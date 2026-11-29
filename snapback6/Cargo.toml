@@ -1,3 +1,10 @@
 [workspace]
-members = ["crates/model"]
+members = ["crates/model", "crates/core", "crates/stub", "crates/road"]
 resolver = "3"
+
+[workspace.dependencies]
+exact-collection = { path = "../../exact3-wt-road1/store/collection" }
+exact-collection-api = { path = "../../exact3-wt-road1/store/collection-api" }
+exact-store-api = { path = "../../exact3-wt-road1/store/api" }
+exact-store-sqlite = { path = "../../exact3-wt-road1/store/sqlite" }
+exact-store-file-host = { path = "../../exact3-wt-road1/store/file-host" }
