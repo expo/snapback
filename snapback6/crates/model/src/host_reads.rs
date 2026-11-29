@@ -203,13 +203,23 @@ fn with_one_confirmed_message(mut core: World) -> World {
     selected(&mut core, "save the message", |e| {
         matches!(e, Act(Mutation::Send(Part::A, _), Known))
     });
-    selected(&mut core, "offer the message", |e| matches!(e, Offer(_)));
-    selected(&mut core, "server decides the message", |e| {
-        matches!(e, DeliverSubmission(..))
-    });
-    selected(&mut core, "receive the reply", |e| {
-        matches!(e, DeliverReply(_, _, Known))
-    });
+    if core.server.form() == Some(Form::O2) {
+        selected(&mut core, "offer the run", |e| matches!(e, OfferRun(1)));
+        selected(&mut core, "server decides the run", |e| {
+            matches!(e, DeliverRun(..))
+        });
+        selected(&mut core, "install the run response", |e| {
+            matches!(e, DeliverRunReply(_, Known))
+        });
+    } else {
+        selected(&mut core, "offer the message", |e| matches!(e, Offer(_)));
+        selected(&mut core, "server decides the message", |e| {
+            matches!(e, DeliverSubmission(..))
+        });
+        selected(&mut core, "receive the reply", |e| {
+            matches!(e, DeliverReply(_, _, Known))
+        });
+    }
     selected(&mut core, "capture both partitions", |e| {
         matches!(e, SendSync(Scope::Both, false))
     });

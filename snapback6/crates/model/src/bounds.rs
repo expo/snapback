@@ -157,7 +157,20 @@ fn weak_cases() -> [RecoveryCase; 3] {
 pub(crate) fn form_recovery(form: Form) {
     for (depth, _, invariant, allow) in weak_cases() {
         let world = World::new_form(form, Defect::None).with_recovery(Recovery::MayVanish);
-        let result = search::bounded_where(world, depth, 220_000, allow);
+        let result = search::bounded_where(world, depth, 220_000, |event| {
+            allow(event)
+                || form == Form::O2
+                    && invariant == "Invariant 10"
+                    && matches!(
+                        event,
+                        Event::OfferRun(1)
+                            | Event::DeliverRun(..)
+                            | Event::DeliverRunReply(
+                                _,
+                                Commit::Known | Commit::UnknownPresent | Commit::UnknownAbsent
+                            )
+                    )
+        });
         assert!(result.complete);
         if let Some(failure) = result.search.failure {
             panic!("{form:?} weak host {invariant}\n{failure}");

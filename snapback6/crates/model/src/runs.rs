@@ -58,7 +58,9 @@ pub(crate) fn seed(defect: Defect) {
         | Defect::LateMembership
         | Defect::LaterRun
         | Defect::RestoreReservation
-        | Defect::ApplyWrongJoinBase => unreachable!(),
+        | Defect::ApplyWrongJoinBase
+        | Defect::RetirePredictedOnly
+        | Defect::ReleaseUncertifiedAbandon => unreachable!(),
     };
     let run = search::explore_where(
         World::new_partitioned(defect, Restore::KeepDecisions),

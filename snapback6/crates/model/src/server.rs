@@ -56,6 +56,7 @@ pub(crate) struct Response {
     pub(crate) cut: Cut,
     pub(crate) images: [Option<Rows>; 2],
     pub(crate) refusals: Vec<Decision>,
+    pub(crate) written: Vec<(Number, [bool; 2])>,
     pub(crate) membership: [Option<Arc<Membership>>; 2],
     pub(crate) joins: [Option<JoinReady>; 2],
     pub(crate) tails: [Option<JoinTail>; 2],
@@ -183,6 +184,14 @@ impl Server {
             .collect()
     }
 
+    pub(crate) fn write_evidence(&self) -> Vec<(Number, [bool; 2])> {
+        self.live
+            .ledger
+            .as_ref()
+            .filter(|ledger| ledger.form == Form::O2)
+            .map_or_else(Vec::new, Ledger::write_evidence)
+    }
+
     pub(crate) fn ack(&self) -> Number {
         self.live.ack
     }
@@ -192,6 +201,13 @@ impl Server {
             .ledger
             .as_ref()
             .map_or(self.live.outcomes.len(), Ledger::retain_count)
+    }
+
+    pub(crate) fn retains_outcome(&self, id: WriteId) -> bool {
+        self.live
+            .ledger
+            .as_ref()
+            .is_some_and(|ledger| ledger.retained(id).is_some())
     }
 
     pub(crate) fn retained_decision(&self, number: Number) -> Option<Decision> {
@@ -267,17 +283,18 @@ impl Server {
         } else {
             self.checkpoint();
             let live = Arc::make_mut(&mut self.live);
-            let outcome = if action.pinned.generation != self.generation {
-                Outcome::Refused
+            let (outcome, written) = if action.pinned.generation != self.generation {
+                (Outcome::Refused, [false; 2])
             } else {
                 let evaluation = evaluate(&live.rows, action);
                 *self.evaluations.entry(action.id).or_default() += 1;
                 evaluation.apply(&mut live.rows, action.mutation.target(), [true; 2]);
-                if evaluation.refused {
+                let outcome = if evaluation.refused {
                     Outcome::Refused
                 } else {
                     Outcome::Accepted
-                }
+                };
+                (outcome, evaluation.written(action.mutation.target()))
             };
 
             if outcome == Outcome::Accepted {
@@ -290,6 +307,7 @@ impl Server {
                 digest: submission.digest,
                 outcome,
                 sequence: live.head,
+                written,
             };
             live.outcomes.insert(action.number, decision);
             Answer::Outcome(decision)
@@ -405,17 +423,18 @@ impl Server {
         }
         self.checkpoint();
         let live = Arc::make_mut(&mut self.live);
-        let outcome = if action.pinned.generation != self.generation {
-            Outcome::Refused
+        let (outcome, written) = if action.pinned.generation != self.generation {
+            (Outcome::Refused, [false; 2])
         } else {
             *self.evaluations.entry(action.id).or_default() += 1;
             let evaluated = evaluate(&live.rows, action);
             evaluated.apply(&mut live.rows, action.mutation.target(), [true; 2]);
-            if evaluated.refused {
+            let outcome = if evaluated.refused {
                 Outcome::Refused
             } else {
                 Outcome::Accepted
-            }
+            };
+            (outcome, evaluated.written(action.mutation.target()))
         };
         if outcome == Outcome::Accepted {
             *live.effects.entry(action.id).or_default() += 1;
@@ -431,6 +450,7 @@ impl Server {
             digest: submission.digest,
             outcome,
             sequence: live.head,
+            written,
         };
         let ledger = live.ledger.as_mut().unwrap();
         ledger.decide(decision);
@@ -485,6 +505,7 @@ impl Server {
             cut,
             images,
             refusals: self.refusal_evidence(),
+            written: self.write_evidence(),
             membership: Part::BOTH.map(|part| {
                 scope
                     .parts()
@@ -553,6 +574,7 @@ impl Server {
                 // path stages its rows in bounded steps before publishing behind.
                 let mut pinned = Segment::new(segment.image, segment.refusals, None);
                 pinned.membership = segment.membership;
+                pinned.written.clone_from(&response.written);
                 response.segments[index] = Some((base, pinned));
             }
         }

@@ -1,3 +1,6 @@
+mod event_display;
+mod requests;
+
 use crate::client::{Disk, JoinRule, RowWrite, Segment};
 use crate::data::*;
 use crate::oracle::{History, Observation, ReadAt};
@@ -6,7 +9,6 @@ use crate::search::Model;
 use crate::server::{Answer, JoinReady, Reply, Response, Restore, RunReply, Server, Submission};
 use crate::store::{Commit, Durability, Recovery, Store};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::{self, Display};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -70,8 +72,9 @@ pub(crate) struct World {
     pub(crate) responses: Vec<Arc<Captured>>,
     pub(crate) held_sync: Option<Arc<Captured>>,
     pending_limit: usize,
+    sync_budget: usize,
     next_action: WriteId,
-    unresolved_action: Option<Action>,
+    unresolved_action: Option<(Action, [bool; 2])>,
     pub(crate) app_accepted: BTreeSet<WriteId>,
     pub(crate) app_not_saved: Option<(WriteId, Commit)>,
     pub(crate) app_refused: BTreeSet<WriteId>,
@@ -85,6 +88,7 @@ pub(crate) struct World {
     pub(crate) allocated_through: VersionId,
     pub(crate) duplicate_version: Option<VersionId>,
     unexposed_versions: Vec<(Part, VersionId)>,
+    unknown_abandons: [Option<VersionId>; 2],
     deferred_membership: Option<Arc<Captured>>,
 }
 
@@ -212,6 +216,7 @@ impl World {
             responses: vec![],
             held_sync: None,
             pending_limit: Self::PENDING,
+            sync_budget: Disk::SYNC_KEYS,
             next_action: 1,
             unresolved_action: None,
             app_accepted: BTreeSet::new(),
@@ -227,6 +232,7 @@ impl World {
             allocated_through: 2,
             duplicate_version: None,
             unexposed_versions: vec![],
+            unknown_abandons: [None; 2],
             deferred_membership: None,
         }
     }
@@ -259,6 +265,11 @@ impl World {
 
     pub(crate) fn with_pending_limit(mut self, limit: usize) -> Self {
         self.pending_limit = limit;
+        self
+    }
+
+    pub(crate) fn with_sync_budget(mut self, budget: usize) -> Self {
+        self.sync_budget = budget;
         self
     }
 
@@ -351,14 +362,30 @@ impl World {
             },
         };
         let mut disk = self.disk().clone();
+        let predicted = if disk.form() == Some(Form::O2) {
+            self.history.admission_prediction(
+                action,
+                self.observed.current(),
+                disk.validation_cursor,
+            )
+        } else {
+            [false; 2]
+        };
         disk.admit(action, self.defect);
         self.app_not_saved = None;
         match self.commit(disk, Durability::Strict, result) {
-            Commit::Known => {
-                self.history.saved.insert(id, action);
+            Commit::Known => self.record_saved(action, predicted),
+            Commit::UnknownPresent | Commit::UnknownAbsent => {
+                self.unresolved_action = Some((action, predicted));
             }
-            Commit::UnknownPresent | Commit::UnknownAbsent => self.unresolved_action = Some(action),
             Commit::Busy | Commit::Full => self.app_not_saved = Some((id, result)),
+        }
+    }
+
+    fn record_saved(&mut self, action: Action, predicted: [bool; 2]) {
+        self.history.saved.insert(action.id, action);
+        if self.server.form() == Some(Form::O2) {
+            self.history.admission_writes.insert(action.id, predicted);
         }
     }
 
@@ -383,18 +410,29 @@ impl World {
         response
             .refusals
             .retain(|decision| self.disk().same_submission(*decision, self.defect));
-        let oversized = self.disk().stage_oversized(&response);
+        if let Some(run_reply) = &captured.run_reply {
+            for reply in &run_reply.replies {
+                if let Answer::GenerationMismatch(original) = reply.answer
+                    && self.disk().same_submission(original, self.defect)
+                {
+                    self.app_generation_mismatches
+                        .insert(original.action.id, original);
+                }
+            }
+        }
+        let mut disk = self.disk().clone();
+        if let Some(run_reply) = &captured.run_reply {
+            disk.hear_run(run_reply, self.defect);
+        }
+        let oversized = disk.stage_oversized(&response);
         if oversized.contains(&true) {
             let builds = Part::BOTH
                 .into_iter()
                 .filter(|part| oversized[part.index()])
                 .map(|part| (part, Self::response_segment(&response, part), read));
-            self.allocate(builds, result);
+            disk.learn_writes(&response.written);
+            self.allocate_from(disk, builds, result);
             return;
-        }
-        let mut disk = self.disk().clone();
-        if let Some(run_reply) = &captured.run_reply {
-            disk.hear_run(run_reply, self.defect);
         }
         let installed = disk.install(&response, self.defect);
         if self.defect == Defect::LateMembership
@@ -550,6 +588,7 @@ impl World {
             segment.companion = Some(self.server.truth()[part.other().index()].clone());
         }
         segment.membership = Part::BOTH.map(|part| self.server.membership(part));
+        segment.written = self.server.write_evidence();
         self.allocate([(part, segment, self.history.last())], result);
     }
 
@@ -569,6 +608,7 @@ impl World {
         let mut segment = Segment::new(image, response.refusals.clone(), None);
         segment.companion = response.images[part.other().index()].clone();
         segment.membership.clone_from(&response.membership);
+        segment.written.clone_from(&response.written);
         segment
     }
 
@@ -593,7 +633,15 @@ impl World {
         builds: impl IntoIterator<Item = (Part, Segment, ReadAt)>,
         result: Commit,
     ) {
-        let mut disk = self.disk().clone();
+        self.allocate_from(self.disk().clone(), builds, result);
+    }
+
+    fn allocate_from(
+        &mut self,
+        mut disk: Disk,
+        builds: impl IntoIterator<Item = (Part, Segment, ReadAt)>,
+        result: Commit,
+    ) {
         let builds: Vec<_> = builds
             .into_iter()
             .map(|(part, segment, read)| {
@@ -647,6 +695,7 @@ impl World {
             Some(&pin.base.image.rows),
         );
         segment.membership = Part::BOTH.map(|part| self.server.membership(part));
+        segment.written = self.server.write_evidence();
         let mut disk = self.disk().clone();
         disk.start_tail(part, segment.image.cut);
         let (durability, peer_writes) = if disk.shared.is_some() && disk.join_rule.reserves() {
@@ -736,25 +785,36 @@ impl World {
         self.awaiting_certification = self.store.requires_open_certification()
             && self.defect != Defect::ReportBeforeCertification;
         if !self.awaiting_certification {
-            self.report_open_discoveries();
+            self.finish_open();
         }
     }
 
     // @ref LLP 3000.043#14-open-questions — a readable unknown strict batch can still disappear.
     fn finish_open(&mut self) {
         self.awaiting_certification = false;
+        for (index, abandoned) in std::mem::take(&mut self.unknown_abandons)
+            .into_iter()
+            .enumerate()
+        {
+            if let Some(version) = abandoned
+                && self.store.durable().attempts[index]
+                    .is_none_or(|attempt| attempt.version != version)
+            {
+                self.pins[index] = None;
+            }
+        }
         self.report_open_discoveries();
     }
 
     fn report_open_discoveries(&mut self) {
-        if let Some(action) = self.unresolved_action.take()
+        if let Some((action, predicted)) = self.unresolved_action.take()
             && self
                 .disk()
                 .intents
                 .get(&action.number)
                 .is_some_and(|intent| intent.action.id == action.id)
         {
-            self.history.saved.insert(action.id, action);
+            self.record_saved(action, predicted);
         }
         self.app_refused.extend(
             self.store
@@ -822,138 +882,6 @@ impl World {
             }
             self.replies.push(reply);
         }
-    }
-
-    pub(crate) fn arrived_response(&self, event: &Event) -> Option<&Captured> {
-        match *event {
-            Event::DeliverSync(index, ..) => Some(&self.responses[index]),
-            Event::DeliverRunReply(index, ..) => Some(&self.run_replies[index]),
-            Event::DeliverHeld(..) => self.held_sync.as_deref(),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn run_now(&mut self, run: &[Submission]) -> RunReply {
-        self.server
-            .submit_run(run, self.defect, |server, decision| {
-                self.history.record(server, Some(decision));
-            })
-    }
-
-    fn run_events(&self, events: &mut Vec<Event>) {
-        for index in 0..self.runs.len() {
-            if self.run_replies.len() < Self::IN_FLIGHT {
-                events.push(Event::DeliverRun(index));
-            }
-            events.push(Event::LoseRun(index));
-            if self.runs.len() < Self::IN_FLIGHT {
-                events.push(Event::DuplicateRun(index));
-            }
-        }
-        for (index, reply) in self.run_replies.iter().enumerate() {
-            if self.open && !self.awaiting_certification && self.disk().join.is_none() {
-                if !reply.response.refusals.is_empty()
-                    || reply.response.segments.iter().any(Option::is_some)
-                {
-                    events.extend(Commit::ALL.map(|result| Event::DeliverRunReply(index, result)));
-                } else {
-                    events.push(Event::DeliverRunReply(index, Commit::Known));
-                }
-            }
-            events.push(Event::LoseRunReply(index));
-        }
-        if self.open
-            && !self.awaiting_certification
-            && self.disk().has_epoch()
-            && self.runs.len() < Self::IN_FLIGHT
-        {
-            for limit in 1..=Self::PENDING {
-                let request = self.make_request(self.run_scope(), false, Disk::SYNC_KEYS, limit);
-                if request.run.len() == limit && !self.runs.contains(&request) {
-                    events.push(Event::OfferRun(limit));
-                }
-            }
-        }
-    }
-
-    fn run_scope(&self) -> Scope {
-        self.disk().attached_scope().unwrap_or(Scope::Both)
-    }
-
-    fn make_request(&self, scope: Scope, lag: bool, budget: usize, limit: usize) -> Request {
-        let durable = self.store.durable();
-        let run = if self.server.form() == Some(Form::O2) && self.disk().has_epoch() {
-            self.disk().run(limit, self.defect)
-        } else {
-            vec![]
-        };
-        Request {
-            run,
-            scope,
-            lag,
-            epoch: durable.epoch,
-            ack: durable.ack(self.defect),
-            exact: durable.exact_acks(self.defect),
-            ready: Part::BOTH.map(|part| durable.join_ready(part)),
-            bases: Part::BOTH.map(|part| durable.join_base(part)),
-            peer_rows: Part::BOTH.map(|part| {
-                (self.disk().join_rule == JoinRule::AttachTail
-                    && scope.parts().contains(&part)
-                    && !durable.behind()[part.index()])
-                .then(|| durable.active(part).rows.clone())
-            }),
-            peer_reads: Part::BOTH.map(|part| {
-                (self.disk().join_rule == JoinRule::AttachTail
-                    && scope.parts().contains(&part)
-                    && !durable.behind()[part.index()])
-                .then(|| self.observed.durable().images[part.index()])
-            }),
-            budget,
-        }
-    }
-
-    fn receive_request(&mut self, request: &Request) -> Captured {
-        let run_reply = (self.server.form() == Some(Form::O2)).then(|| self.run_now(&request.run));
-        self.expose_current_cut();
-        self.server.acknowledge_exact(request.epoch, &request.exact);
-        let mut response = self
-            .server
-            .sync(request.scope, request.epoch, request.ack, request.lag);
-        self.server.announce_joins(&mut response, request.ready);
-        if self.disk().join_rule == JoinRule::AttachTail {
-            let peer_keys: usize = Part::BOTH
-                .into_iter()
-                .filter_map(|p| {
-                    request.peer_rows[p.index()]
-                        .as_ref()
-                        .map(|base| base.changed_keys(&self.server.truth()[p.index()]))
-                })
-                .sum();
-            self.server.carry_join_tails(
-                &mut response,
-                request.bases,
-                request.budget.saturating_sub(peer_keys),
-            );
-        }
-        if self.restore == Restore::KeepExposed
-            && request.epoch == response.cut.incarnation
-            && request.ack <= self.history.at(self.history.last()).decided
-        {
-            self.history.acknowledged = self.history.acknowledged.max(request.ack);
-        }
-        Captured {
-            response,
-            read: self.history.last(),
-            run_reply,
-            request_bases: request.bases,
-            peer_reads: request.peer_reads,
-            budget: request.budget,
-        }
-    }
-
-    pub(crate) fn capture_sync(&mut self, scope: Scope, lag: bool, budget: usize) -> Captured {
-        let request = self.make_request(scope, lag, budget, Self::PENDING);
-        self.receive_request(&request)
     }
 
     fn network_events(&self, events: &mut Vec<Event>) {
@@ -1279,7 +1207,7 @@ impl Model for World {
             Event::Act(mutation, result) => self.apply_action(mutation, result),
             Event::Offer(packet) => self.submissions.push(packet),
             Event::OfferRun(limit) => {
-                let request = self.make_request(self.run_scope(), false, Disk::SYNC_KEYS, limit);
+                let request = self.make_request(self.run_scope(), false, self.sync_budget, limit);
                 self.runs.push(request);
             }
             Event::DeliverRun(index) => {
@@ -1308,7 +1236,7 @@ impl Model for World {
                 self.replies.remove(index);
             }
             Event::SendSync(scope, lag) => {
-                let captured = self.capture_sync(scope, lag, Disk::SYNC_KEYS);
+                let captured = self.capture_sync(scope, lag, self.sync_budget);
                 self.responses.push(Arc::new(captured));
             }
             Event::DeliverSync(index, _, _, result) => {
@@ -1349,12 +1277,18 @@ impl Model for World {
             Event::Publish(part, _, _, result) => {
                 self.publish(self.capture_completion(part), result);
             }
-            Event::Abandon(part, _, result) => {
+            Event::Abandon(part, version, result) => {
                 let mut disk = self.disk().clone();
                 disk.abandon(part, self.defect);
                 self.commit(disk, Durability::Strict, result);
-                if result.written() {
-                    self.pins[part.index()] = None;
+                let index = part.index();
+                if result.unknown()
+                    && self.server.form() == Some(Form::O2)
+                    && self.defect != Defect::ReleaseUncertifiedAbandon
+                {
+                    self.unknown_abandons[index] = Some(version);
+                } else if result.written() {
+                    self.pins[index] = None;
                 }
             }
             Event::Reclaim(part, id, result) => {
@@ -1437,122 +1371,5 @@ impl Model for World {
             self.history.saved.keys().collect::<Vec<_>>(),
             self.app_refused,
         )
-    }
-}
-
-impl Display for Event {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
-            Self::Act(mutation, _) => write!(f, "Admit {mutation:?} (strict)")?,
-            Self::OfferRun(limit) => write!(f, "Offer a submission prefix of length {limit}")?,
-            Self::DeliverRun(index) => write!(f, "Deliver submission run {}", index + 1)?,
-            Self::LoseRun(index) => write!(f, "Lose submission run {}", index + 1)?,
-            Self::DuplicateRun(index) => write!(f, "Duplicate submission run {}", index + 1)?,
-            Self::DeliverRunReply(index, _) => {
-                write!(f, "Install reply to submission run {}", index + 1)?
-            }
-            Self::LoseRunReply(index) => write!(f, "Lose reply to submission run {}", index + 1)?,
-            Self::Offer(packet) => write!(
-                f,
-                "Offer #{} id={} at incarnation {}",
-                packet.action.number, packet.action.id, packet.incarnation
-            )?,
-            Self::DeliverSubmission(slot, number) => {
-                write!(f, "Deliver submission #{number} (slot {slot})")?
-            }
-            Self::DecideWithoutReply(slot, number) => write!(
-                f,
-                "Decide submission #{number} without sending a reply (slot {slot})"
-            )?,
-            Self::LoseSubmission(slot, number) => {
-                write!(f, "Lose submission #{number} (slot {slot})")?
-            }
-            Self::DeliverReply(slot, reply, _) => {
-                write!(
-                    f,
-                    "Deliver reply #{} (slot {slot}, incarnation {}): ",
-                    reply.number, reply.incarnation
-                )?;
-                match reply.answer {
-                    Answer::Outcome(decision) => write!(f, "{:?}", decision.outcome)?,
-                    Answer::GenerationMismatch(original) => {
-                        write!(f, "{:?} with a generation mismatch", original.outcome)?
-                    }
-                    other => write!(f, "{other:?}")?,
-                }
-            }
-            Self::LoseReply(slot, number) => write!(f, "Lose reply #{number} (slot {slot})")?,
-            Self::SendSync(scope, lag) => write!(
-                f,
-                "Send sync for {scope:?}, {} watermark",
-                if lag { "lagged" } else { "head" }
-            )?,
-            Self::DeliverSync(slot, scope, cut, _) => write!(
-                f,
-                "Deliver sync for {scope:?} (slot {slot}, incarnation {}, head {}, watermark {}, decided_through {})",
-                cut.incarnation, cut.head, cut.watermark, cut.decided,
-            )?,
-            Self::DeliverHeld(scope, cut, _) => {
-                write!(f, "Install held sync for {scope:?} at head {}", cut.head)?
-            }
-            Self::LoseSync(slot, scope, cut) => write!(
-                f,
-                "Lose sync for {scope:?} (slot {slot}, head {})",
-                cut.head
-            )?,
-            Self::Revalidate(number, _) => write!(f, "Revalidate intent #{number} (relaxed)")?,
-            Self::Other(part) => write!(f, "Another user increments {part:?}")?,
-            Self::Start(part, _) => write!(f, "Start replacement of {part:?} (strict allocation)")?,
-            Self::StartPinned(slot, part, cut, _) => write!(
-                f,
-                "Start replacement of {part:?} from queued cut {} (slot {slot}, decided_through {})",
-                cut.head, cut.decided
-            )?,
-            Self::Step(part, id, cursor, _) => {
-                write!(f, "Stage {part:?} v{id} row step {cursor} (relaxed)")?
-            }
-            Self::StagePeer(part, id, cursor, _) => write!(
-                f,
-                "Stage join peer {part:?} v{id} row step {cursor} (relaxed)"
-            )?,
-            Self::Tail(part, _) => write!(f, "Pin changes since the base cut for {part:?}")?,
-            Self::Publish(part, id, cut, _) => write!(
-                f,
-                "Publish {part:?} v{id} at head {}, decided_through {} (strict)",
-                cut.head, cut.decided
-            )?,
-            Self::Abandon(part, id, _) => write!(f, "Abandon {part:?} v{id}")?,
-            Self::Reclaim(part, id, _) => write!(f, "Reclaim one part of {part:?} v{id}")?,
-            Self::Kill => write!(f, "Kill client, retaining all committed batches")?,
-            Self::PowerCut { keep, drop } => {
-                write!(f, "Power cut, keep {keep} and drop {drop} relaxed batches")?
-            }
-            Self::Restore => write!(f, "Restore server to its previous checkpoint")?,
-            Self::RestoreOlder(distance) => write!(f, "Restore server by {distance} checkpoints")?,
-            Self::Reopen => write!(f, "Reopen from the store")?,
-            Self::CertifyOpen(Certify::Maintenance) => {
-                write!(f, "Maintenance reports nothing owed")?
-            }
-            Self::CertifyOpen(Certify::StrictCommit) => {
-                write!(f, "Complete a strict commit after open")?
-            }
-            Self::Deploy => write!(f, "Deploy the next program generation")?,
-            Self::QueueCompletion(part, id) => write!(f, "Queue completion for {part:?} v{id}")?,
-            Self::DeliverCompletion(part, id) => {
-                write!(f, "Deliver queued completion for {part:?} v{id}")?
-            }
-            Self::ExpirePin(part, id) => {
-                write!(f, "Server expires the stream pin for {part:?} v{id}")?
-            }
-            Self::FinishUpload(id) => write!(f, "External upload for write id {id} completes")?,
-            Self::FinishMembership => write!(f, "Install membership in a second batch")?,
-        }
-        match self.outcome() {
-            Commit::Known => Ok(()),
-            Commit::UnknownPresent => write!(f, " [unknown commit, batch present]"),
-            Commit::UnknownAbsent => write!(f, " [unknown commit, batch absent]"),
-            Commit::Busy => write!(f, " [store busy, no batch written]"),
-            Commit::Full => write!(f, " [store full, no batch written]"),
-        }
     }
 }

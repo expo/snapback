@@ -255,6 +255,31 @@ pub(crate) fn reading() {
     }
 }
 
+pub(crate) fn ordered_repairs() {
+    probe(
+        Form::O2,
+        Alphabet::WeakPin,
+        Defect::ReleaseUncertifiedAbandon,
+        6,
+        220_000,
+    );
+    probe(Form::O2, Alphabet::WeakPin, Defect::None, 6, 1_350_000);
+    probe(Form::O2, Alphabet::Full, Defect::None, 5, 1_000_000);
+    probe(Form::O2, Alphabet::Join, Defect::None, 9, 450_000);
+    probe(
+        Form::O2,
+        Alphabet::OriginalSettledRead,
+        Defect::None,
+        8,
+        220_000,
+    );
+    host_reads::forms(Form::O2);
+    bounds::form_recovery(Form::O2);
+    stream::forms(Form::O2);
+    visibility::reading();
+    delta::reading();
+}
+
 pub(crate) fn core(form: Form) {
     probe(form, Alphabet::Full, Defect::None, 5, 1_800_000);
     probe(form, Alphabet::WeakPin, Defect::None, 6, 220_000);

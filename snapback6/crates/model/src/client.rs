@@ -10,6 +10,8 @@ pub(crate) struct Intent {
     pub(crate) action: Action,
     cached: Option<Evaluation>,
     receipt: Option<u32>,
+    predicted: [bool; 2],
+    written: Option<[bool; 2]>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -305,6 +307,16 @@ impl Disk {
     }
 
     pub(crate) fn ack(&self, defect: Defect) -> Number {
+        if self.form() == Some(Form::O2) {
+            let through = self
+                .matched_frontier
+                .filter(|(epoch, _)| *epoch == self.epoch)
+                .map_or(0, |(_, number)| number);
+            return self
+                .intents
+                .first_key_value()
+                .map_or(through, |(&first, _)| through.min(first - 1));
+        }
         if let Some(shared) = self.shared
             && defect != Defect::MinAck
         {
@@ -359,6 +371,13 @@ impl Disk {
                         || self.cut(part).incarnation == self.epoch
                             && self.covers(part, saved, defect)
                 }),
+                Form::O2 => {
+                    saved.action.number > self.ack(defect)
+                        && self.matched_frontier.is_some_and(|(epoch, through)| {
+                            epoch == self.epoch && saved.action.number <= through
+                        })
+                        && !self.intents.contains_key(&saved.action.number)
+                }
                 Form::H => {
                     saved.action.number > self.ack(defect)
                         && Part::BOTH.into_iter().any(|part| {
@@ -478,7 +497,12 @@ impl Disk {
                 .is_none_or(|evaluation| !evaluation.read.matches(&view))
             {
                 let cached = Self::evaluate_prediction(&view, intent.action, defect);
-                self.intents.get_mut(&number).unwrap().cached = Some(cached);
+                let current = self.intents.get_mut(&number).unwrap();
+                current.cached = Some(cached);
+                current.predicted = union(
+                    current.predicted,
+                    cached.written(intent.action.mutation.target()),
+                );
             }
         }
         self.validation_cursor = self
@@ -531,6 +555,11 @@ impl Disk {
                     action,
                     cached,
                     receipt: None,
+                    predicted: cached.map_or_else(
+                        || action.mutation.writes(),
+                        |evaluation| evaluation.written(action.mutation.target()),
+                    ),
+                    written: None,
                 },
             );
         }
@@ -568,6 +597,17 @@ impl Disk {
         }
     }
 
+    pub(crate) fn learn_writes(&mut self, evidence: &[(Number, [bool; 2])]) {
+        if self.form() == Some(Form::O2) {
+            for &(number, written) in evidence {
+                if let Some(intent) = self.intents.get_mut(&number) {
+                    intent.written = Some(written);
+                }
+            }
+            self.overlay_stamp = self.stamp();
+        }
+    }
+
     fn settle(&mut self, refusals: &[Decision], mut invalidates: bool, defect: Defect) {
         for decision in refusals {
             if !self.same_submission(*decision, defect) {
@@ -588,12 +628,21 @@ impl Disk {
                 .intents
                 .iter()
                 .filter_map(|(&number, intent)| {
+                    let needed = match self.form() {
+                        Some(Form::O2) => {
+                            let written = intent.written?;
+                            if defect == Defect::RetirePredictedOnly {
+                                intent.predicted
+                            } else {
+                                union(intent.predicted, written)
+                            }
+                        }
+                        Some(Form::S) => intent.action.mutation.writes(),
+                        _ => [true; 2],
+                    };
                     let mut covered = Part::BOTH
                         .into_iter()
-                        .filter(|part| {
-                            self.form() != Some(Form::S)
-                                || intent.action.mutation.writes()[part.index()]
-                        })
+                        .filter(|part| needed[part.index()])
                         .map(|part| self.included(part, intent, defect));
                     let retire = if defect == Defect::RetireAny {
                         covered.any(|included| included)
@@ -650,6 +699,7 @@ impl Disk {
         }
         let before = self.validation_basis();
         self.observe_epoch(response.cut.incarnation);
+        self.learn_writes(&response.written);
         if let Some(proof) = response.membership.iter().flatten().next() {
             self.match_frontier(response.cut, proof, defect);
         }
@@ -734,6 +784,7 @@ impl Disk {
         if reply.incarnation != self.epoch || !self.same_submission(decision, defect) {
             return;
         }
+        self.learn_writes(&[(decision.action.number, decision.written)]);
         let mut invalidates = false;
         if defect == Defect::Watermark
             && let Some(intent) = self.intents.get_mut(&reply.number)
@@ -891,6 +942,7 @@ impl Disk {
                 || !keeps_behind && self.shared.is_some_and(|shared| !shared.behind[p.index()])
         });
         self.install_membership(installed, &segment.membership, defect);
+        self.learn_writes(&segment.written);
         self.settle(&segment.refusals, before != self.validation_basis(), defect);
         Some(attempt.version)
     }
@@ -1084,6 +1136,7 @@ pub(crate) struct Segment {
     pub(crate) writes: Vec<RowWrite>,
     pub(crate) companion: Option<Rows>,
     pub(crate) membership: [Option<Arc<Membership>>; 2],
+    pub(crate) written: Vec<(Number, [bool; 2])>,
 }
 
 impl Segment {
@@ -1113,6 +1166,11 @@ impl Segment {
             writes,
             companion: None,
             membership: [None, None],
+            written: vec![],
         }
     }
+}
+
+fn union(a: [bool; 2], b: [bool; 2]) -> [bool; 2] {
+    [a[0] || b[0], a[1] || b[1]]
 }

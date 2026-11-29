@@ -250,6 +250,7 @@ impl World {
             if let Some((before, event)) = prior {
                 let durable = before.store.durable();
                 if matches!(event, Event::SendSync(..))
+                    && disk.form() != Some(Form::O2)
                     && durable.epoch == self.server.incarnation
                     && let Some(header) = durable.shared
                     && header.cut.incarnation == durable.epoch
@@ -294,11 +295,29 @@ impl World {
                 .get(&action.number)
                 .is_some_and(|intent| intent.action == action);
             let (needs_intent, decided) = if let Some(form) = disk.form() {
-                let writes = action.mutation.writes();
+                let needed = self.history.needed(action, form);
                 let needs = observed.images.into_iter().enumerate().any(|(index, at)| {
-                    (form != Form::S || writes[index])
-                        && self.history.decision_at(action, at, form).is_none()
+                    needed[index] && self.history.decision_at(action, at, form).is_none()
                 });
+                if form == Form::O2
+                    && let Some(decision) =
+                        self.history.decision_at(action, self.history.last(), form)
+                {
+                    if self.history.execution_writes(action) != Some(decision.written) {
+                        return Some("D: decision omitted a partition written by execution".into());
+                    }
+                    let certified = self.observed.durable();
+                    if !self.server.retains_outcome(id)
+                        && certified.images.into_iter().enumerate().any(|(index, at)| {
+                            needed[index] && self.history.decision_at(action, at, form).is_none()
+                        })
+                    {
+                        return Some(format!(
+                            "D: outcome #{}, id {id}, was acknowledged before its needed partitions were certified",
+                            action.number
+                        ));
+                    }
+                }
                 (
                     needs,
                     self.history

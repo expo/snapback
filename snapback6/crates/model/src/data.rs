@@ -75,6 +75,7 @@ pub(crate) enum Mutation {
     EditFrom(Part, WriteId, WriteId),
     Upload(Part, u8),
     Pair,
+    ConditionalPair,
     Delete(Part, WriteId),
     Dependent,
     Capped { part: Part, cap: i32 },
@@ -91,12 +92,13 @@ impl Mutation {
             | Self::Delete(part, _)
             | Self::Capped { part, .. } => part,
             Self::Dependent => Part::B,
-            Self::Pair => Part::A,
+            Self::Pair | Self::ConditionalPair => Part::A,
         }
     }
 
     pub(crate) fn writes(self) -> [bool; 2] {
-        Part::BOTH.map(|part| self == Self::Pair || part == self.target())
+        Part::BOTH
+            .map(|part| matches!(self, Self::Pair | Self::ConditionalPair) || part == self.target())
     }
 
     pub(crate) fn keys(
@@ -106,7 +108,7 @@ impl Mutation {
         use DependencyKey::{Counter, Message};
         let target = self.target();
         match self {
-            Self::Pair => {
+            Self::Pair | Self::ConditionalPair => {
                 let both = [Some(Counter(Part::A)), Some(Counter(Part::B))];
                 (both, both)
             }
@@ -227,6 +229,16 @@ pub(crate) struct Evaluation {
 }
 
 impl Evaluation {
+    pub(crate) fn written(self, target: Part) -> [bool; 2] {
+        Part::BOTH.map(|part| {
+            if part == target {
+                self.delta.is_some()
+            } else {
+                self.companion.is_some()
+            }
+        })
+    }
+
     pub(crate) fn apply(self, rows: &mut [Rows; 2], target: Part, include: [bool; 2]) {
         for (part, delta) in [(target, self.delta), (target.other(), self.companion)] {
             if include[part.index()]
@@ -258,10 +270,11 @@ pub(crate) fn evaluate(view: &[Rows; 2], action: Action) -> Evaluation {
                 refused,
             }
         }
-        Mutation::Pair => Evaluation {
+        Mutation::Pair | Mutation::ConditionalPair => Evaluation {
             read: Read::Counters([view[0].counter, view[1].counter]),
             delta: Some(Delta::Counter(view[0].counter + 1)),
-            companion: Some(Delta::Counter(view[1].counter + 1)),
+            companion: (action.mutation == Mutation::Pair || view[0].counter >= 11)
+                .then_some(Delta::Counter(view[1].counter + 1)),
             refused: false,
         },
         Mutation::EditFrom(_, id, source) => {
@@ -324,6 +337,7 @@ pub(crate) struct Decision {
     pub(crate) digest: u64,
     pub(crate) outcome: Outcome,
     pub(crate) sequence: u32,
+    pub(crate) written: [bool; 2],
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -398,6 +412,8 @@ pub(crate) enum Defect {
     LaterRun,
     RestoreReservation,
     ApplyWrongJoinBase,
+    RetirePredictedOnly,
+    ReleaseUncertifiedAbandon,
 }
 
 impl Defect {

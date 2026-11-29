@@ -122,6 +122,7 @@ impl Server {
             digest,
             outcome,
             sequence: self.cut,
+            written: evaluation.written(write.target()),
         })
     }
 

@@ -19,6 +19,7 @@ pub(crate) struct ServerEvent {
 pub(crate) struct History {
     events: Arc<Vec<ServerEvent>>,
     pub(crate) saved: BTreeMap<WriteId, Action>,
+    pub(crate) admission_writes: BTreeMap<WriteId, [bool; 2]>,
     exposed: Arc<BTreeMap<Number, Decision>>,
     pub(crate) acknowledged: Number,
 }
@@ -28,6 +29,7 @@ impl History {
         let mut history = Self {
             events: Arc::default(),
             saved: BTreeMap::new(),
+            admission_writes: BTreeMap::new(),
             exposed: Arc::default(),
             acknowledged: 0,
         };
@@ -82,6 +84,46 @@ impl History {
         })
     }
 
+    pub(crate) fn admission_prediction(
+        &self,
+        action: Action,
+        observation: &Observation,
+        cursor: Option<Number>,
+    ) -> [bool; 2] {
+        if cursor.is_some() {
+            return action.mutation.writes();
+        }
+        let rows = self.view_form(Form::O2, observation, None).0;
+        predicted_writes(&rows, action)
+    }
+
+    pub(crate) fn execution_writes(&self, action: Action) -> Option<[bool; 2]> {
+        self.events.windows(2).find_map(|pair| {
+            let decision = pair[1].decision.filter(|d| d.action == action)?;
+            Some(if decision.outcome == crate::data::Outcome::Refused {
+                [false; 2]
+            } else {
+                predicted_writes(&pair[0].rows, action)
+            })
+        })
+    }
+
+    pub(crate) fn needed(&self, action: Action, form: Form) -> [bool; 2] {
+        match form {
+            Form::S => action.mutation.writes(),
+            Form::O2 => {
+                let predicted = self
+                    .admission_writes
+                    .get(&action.id)
+                    .copied()
+                    .unwrap_or_else(|| action.mutation.writes());
+                let executed = self.execution_writes(action).unwrap_or([false; 2]);
+                [predicted[0] || executed[0], predicted[1] || executed[1]]
+            }
+            _ => [true; 2],
+        }
+    }
+
     pub(crate) fn view_form(
         &self,
         form: Form,
@@ -97,10 +139,17 @@ impl History {
                 self.decision_at(action, observation.images[part.index()], form)
                     .is_none()
             });
-            pending |= Part::BOTH.into_iter().any(|part| {
+            let needed = self.needed(action, form);
+            let needs_overlay_record = Part::BOTH.into_iter().any(|part| {
                 let index = part.index();
-                (form != Form::S || writes[index]) && uncovered[index]
+                needed[index] && uncovered[index]
             });
+            pending |= needs_overlay_record;
+            // A completed footprint cannot predict a new write after retirement.
+            if form == Form::O2 && !needs_overlay_record && self.execution_writes(action).is_some()
+            {
+                continue;
+            }
             if cursor.is_none_or(|checked| action.number <= checked)
                 && !observation.refused.contains(&action.id)
             {
@@ -160,7 +209,7 @@ impl History {
                 | Mutation::Upload(part, _)
                 | Mutation::Delete(part, _) => part,
                 Mutation::Dependent => Part::B,
-                Mutation::Pair => Part::A,
+                Mutation::Pair | Mutation::ConditionalPair => Part::A,
             };
             if cursor.is_none_or(|checked| action.number <= checked)
                 && action.number > cuts[target.index()].decided
@@ -188,6 +237,17 @@ impl Default for Observation {
             refused: BTreeSet::new(),
         }
     }
+}
+
+fn predicted_writes(rows: &[Rows; 2], action: Action) -> [bool; 2] {
+    let mut replayed = rows.clone();
+    if !replay_outcome(&mut replayed, action) {
+        return [false; 2];
+    }
+    if action.mutation == Mutation::ConditionalPair {
+        return [true, rows[Part::A.index()].counter >= 11];
+    }
+    action.mutation.writes()
 }
 
 pub(crate) fn replay(rows: &mut [Rows; 2], action: Action) {
@@ -232,9 +292,11 @@ pub(crate) fn replay_outcome(rows: &mut [Rows; 2], action: Action) -> bool {
             };
             *existing = input;
         }
-        Mutation::Pair => {
+        Mutation::Pair | Mutation::ConditionalPair => {
+            if action.mutation == Mutation::Pair || rows[0].counter >= 11 {
+                rows[1].counter += 1;
+            }
             rows[0].counter += 1;
-            rows[1].counter += 1;
         }
         Mutation::Delete(part, id) => {
             let rows = &mut rows[part.index()];

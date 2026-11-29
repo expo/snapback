@@ -96,7 +96,7 @@ fn labels(event: Event) -> [Option<&'static str>; 2] {
         Act(Mutation::Edit(..), _) => "edit an existing message",
         Act(Mutation::EditFrom(..), _) => "edit a message from another partition",
         Act(Mutation::Upload(..), _) => "send a message with an asset",
-        Act(Mutation::Pair, _) => "change both partitions",
+        Act(Mutation::Pair | Mutation::ConditionalPair, _) => "change both partitions",
         Act(Mutation::Increment(_), _) => "admit increment",
         Act(Mutation::Send(..), _) => "admit send",
         Act(Mutation::Delete(..), _) => "admit delete",

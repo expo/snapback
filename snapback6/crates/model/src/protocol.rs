@@ -199,6 +199,13 @@ impl Ledger {
             .collect()
     }
 
+    pub(crate) fn write_evidence(&self) -> Vec<(Number, [bool; 2])> {
+        self.owed
+            .values()
+            .map(|d| (d.action.number, d.written))
+            .collect()
+    }
+
     pub(crate) fn retained(&self, id: WriteId) -> Option<Decision> {
         self.owed.get(&id).copied()
     }

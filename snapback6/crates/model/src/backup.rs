@@ -221,6 +221,11 @@ impl Server {
             digest,
             outcome,
             sequence: self.head,
+            written: if outcome == Outcome::Accepted {
+                action.mutation.writes()
+            } else {
+                [false; 2]
+            },
         };
         let ledger = self.installations.get_mut(&request.installation).unwrap();
         ledger.chain = submitted;
