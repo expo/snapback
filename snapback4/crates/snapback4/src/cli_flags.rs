@@ -188,10 +188,11 @@ pub(crate) fn help(verb: &str) -> String {
             (_, "limit") => " — maximum inspected rows (default 50)",
             (_, "json-objects") => " — JSON inspection envelope with rows as objects",
             (_, "url") => " — backend URL to inspect or exercise",
-            (_, "template") => " — reference template: social, or chat with --web/--expo",
+            (_, "template") => " — reference template: social, or chat with --web/--expo/--exact",
             (_, "online") => " — generate a server-only client without a device",
             (_, "web") => " — generate a Vite and React web starter",
             (_, "expo") => " — generate an Expo starter",
+            ("init" | "new", "exact") => " — generate an Exact3 Contract starter (app.contract, app.json, snapback/generated/schema.exact.json)",
             (_, "skip-existing") => " — keep existing files and generate only missing ones",
             (_, "day2") => " — opt in to saved-release sources, fixtures and day2:proof",
             (_, "production") => " — preview identity and service-seat roster provisioning; --adapt required, --apply writes",
@@ -287,8 +288,8 @@ pub(crate) fn synopsis(verb: &str) -> String {
 pub(crate) fn top_help() -> String {
     let mut out = String::from("snapback4 — the scale-to-zero backend with a partition on every device\n\n");
     for verb in VERBS { out.push_str(&format!("  {}\n      {}\n", synopsis(verb), match *verb {
-        "init"=>"Create a schema or a web/Expo starter; init --adapt fits an existing starter.",
-        "new"=>"Create a full reference app: --template social, or chat with --web/--expo.",
+        "init"=>"Create a schema or a web/Expo/Exact3 starter; init --adapt fits an existing starter.",
+        "new"=>"Create a full reference app: --template social, --exact, or chat with --web/--expo/--exact.",
         "audit"=>"Report security intent, conditional exposure paths and grant writers.",
         "check"=>"Compile the schema, check store adoption, write client types and report readiness.",
         "device"=>"Run the native device JSON protocol over stdin/stdout.",

@@ -123,8 +123,8 @@ fn main() -> ExitCode {
             println!("snapback4 {}", env!("CARGO_PKG_VERSION"));
             0
         }
-        "new" if !options.flags.contains_key("template") => {
-            eprintln!("Choose a template: --template social, or --template chat with --web or --expo\nusage: {}\nFor a small starter use snapback4 init <dir> --web (or --expo); for schema-only setup use snapback4 init <dir>.", cli_flags::synopsis("new"));
+        "new" if !options.flags.contains_key("template") && !options.flags.contains_key("exact") => {
+            eprintln!("Choose a template: --template social, --exact, or --template chat with --web, --expo or --exact\nusage: {}\nFor a small starter use snapback4 init <dir> --web, --expo or --exact; for schema-only setup use snapback4 init <dir>.", cli_flags::synopsis("new"));
             2
         }
         "init" | "new" => verbs::init(&options),

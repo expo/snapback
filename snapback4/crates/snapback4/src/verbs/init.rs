@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use std::{io::Write, path::Path};
 
 mod web;
+mod exact;
 mod verify;
 mod social;
 mod starter;
@@ -45,9 +46,9 @@ pub fn init(options: &Options) -> i32 {
         return 2;
     }
     let template = options.flags.get("template").map(String::as_str);
-    let modes = ["online", "expo", "web"].iter().filter(|flag| options.flags.contains_key(**flag)).count();
+    let modes = ["online", "expo", "web", "exact"].iter().filter(|flag| options.flags.contains_key(**flag)).count();
     // `--template social` is a whole app; `--template chat` is the reference
-    // chat app for one client, `--web` or `--expo`.
+    // chat app for one client, `--web`, `--expo` or `--exact`.
     let template_ok = match template {
         None => true,
         Some("social") => modes == 0,
@@ -55,7 +56,7 @@ pub fn init(options: &Options) -> i32 {
         Some(_) => false,
     };
     if !template_ok || (template.is_some() && options.flags.contains_key("recipe")) {
-        eprintln!("{usage}\n  templates: --template social (no client flags), --template chat (--web or --expo)");
+        eprintln!("{usage}\n  templates: --template social (no client flags), --template chat (--web, --expo or --exact)");
         return 2;
     }
     let social = template == Some("social");
@@ -106,6 +107,7 @@ pub fn init(options: &Options) -> i32 {
     let online = options.flags.contains_key("online");
     let expo = social || options.flags.contains_key("expo");
     let web = options.flags.contains_key("web");
+    let exact = options.flags.contains_key("exact");
     // The Vite page's own port: explicit, or the one after the backend's so a
     // project confined to a port range stays inside it.
     let web_port = match options.flags.get("web-port").map(|port| port.parse::<u16>()) {
@@ -151,6 +153,7 @@ pub fn init(options: &Options) -> i32 {
     };
     let home = matches!(shape.body, starter::Body::Home(_));
     let mut files = if social { social::files() }
+        else if exact { exact::files(dir, &shape, chat, own.as_ref().map(|o| o.sources.as_slice())) }
         else if chat && web { web::files() } else if chat { expo_files() }
         else if web { starter::web_files(&shape) } else if expo { starter::expo_files(&shape) }
         else if online { online_files() } else { vec![("snapback/schema.q", snapback4_lang::guide::TEMPLATE.to_owned())] };
@@ -336,7 +339,7 @@ pub fn init(options: &Options) -> i32 {
         let existing = match std::fs::read_to_string(&gitignore) { Ok(text) => text, Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(), Err(e) => return Err(e) };
         let original = existing.clone();
         let existing = starter_gitignore(&existing);
-        let ignores = format!("{GITIGNORE}{}{}", if expo || web { "dist/\n" } else { "" }, if expo { ".snapback4-witness/\nartifacts/native-smoke/\n" } else { "" });
+        let ignores = format!("{GITIGNORE}{}{}{}", if expo || web || exact { "dist/\n" } else { "" }, if exact { ".exact/\n" } else { "" }, if expo { ".snapback4-witness/\nartifacts/native-smoke/\n" } else { "" });
         let missing = ignores.lines().filter(|line| !existing.lines().any(|old| old == *line)).collect::<Vec<_>>().join("\n");
         if !missing.is_empty() || existing != original { replace_file(&gitignore, &format!("{existing}{}{missing}\n", if existing.is_empty() || existing.ends_with('\n') { "" } else { "\n" }))?; }
         Ok(())
@@ -357,15 +360,15 @@ pub fn init(options: &Options) -> i32 {
     let _ = std::io::stdout().flush();
     // A starter that wrote package.json dependencies needs them installed before
     // its typecheck, build or `npm start` can run.
-    let install = if (web || expo) && (options.flags.contains_key("no-install") || std::env::var("SNAPBACK4_INIT_INSTALL").as_deref() == Ok("0")) { "`node scripts/install.mjs`, then " } else if web || expo { "" } else if files.iter().any(|(name, _)| *name == "package.json") { "`npm install`, then " } else { "" };
+    let install = if (web || expo) && (options.flags.contains_key("no-install") || std::env::var("SNAPBACK4_INIT_INSTALL").as_deref() == Ok("0")) { "`node scripts/install.mjs`, then " } else if web || expo { "" } else if exact && options.flags.contains_key("no-install") { "" } else if files.iter().any(|(name, _)| *name == "package.json") { "`npm install`, then " } else { "" };
     let dev = port.map(|port| format!("snapback4 dev --port {port}")).unwrap_or_else(|| "snapback4 dev".into());
-    let kind = if password_starter {"password app, online reads and journaled writes"} else if social { "Expo Router social app" } else if chat && expo { "Expo chat app" } else if chat { "Vite chat app" }
+    let kind = if password_starter {"password app, online reads and journaled writes"} else if social { "Expo Router social app" } else if exact && chat { "Exact3 chat app" } else if exact { "Exact3 todos app" } else if chat && expo { "Expo chat app" } else if chat { "Vite chat app" }
         else if expo && home { &format!("Expo app: sign-in and a Home screen for your snapback/*.q, native when available, online in Expo Go{}", shape.offline.summary()) }
         else if expo { "Expo todos: native when available, online in Expo Go" }
         else if online_web { "Vite + React app, online reads and journaled writes (no device)" }
         else if web && home { &format!("Vite + React app: sign-in and a Home screen for your snapback/*.q{}", shape.offline.summary()) } else if web { "Vite + React todos, offline-capable" }
         else if online { "online-only" } else { "local-first" };
-    let verify_loop = if web || expo { "npm run verify" } else { "snapback4 check" };
+    let verify_loop = if web || expo || exact { "npm run verify" } else { "snapback4 check" };
     println!("init: wrote {} files in {} — {kind} — next: {install}`{verify_loop}`, then `{dev}`{}", files.len(), dir.display(), readme.map(|name| format!("; see {name}")).unwrap_or_default());
     println!("init: files: {}", written_files(&files.iter().map(|(name, _)| *name).collect::<Vec<_>>()));
     // @ref LLP 3000.011.003.000#7.4 — the advisories are read before the install that reports them, not after.
@@ -440,7 +443,7 @@ fn regenerable(name: &str) -> bool { name.starts_with("snapback/generated/") }
 /// `reads`: the `api` paths of the queries a starter Home may read with
 /// `useQuery(api.x, {})` (no required arguments), in declaration order;
 /// empty when the schema does not compile.
-struct OwnSchema { files: Vec<String>, identity: Option<(bool, bool)>, personas: Vec<String>, tables: Vec<String>, operations: Vec<String>, reads: Vec<String>, offline: starter::Offline }
+struct OwnSchema { files: Vec<String>, sources: Vec<(String, String)>, identity: Option<(bool, bool)>, personas: Vec<String>, tables: Vec<String>, operations: Vec<String>, reads: Vec<String>, offline: starter::Offline }
 
 fn own_schema(dir: &Path) -> Result<Option<OwnSchema>, String> {
     let folder = dir.join("snapback");
@@ -449,7 +452,7 @@ fn own_schema(dir: &Path) -> Result<Option<OwnSchema>, String> {
         Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => return Ok(None),
         Err(error) => return Err(format!("{}: {error}", folder.display())),
     };
-    let mut own = OwnSchema { files: Vec::new(), identity: None, personas: Vec::new(), tables: Vec::new(), operations: Vec::new(), reads: Vec::new(), offline: starter::Offline::Unknown };
+    let mut own = OwnSchema { files: Vec::new(), sources: Vec::new(), identity: None, personas: Vec::new(), tables: Vec::new(), operations: Vec::new(), reads: Vec::new(), offline: starter::Offline::Unknown };
     let mut sources = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -468,6 +471,7 @@ fn own_schema(dir: &Path) -> Result<Option<OwnSchema>, String> {
     own.files.sort();
     sources.sort();
     let bound = snapback4_lang::compile(&sources);
+    own.sources = sources;
     if bound.diagnostics.is_empty() {
         own.reads = snapback4_lang::emit::argument_free_reads(&bound);
         let schema = &bound.schema;
