@@ -110,6 +110,8 @@ impl World {
                     ));
                 }
             }
+        }
+        if self.open && !self.awaiting_certification {
             let (expected, pending) = self.history.view(observed, disk.validation_cursor);
             if !pending && visible != expected {
                 return Some(

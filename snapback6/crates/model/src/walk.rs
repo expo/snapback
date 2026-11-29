@@ -120,6 +120,7 @@ fn labels(event: Event) -> [Option<&'static str>; 2] {
         PowerCut { .. } => "cut dropping batches",
         Restore => "restore",
         Reopen => "reopen",
+        CertifyOpen(_) => "certify open",
     };
     let fault = match event.outcome() {
         Commit::Known => None,

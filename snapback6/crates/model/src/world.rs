@@ -34,6 +34,7 @@ pub(crate) struct World {
     pub(crate) observed: Store<Observation>,
     pub(crate) history: History,
     pub(crate) open: bool,
+    pub(crate) awaiting_certification: bool,
     pub(crate) pins: [Option<Arc<Pin>>; 2],
     pub(crate) submissions: Vec<Submission>,
     pub(crate) replies: Vec<Reply>,
@@ -47,6 +48,7 @@ pub(crate) struct World {
     pub(crate) app_refused: BTreeSet<WriteId>,
     pub(crate) allocated_through: VersionId,
     pub(crate) duplicate_version: Option<VersionId>,
+    unexposed_versions: Vec<(Part, VersionId)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -76,6 +78,13 @@ pub(crate) enum Event {
     PowerCut { keep: usize, drop: usize },
     Restore,
     Reopen,
+    CertifyOpen(Certify),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Certify {
+    Maintenance,
+    StrictCommit,
 }
 
 impl Event {
@@ -125,6 +134,7 @@ impl World {
             observed: Store::new(Observation::default()),
             history,
             open: true,
+            awaiting_certification: false,
             pins: [None, None],
             submissions: vec![],
             replies: vec![],
@@ -138,6 +148,7 @@ impl World {
             app_refused: BTreeSet::new(),
             allocated_through: 2,
             duplicate_version: None,
+            unexposed_versions: vec![],
         }
     }
 
@@ -206,6 +217,9 @@ impl World {
         let outcome = self.store.commit(disk, durability, result);
         self.observed.commit(observation, durability, outcome);
         self.open &= !outcome.unknown();
+        if self.awaiting_certification && durability == Durability::Strict && outcome.known() {
+            self.finish_open();
+        }
         outcome
     }
 
@@ -388,6 +402,14 @@ impl World {
         }
     }
 
+    fn expose_allocation(&mut self, part: Part, version: VersionId, outcome: Commit) {
+        if outcome.unknown() && self.store.requires_open_certification() {
+            self.unexposed_versions.push((part, version));
+        } else {
+            self.record_allocation(version);
+        }
+    }
+
     fn allocate(
         &mut self,
         builds: impl IntoIterator<Item = (Part, Segment, ReadAt)>,
@@ -404,7 +426,7 @@ impl World {
         self.commit(disk, Durability::Strict, result);
         if result.written() {
             for (part, version, segment, read) in builds {
-                self.record_allocation(version);
+                self.expose_allocation(part, version, result);
                 self.pins[part.index()] = Some(Arc::new(Pin {
                     version,
                     base: segment,
@@ -455,7 +477,7 @@ impl World {
             pin.tail_read = Some(self.history.last());
             pin.peer_writes = peer_writes;
             if let Some(version) = peer_version {
-                self.record_allocation(version);
+                self.expose_allocation(part.other(), version, result);
             }
         }
     }
@@ -492,6 +514,20 @@ impl World {
 
     fn reopen(&mut self) {
         self.open = true;
+        self.awaiting_certification = self.store.requires_open_certification()
+            && self.defect != Defect::ReportBeforeCertification;
+        if !self.awaiting_certification {
+            self.report_open_discoveries();
+        }
+    }
+
+    // @ref LLP 3000.043#14-open-questions — a readable unknown strict batch can still disappear.
+    fn finish_open(&mut self) {
+        self.awaiting_certification = false;
+        self.report_open_discoveries();
+    }
+
+    fn report_open_discoveries(&mut self) {
         if let Some(action) = self.unresolved_action.take()
             && self
                 .disk()
@@ -508,12 +544,18 @@ impl World {
                 .iter()
                 .filter_map(|(&id, key)| key.refused.then_some(id)),
         );
+        for (part, version) in std::mem::take(&mut self.unexposed_versions) {
+            if self.disk().versions.contains_key(&(part, version)) {
+                self.record_allocation(version);
+            }
+        }
         self.notify_accepted_from_images();
     }
 
     pub(crate) fn quiet(&self) -> bool {
         let disk = self.disk();
         self.open
+            && !self.awaiting_certification
             && self.submissions.is_empty()
             && self.replies.is_empty()
             && self.responses.is_empty()
@@ -564,7 +606,7 @@ impl World {
             events.push(Event::LoseSubmission(index, packet.action.number));
         }
         for (index, &reply) in self.replies.iter().enumerate() {
-            if self.open && self.disk().join.is_none() {
+            if self.open && !self.awaiting_certification && self.disk().join.is_none() {
                 if matches!(
                     reply.answer,
                     Answer::Outcome(Decision {
@@ -583,7 +625,7 @@ impl World {
             }
             events.push(Event::LoseReply(index, reply.number));
         }
-        if !self.open {
+        if !self.open || self.awaiting_certification {
             return;
         }
         let disk = self.disk();
@@ -768,18 +810,25 @@ impl Model for World {
 
     fn events(&self) -> Vec<Event> {
         let mut events = vec![];
-        let client_work_available =
-            self.open && self.disk().join.is_none() && self.scheduled_repair().is_none();
+        let client_work_available = self.open
+            && !self.awaiting_certification
+            && self.disk().join.is_none()
+            && self.scheduled_repair().is_none();
         if client_work_available {
             self.action_events(&mut events);
         }
         self.network_events(&mut events);
         events.extend(Part::BOTH.map(Event::Other));
         if self.open {
-            if client_work_available && let Some(number) = self.disk().next_validation() {
-                events.extend(Commit::ALL.map(|result| Event::Revalidate(number, result)));
+            if self.awaiting_certification {
+                events
+                    .extend([Certify::Maintenance, Certify::StrictCommit].map(Event::CertifyOpen));
+            } else {
+                if client_work_available && let Some(number) = self.disk().next_validation() {
+                    events.extend(Commit::ALL.map(|result| Event::Revalidate(number, result)));
+                }
+                self.replacement_events(&mut events);
             }
-            self.replacement_events(&mut events);
             events.push(Event::Kill);
         } else {
             events.push(Event::Reopen);
@@ -871,6 +920,8 @@ impl Model for World {
             Event::PowerCut { keep, .. } => {
                 self.store.cut(keep);
                 self.observed.cut(keep);
+                self.unexposed_versions
+                    .retain(|key| self.store.current().versions.contains_key(key));
                 self.open = false;
             }
             Event::Restore => {
@@ -878,6 +929,14 @@ impl Model for World {
                 self.history.record(&self.server, None);
             }
             Event::Reopen => self.reopen(),
+            Event::CertifyOpen(Certify::Maintenance) => {
+                self.store.maintenance_complete();
+                self.observed.maintenance_complete();
+                self.finish_open();
+            }
+            Event::CertifyOpen(Certify::StrictCommit) => {
+                self.commit(self.disk().clone(), Durability::Strict, Commit::Known);
+            }
         }
     }
 
@@ -985,6 +1044,12 @@ impl Display for Event {
             }
             Self::Restore => write!(f, "Restore server to its previous checkpoint")?,
             Self::Reopen => write!(f, "Reopen from the store")?,
+            Self::CertifyOpen(Certify::Maintenance) => {
+                write!(f, "Maintenance reports nothing owed")?
+            }
+            Self::CertifyOpen(Certify::StrictCommit) => {
+                write!(f, "Complete a strict commit after open")?
+            }
         }
         match self.outcome() {
             Commit::Known => Ok(()),

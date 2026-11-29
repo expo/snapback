@@ -54,7 +54,7 @@ struct Batch<T> {
 /// models which batches can disappear, including whole batches with cursors.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct Store<T> {
-    strict: Arc<T>,
+    certified: Arc<T>,
     relaxed: Vec<Batch<T>>,
     recovery: Recovery,
 }
@@ -62,7 +62,7 @@ pub(crate) struct Store<T> {
 impl<T> Store<T> {
     pub(crate) fn new(initial: T) -> Self {
         Self {
-            strict: Arc::new(initial),
+            certified: Arc::new(initial),
             relaxed: vec![],
             recovery: Recovery::default(),
         }
@@ -71,11 +71,11 @@ impl<T> Store<T> {
     pub(crate) fn current(&self) -> &T {
         self.relaxed
             .last()
-            .map_or(&self.strict, |batch| &batch.image)
+            .map_or(&self.certified, |batch| &batch.image)
     }
 
     pub(crate) fn durable(&self) -> &T {
-        &self.strict
+        &self.certified
     }
 
     pub(crate) fn with_recovery(mut self, recovery: Recovery) -> Self {
@@ -83,12 +83,23 @@ impl<T> Store<T> {
         self
     }
 
+    pub(crate) fn requires_open_certification(&self) -> bool {
+        self.recovery == Recovery::MayVanish
+    }
+
+    pub(crate) fn maintenance_complete(&mut self) {
+        if let Some(last) = self.relaxed.pop() {
+            self.certified = last.image;
+            self.relaxed.clear();
+        }
+    }
+
     pub(crate) fn recovered_strict(&self) -> &T {
         self.relaxed
             .iter()
             .rev()
             .find(|batch| batch.class == Durability::Strict)
-            .map_or(&self.strict, |batch| &batch.image)
+            .map_or(&self.certified, |batch| &batch.image)
     }
 
     pub(crate) fn commit(&mut self, batch: T, class: Durability, outcome: Commit) -> Commit {
@@ -99,7 +110,7 @@ impl<T> Store<T> {
         let uncertain_barrier =
             outcome == Commit::UnknownPresent && self.recovery == Recovery::MayVanish;
         if class == Durability::Strict && !uncertain_barrier {
-            self.strict = image;
+            self.certified = image;
             self.relaxed.clear();
         } else {
             self.relaxed.push(Batch { image, class });
