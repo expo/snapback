@@ -227,7 +227,7 @@ pub fn call<S: DeviceStore>(device: &mut Device<S>, mut request: Json) -> Json {
             "upload_ready" => device.upload_ready(text(&request, "id")?, text(&request, "viewer")?, text(&request, "store_id")?, arg(&request, "asset")?)?,
             "admit_upload" | "admit" => {
                 let keys = request.get_mut("companion_keys").map(Json::take);
-                if op == "admit_upload" && keys.is_some() {
+                if op == "admit_upload" && keys.as_ref().is_some_and(|value| !matches!(value, Json::Array(keys) if keys.is_empty())) {
                     return Err(companion_key_error("admit_upload does not accept companion keys"));
                 }
                 let keys = companion_keys(keys.as_ref())?;

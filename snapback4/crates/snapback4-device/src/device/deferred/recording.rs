@@ -58,7 +58,9 @@ impl<T: DeviceTx> DeviceTx for Recording<'_, T> {
         self.meta.borrow_mut().insert(k.into(), Some(v.into()));
         Ok(())
     }
-    fn delete_meta_key(&self, _: &str) -> Result<(), RuntimeError> { unreachable!("stream applicator does not edit companion keys") }
+    fn delete_meta_key(&self, _: &str) -> Result<(), RuntimeError> {
+        Err(companion_key_error("the stream applicator cannot delete exact metadata keys"))
+    }
     fn delete_meta(&self, keys: &[&str]) -> Result<(), RuntimeError> {
         self.tx.delete_meta(keys)?;
         let mut meta = self.meta.borrow_mut();
@@ -147,4 +149,16 @@ fn recording_refuses_unsupported_nested_savepoints() {
     let tx = store.transaction().unwrap();
     let recording = Recording::new(&tx, BTreeMap::new(), BTreeMap::new());
     recording.savepoint("inner").unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn recording_refuses_companion_key_deletion() {
+    let mut store = crate::memory::MemoryStore::new();
+    store.set_meta("client:draft", "unsent").unwrap();
+    let tx = store.transaction().unwrap();
+    let recording = Recording::new(&tx, BTreeMap::new(), BTreeMap::new());
+    assert_eq!(recording.delete_meta_key("client:draft").unwrap_err().refusal().code, "E_ADMISSION_KEYS");
+    assert_eq!(recording.meta("client:draft").unwrap().as_deref(), Some("unsent"));
+    assert!(recording.meta.borrow().is_empty());
 }

@@ -1,4 +1,4 @@
-import { uploadCompanionKeyRefusal } from "./companion-keys.ts";
+import { hasCompanionKeys, uploadCompanionKeyRefusal } from "./companion-keys.ts";
 import { captureUploadAuthority, authorizeUpload, recoverUploadHistory, preflightUpload } from "./web-upload-admission.ts";
 import type { DeviceCore, DeviceOpening } from "./local-device.ts";
 import { deliveryCommit } from "./local-device.ts";
@@ -175,7 +175,7 @@ export async function openWorkerDevice(name: string, backend: DeviceOpening | nu
     [deliveryCommit](request, current) { return core.call({ ...request, [deliveryCommit]: current }); },
     call(request, committed) {
       if (closing) return Promise.reject(new Error("the device is closed"));
-      if (request.op === "admit_upload" && request.companion_keys !== undefined) return Promise.resolve({ denied: uploadCompanionKeyRefusal() });
+      if (request.op === "admit_upload" && hasCompanionKeys(request.companion_keys)) return Promise.resolve({ denied: uploadCompanionKeyRefusal() });
       if (request.op === "admit" && !prepared.has(request)) {
         const denied = capture(request); if (denied) return Promise.resolve({ denied });
       }

@@ -15,7 +15,7 @@ fn custody<H: Host>(host: &mut H) {
     let store = call(&mut device, json!({"op":"sync_state","capture":false}))["ok"]["store_id"].clone();
     let entry = json!({"id":"upload1","seq":1,"op":"attach","args":{},"viewer":"dev:alice","now":20,"predictable":true,
         "upload":{"bytes":"255044462d312e370a","argument":"doc","file":{"type":"application/pdf","name":"a.pdf"},"store_id":store}});
-    let admitted = call(&mut device, json!({"op":"admit_upload","entry":entry}));
+    let admitted = call(&mut device, json!({"op":"admit_upload","entry":entry,"companion_keys":[]}));
     assert_eq!(admitted["ok"]["upload"]["state"], "queued", "{admitted}");
     assert_eq!(admitted["ok"]["predictable"], false);
     assert_eq!(call(&mut device,json!({"op":"begin_send","id":"upload1"}))["denied"]["code"],"E_UPLOAD_PENDING");

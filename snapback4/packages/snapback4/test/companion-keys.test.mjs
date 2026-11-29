@@ -78,6 +78,21 @@ test('an ephemeral mutation refuses companion keys without sending a signal', as
   assert.deepEqual(signals, []);
 });
 
+test('an empty companion list is absent for web upload admission', async t => {
+  const uploadBackend = structuredClone(backend);
+  uploadBackend.programs.find(program => program.name === 'send').args.photo = { Optional: { Image: { max: 100000 } } };
+  const opener = webDevice({ wasm, persist: memoryPersistence() });
+  const core = await opener.open('companion-upload', uploadBackend);
+  t.after(() => core.close());
+  const initial = await core.call({ ...snapshot, page: { ...snapshot.page, store_id: 'companion-store' } });
+  assert.equal(initial.denied, undefined, JSON.stringify(initial));
+  const entry = { id: 'upload', seq: 1, op: 'send', args, viewer: 'dev:alice', now: 1,
+    upload: { bytes: 'ff', argument: 'photo', store_id: 'companion-store' } };
+  const admitted = await core.call({ op: 'admit_upload', entry, companion_keys: [] });
+  assert.equal(admitted.ok?.upload.state, 'queued', JSON.stringify(admitted));
+  assert.deepEqual(await core.call({ op: 'admit_upload', entry }), admitted);
+});
+
 test('a dispatched mutation carries its original arguments without companion metadata', { timeout: hangBudget(10) }, async t => {
   const host = await fixture(t);
   const write = await host.client.mutate(send, args, { companionKeys: [['selection', 'device-only-value']] });
