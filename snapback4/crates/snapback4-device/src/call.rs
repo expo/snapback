@@ -39,7 +39,10 @@ fn companion_keys(value: Option<&Json>) -> Result<Vec<CompanionKey<'_>>, Runtime
         let Some([key, value]) = pair.as_array().map(Vec::as_slice) else { return Err(bad_pair()); };
         let key = key.as_str().ok_or_else(bad_pair)?;
         if key.len() > 256 { return Err(companion_key_error("a companion key exceeds 256 UTF-8 bytes")); }
-        if [WRITE_HISTORY, ISSUED_FLOOR].iter().any(|name| name.strip_prefix("client:") == Some(key)) {
+        // The SDK uses the same client namespace for its device bookkeeping.
+        if [WRITE_HISTORY, ISSUED_FLOOR].iter().any(|name| name.strip_prefix("client:") == Some(key))
+            || matches!(key, "server-clock" | "delivery-active" | "syncedAt:wall:1" | "media:manifest")
+            || key.starts_with("media:bytes:") {
             return Err(companion_key_error(format!("companion key {key} is reserved")));
         }
         let value = if value.is_null() { None } else { Some(value.as_str().ok_or_else(bad_pair)?) };

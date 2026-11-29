@@ -3,6 +3,8 @@
 `E_ADMISSION_KEYS` means the list is invalid or the write cannot carry it.
 Use at most 16 pairs, with up to 256 UTF-8 bytes per key and 64 KiB total in
 values. Choose app keys other than `write-history` and `server-clock-floor`.
+The SDK also reserves `server-clock`, `delivery-active`, `syncedAt:wall:1`,
+`media:manifest`, and keys starting with `media:bytes:`.
 Use an ordinary mutation on a current local device. The online-only tier and
 upload admission refuse companion keys. Rebuild an older local runtime before
 retrying.

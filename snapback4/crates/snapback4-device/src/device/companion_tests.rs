@@ -2,6 +2,11 @@ use super::*;
 use crate::{call::call_text, memory::MemoryStore};
 use serde_json::{Value as Json, json};
 
+const RESERVED: &[&str] = &[
+    "write-history", "server-clock-floor", "server-clock", "delivery-active",
+    "syncedAt:wall:1", "media:manifest", "media:bytes:asset",
+];
+
 fn device<S: DeviceStore>(store: S) -> Device<S> {
     let b = snapback4_lang::compile(&[("schema.q".into(), r#"
 mutation send(n: int):
@@ -86,7 +91,7 @@ fn refused<S: DeviceStore>(mut d: Device<S>, scenario: &str) {
         admit(&mut d, "w", op, n, keys)
     };
     assert_eq!(reply["denied"]["code"], expected, "{scenario}: {reply}");
-    if ["write-history", "server-clock-floor"].contains(&scenario) {
+    if RESERVED.contains(&scenario) {
         assert!(reply["denied"]["message"].as_str().unwrap().contains(scenario), "{reply}");
     }
     assert_eq!(d.queued().unwrap(), before);
@@ -97,7 +102,7 @@ fn refused<S: DeviceStore>(mut d: Device<S>, scenario: &str) {
 #[test]
 fn companion_keys_refusals_leave_no_writes() {
     for scenario in ["missing", "id reuse", "adoption", "restore", "obsolete owner", "authored", "count",
-        "key bytes", "value bytes", "shape", "upload", "write-history", "server-clock-floor"] {
+        "key bytes", "value bytes", "shape", "upload"].into_iter().chain(RESERVED.iter().copied()) {
         both(|d| refused(d, scenario), |d| refused(d, scenario));
     }
 }

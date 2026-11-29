@@ -1809,7 +1809,9 @@ argument to `mutate` to remove the draft when the device takes custody. Each pai
 contains a key and a text value, or `null` to delete. An id already in the outbox
 keeps the first admission's edits. Read the key through the device's existing
 metadata read. The list is scoped to the admitting store. The device reserves
-`write-history` and `server-clock-floor`. The online-only tier and upload
+`write-history`, `server-clock-floor`, `server-clock`, `delivery-active`,
+`syncedAt:wall:1`, `media:manifest`, and keys starting with `media:bytes:`.
+The online-only tier and upload
 admission refuse companion keys. The local runtime must support the companion
 field. An older device refuses the write with `E_ADMISSION_KEYS` so you can
 rebuild the device and retry.

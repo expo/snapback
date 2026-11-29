@@ -111286,3 +111286,9 @@ The list stays in the admitting device store. The SDK uses `MutateOptions`'s
 The locked Mac build measures 2,452,326 B raw / 749,905 B gzip, up 2,275 B
 raw and 855 B gzip for decoding, validation and atomic application. The budget
 is 750,405 B, allowing 500 B for platform differences.
+
+### 2026-11-29 — Companion admission reserves SDK-owned metadata
+
+The dispatcher and web capture also reject the SDK's clock, delivery, sync and
+media keys in the existing `client:` namespace. The locked web build now
+measures 2,452,480 B raw / 750,140 B gzip. The 750,405 B budget leaves 265 B.

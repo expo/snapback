@@ -1,8 +1,9 @@
 import type { MutateOptions, Refusal } from "./contract.ts";
 
 type CompanionKeys = NonNullable<MutateOptions["companionKeys"]>;
-const utf8 = new TextEncoder();
 const unpairedSurrogate = /[\uD800-\uDFFF]/u;
+// Match the dispatcher before the web journal can capture a write.
+const reserved = ["write-history", "server-clock-floor", "server-clock", "delivery-active", "syncedAt:wall:1", "media:manifest"];
 
 export const companionKeyRefusal = (message: string): Refusal => ({ code: "E_ADMISSION_KEYS", family: "schema", message });
 export const uploadCompanionKeyRefusal = () => companionKeyRefusal("admit_upload does not accept companion keys");
@@ -11,7 +12,7 @@ export const hasCompanionKeys = (value: unknown): boolean => value !== undefined
 
 // With no entry this request can never admit. A current dispatcher validates
 // the field first. An older one skips it and rejects the absent entry instead.
-export const companionKeysProbe = { op: "admit", companion_keys: null };
+export const companionKeysProbe = Object.freeze({ op: "admit", companion_keys: null });
 export function companionKeysSupportRefusal(reply: Record<string, unknown>): Refusal | undefined {
   if ((reply.denied as Refusal | undefined)?.code !== "E_ADMISSION_KEYS") {
     return companionKeyRefusal("this device runtime does not support companion keys; rebuild the local device before retrying");
@@ -24,6 +25,7 @@ export function snapshotCompanionKeys(value: unknown): { keys?: CompanionKeys; d
   if (value === undefined) return {};
   if (!Array.isArray(value) || value.length > 16) return { denied: companionKeyRefusal("companion keys must be a list of at most 16 pairs") };
   if (value.length === 0) return {};
+  const utf8 = new TextEncoder();
   const keys: [string, string | null][] = [];
   let valueBytes = 0;
   for (const pair of value) {
@@ -33,7 +35,7 @@ export function snapshotCompanionKeys(value: unknown): { keys?: CompanionKeys; d
       return { denied: companionKeyRefusal("each companion key must be a [text, text or null] pair") };
     }
     if (key.length > 256 || utf8.encode(key).length > 256) return { denied: companionKeyRefusal("a companion key exceeds 256 UTF-8 bytes") };
-    if (key === "write-history" || key === "server-clock-floor") return { denied: companionKeyRefusal(`companion key ${key} is reserved`) };
+    if (reserved.includes(key) || key.startsWith("media:bytes:")) return { denied: companionKeyRefusal(`companion key ${key} is reserved`) };
     if (text !== null) {
       if (text.length > 64 * 1024 - valueBytes) return { denied: companionKeyRefusal("companion values exceed 64 KiB in total") };
       valueBytes += utf8.encode(text).length;

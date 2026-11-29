@@ -73,6 +73,19 @@ test('a dispatched mutation carries its original arguments without companion met
   assert.equal((await host.core.call({ op: 'meta', key: 'selection' })).ok, 'device-only-value');
 });
 
+test('client bookkeeping metadata is refused before any companion admission', { timeout: hangBudget(10) }, async t => {
+  const host = await fixture(t);
+  const keys = ['server-clock', 'delivery-active', 'syncedAt:wall:1', 'media:manifest', 'media:bytes:asset'];
+  for (const key of keys) {
+    const write = await host.client.mutate(send, args, { waitSeconds: 0, companionKeys: [['selection', 'next'], [key, null]] });
+    assert.equal(write.why?.code, 'E_ADMISSION_KEYS', `${key}: ${JSON.stringify(write)}`);
+    assert.ok(write.why.message.includes(key));
+  }
+  assert.equal((await host.core.call({ op: 'meta', key: 'selection' })).ok, null);
+  assert.deepEqual((await host.core.call({ op: 'queued' })).ok, []);
+  assert.deepEqual(host.sends, []);
+});
+
 test('an older native dispatcher cannot admit by ignoring the companion field', { timeout: hangBudget(10) }, async t => {
   const opener = webDevice({ wasm, persist: memoryPersistence() });
   let core;
