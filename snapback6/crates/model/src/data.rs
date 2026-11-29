@@ -274,6 +274,7 @@ pub(crate) enum Defect {
     MinAck,
     OutrunJoin,
     ForgetRepair,
+    ForgetExposure,
 }
 
 impl Defect {

@@ -5,6 +5,7 @@ use std::sync::Arc;
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum Restore {
     KeepDecisions,
+    KeepExposed,
     Literal,
 }
 
@@ -46,6 +47,7 @@ struct State {
     decided: Number,
     ack: Number,
     outcomes: BTreeMap<Number, Decision>,
+    effects: BTreeMap<WriteId, u32>,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -54,6 +56,7 @@ pub(crate) struct Server {
     live: Arc<State>,
     previous: Option<Arc<State>>,
     pub(crate) evaluations: BTreeMap<WriteId, u32>,
+    exposed: Number,
 }
 
 impl Server {
@@ -68,9 +71,11 @@ impl Server {
                 decided: 0,
                 ack: 0,
                 outcomes: BTreeMap::new(),
+                effects: BTreeMap::new(),
             }),
             previous: None,
             evaluations: BTreeMap::new(),
+            exposed: 0,
         }
     }
 
@@ -101,6 +106,19 @@ impl Server {
 
     pub(crate) fn retained(&self) -> usize {
         self.live.outcomes.len()
+    }
+
+    pub(crate) fn effects(&self) -> &BTreeMap<WriteId, u32> {
+        &self.live.effects
+    }
+
+    pub(crate) fn expose(&mut self, through: Number) {
+        assert!(through <= self.live.decided);
+        self.exposed = self.exposed.max(through);
+    }
+
+    pub(crate) fn exposed(&self) -> Number {
+        self.exposed
     }
 
     pub(crate) fn submit(&mut self, submission: Submission, defect: Defect) -> Reply {
@@ -140,6 +158,9 @@ impl Server {
                 }
             };
 
+            if outcome == Outcome::Accepted {
+                *live.effects.entry(action.id).or_default() += 1;
+            }
             live.head += 1;
             live.decided = action.number;
             let decision = Decision {
@@ -213,19 +234,29 @@ impl Server {
         let Some(previous) = &self.previous else {
             return false;
         };
-        previous.decided == self.live.decided
-            || policy == Restore::Literal
-            || defect == Defect::RestoreWithoutIncarnation
+        match (policy, defect) {
+            (_, Defect::RestoreWithoutIncarnation) | (Restore::Literal, _) => true,
+            (Restore::KeepExposed, Defect::ForgetExposure) => true,
+            (Restore::KeepExposed, _) => previous.decided >= self.exposed,
+            (Restore::KeepDecisions, _) => previous.decided == self.live.decided,
+        }
     }
 
-    pub(crate) fn restore(&mut self, defect: Defect) {
+    pub(crate) fn restore(&mut self, policy: Restore, defect: Defect) {
         let mut previous = self.previous.take().unwrap();
-        if previous.decided == self.live.decided && defect != Defect::RestoreWithoutIncarnation {
-            // An acknowledgement can arrive after the checkpoint's data read.
-            // A decision-preserving restore keeps the later retention boundary.
+        if defect != Defect::RestoreWithoutIncarnation
+            && (previous.decided == self.live.decided
+                || policy == Restore::KeepExposed && previous.decided >= self.exposed)
+        {
+            // The exposed prefix, its effects and its owed outcomes survive together.
             let state = Arc::make_mut(&mut previous);
             state.ack = self.live.ack;
-            state.outcomes.clone_from(&self.live.outcomes);
+            state.outcomes = self
+                .live
+                .outcomes
+                .range(..=state.decided)
+                .map(|(&number, &decision)| (number, decision))
+                .collect();
         }
         self.live = previous;
         if defect != Defect::RestoreWithoutIncarnation {

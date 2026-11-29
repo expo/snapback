@@ -1,6 +1,6 @@
 use crate::data::*;
 use crate::search::Model;
-use crate::server::Answer;
+use crate::server::{Answer, Restore};
 use crate::store::Commit;
 use crate::world::{Event, World};
 
@@ -50,14 +50,23 @@ impl World {
             ));
         }
 
-        if let Some((&id, count)) = self
-            .server
-            .evaluations
-            .iter()
-            .find(|&(_, &count)| count > 1)
+        if let Some((&id, count)) = self.server.effects().iter().find(|&(_, &count)| count > 1) {
+            return Some(format!(
+                "Invariant 3: write id {id} has {count} effects in surviving history"
+            ));
+        }
+        if self.restore == Restore::KeepExposed && self.server.decided() < self.server.exposed() {
+            return Some("Restore removed an exposed decision".into());
+        }
+        if (self.strict_evaluations || self.defect == Defect::RestoreWithoutIncarnation)
+            && let Some((&id, count)) = self
+                .server
+                .evaluations
+                .iter()
+                .find(|&(_, &count)| count > 1)
         {
             return Some(format!(
-                "Invariant 3: server evaluated write id {id} {count} times"
+                "Invariant 3 (strict evaluations): server evaluated write id {id} {count} times"
             ));
         }
 
@@ -214,9 +223,10 @@ impl World {
                 let Some(decision) = self.history.decision(action) else {
                     return Some(format!("Quiet network: saved id {id} has no decision"));
                 };
-                if self.server.evaluations.get(&id) != Some(&1) {
+                let effects = self.server.effects().get(&id).copied().unwrap_or_default();
+                if effects != u32::from(decision.outcome == Outcome::Accepted) {
                     return Some(format!(
-                        "Quiet network: saved id {id} was not decided exactly once"
+                        "Quiet network: saved id {id} has the wrong number of surviving effects"
                     ));
                 }
                 let (accepted, refused) = (

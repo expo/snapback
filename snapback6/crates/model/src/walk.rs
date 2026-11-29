@@ -100,6 +100,7 @@ fn labels(event: Event) -> [Option<&'static str>; 2] {
         Act(Mutation::Capped { .. }, _) => "admit capped increment",
         Offer(_) => "offer submission",
         DeliverSubmission(..) => "deliver submission",
+        DecideWithoutReply(..) => "decide submission silently",
         LoseSubmission(..) => "lose submission",
         DeliverReply(..) => "deliver reply",
         LoseReply(..) => "lose reply",

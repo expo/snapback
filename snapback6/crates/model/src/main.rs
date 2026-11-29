@@ -1,3 +1,4 @@
+mod backup;
 mod bounds;
 mod client;
 mod data;
@@ -5,6 +6,7 @@ mod invariants;
 mod one_cut;
 mod oracle;
 mod parallel;
+mod restore;
 mod runs;
 mod search;
 mod server;
@@ -30,6 +32,14 @@ fn main() {
         );
         return;
     }
+    if args.as_slice() == ["backup"] {
+        backup::reading();
+        return;
+    }
+    if args.as_slice() == ["restore"] {
+        restore::reading();
+        return;
+    }
     if args.as_slice() == ["bounds"] {
         bounds::run();
         return;
@@ -52,7 +62,7 @@ fn main() {
     }
     assert!(
         args.is_empty(),
-        "Usage: snapback6-model [full DEPTH STATES | full-partitioned DEPTH STATES | bounds | one-cut | walk SEED STEPS]"
+        "Usage: snapback6-model [full DEPTH STATES | full-partitioned DEPTH STATES | bounds | one-cut | restore | backup | walk SEED STEPS]"
     );
     tiny::reading(5);
     for defect in data::Defect::ALL {

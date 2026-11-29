@@ -28,6 +28,7 @@ pub(crate) struct Captured {
 pub(crate) struct World {
     pub(crate) defect: Defect,
     pub(crate) restore: Restore,
+    pub(crate) strict_evaluations: bool,
     pub(crate) server: Server,
     pub(crate) store: Store<Disk>,
     pub(crate) observed: Store<Observation>,
@@ -53,6 +54,7 @@ pub(crate) enum Event {
     Act(Mutation, Commit),
     Offer(Submission),
     DeliverSubmission(usize, Number),
+    DecideWithoutReply(usize, Number),
     LoseSubmission(usize, Number),
     DeliverReply(usize, Reply, Commit),
     LoseReply(usize, Number),
@@ -117,6 +119,7 @@ impl World {
         Self {
             defect,
             restore,
+            strict_evaluations: false,
             server,
             store,
             observed: Store::new(Observation::default()),
@@ -162,6 +165,11 @@ impl World {
 
     pub(crate) fn with_pending_limit(mut self, limit: usize) -> Self {
         self.pending_limit = limit;
+        self
+    }
+
+    pub(crate) fn with_strict_evaluations(mut self) -> Self {
+        self.strict_evaluations = true;
         self
     }
 
@@ -342,6 +350,7 @@ impl World {
     }
 
     fn start(&mut self, part: Part, result: Commit) {
+        self.expose_current_cut();
         let mut segment = Segment::new(
             self.server.image(part),
             self.server.refusal_evidence(),
@@ -422,6 +431,7 @@ impl World {
     }
 
     fn tail(&mut self, part: Part, result: Commit) {
+        self.expose_current_cut();
         let pin = self.pins[part.index()].as_ref().unwrap();
         let mut segment = Segment::new(
             self.server.image(part),
@@ -519,10 +529,37 @@ impl World {
             })
     }
 
+    fn expose_current_cut(&mut self) {
+        if self.restore == Restore::KeepExposed {
+            self.server.expose(self.server.decided());
+        }
+    }
+
+    fn deliver_submission(&mut self, index: usize, send_reply: bool) {
+        let packet = self.submissions.remove(index);
+        let before = self.server.decided();
+        let reply = self.server.submit(packet, self.defect);
+        if self.server.decided() != before {
+            let Answer::Outcome(decision) = reply.answer else {
+                unreachable!("the deciding transaction reports its outcome");
+            };
+            self.history.record(&self.server, Some(decision));
+        }
+        if send_reply {
+            if self.restore == Restore::KeepExposed && matches!(reply.answer, Answer::Outcome(_)) {
+                self.server.expose(reply.number);
+            }
+            self.replies.push(reply);
+        }
+    }
+
     fn network_events(&self, events: &mut Vec<Event>) {
         for (index, packet) in self.submissions.iter().enumerate() {
             if self.replies.len() < Self::IN_FLIGHT {
                 events.push(Event::DeliverSubmission(index, packet.action.number));
+            }
+            if self.restore == Restore::KeepExposed {
+                events.push(Event::DecideWithoutReply(index, packet.action.number));
             }
             events.push(Event::LoseSubmission(index, packet.action.number));
         }
@@ -762,18 +799,8 @@ impl Model for World {
         match *event {
             Event::Act(mutation, result) => self.apply_action(mutation, result),
             Event::Offer(packet) => self.submissions.push(packet),
-            Event::DeliverSubmission(index, _) => {
-                let packet = self.submissions.remove(index);
-                let before = self.server.decided();
-                let reply = self.server.submit(packet, self.defect);
-                if self.server.decided() != before {
-                    let Answer::Outcome(decision) = reply.answer else {
-                        unreachable!("the deciding transaction reports its outcome");
-                    };
-                    self.history.record(&self.server, Some(decision));
-                }
-                self.replies.push(reply);
-            }
+            Event::DeliverSubmission(index, _) => self.deliver_submission(index, true),
+            Event::DecideWithoutReply(index, _) => self.deliver_submission(index, false),
             Event::LoseSubmission(index, _) => {
                 self.submissions.remove(index);
             }
@@ -782,6 +809,7 @@ impl Model for World {
                 self.replies.remove(index);
             }
             Event::SendSync(scope, lag) => {
+                self.expose_current_cut();
                 let durable = self.store.durable();
                 let response =
                     self.server
@@ -846,7 +874,7 @@ impl Model for World {
                 self.open = false;
             }
             Event::Restore => {
-                self.server.restore(self.defect);
+                self.server.restore(self.restore, self.defect);
                 self.history.record(&self.server, None);
             }
             Event::Reopen => self.reopen(),
@@ -891,6 +919,10 @@ impl Display for Event {
             Self::DeliverSubmission(slot, number) => {
                 write!(f, "Deliver submission #{number} (slot {slot})")?
             }
+            Self::DecideWithoutReply(slot, number) => write!(
+                f,
+                "Decide submission #{number} without sending a reply (slot {slot})"
+            )?,
             Self::LoseSubmission(slot, number) => {
                 write!(f, "Lose submission #{number} (slot {slot})")?
             }

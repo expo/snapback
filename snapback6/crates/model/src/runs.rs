@@ -33,7 +33,8 @@ pub(crate) fn seed(defect: Defect) {
         | Defect::HideBehind
         | Defect::MinAck
         | Defect::OutrunJoin
-        | Defect::ForgetRepair => unreachable!(),
+        | Defect::ForgetRepair
+        | Defect::ForgetExposure => unreachable!(),
     };
     let run = search::explore_where(
         World::new_partitioned(defect, Restore::KeepDecisions),
@@ -141,7 +142,8 @@ pub(crate) fn selected(
 
 pub(crate) fn restore_reading() {
     use Event::*;
-    let mut world = World::new_partitioned(Defect::None, crate::server::Restore::Literal);
+    let mut world = World::new_partitioned(Defect::None, crate::server::Restore::Literal)
+        .with_strict_evaluations();
     let mut trace = Vec::new();
     macro_rules! step {
         ($pattern:pat) => {{

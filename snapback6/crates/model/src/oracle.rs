@@ -95,7 +95,7 @@ pub(crate) struct Observation {
     pub(crate) refused: BTreeSet<WriteId>,
 }
 
-fn replay(rows: &mut [Rows; 2], action: Action) {
+pub(crate) fn replay(rows: &mut [Rows; 2], action: Action) {
     match action.mutation {
         Mutation::Increment(part) => rows[part.index()].counter += 1,
         Mutation::Capped { part, cap } => {
