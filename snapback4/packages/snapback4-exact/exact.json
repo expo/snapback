@@ -1,0 +1,9 @@
+{
+  "name": "snapback4-exact",
+  "web": {
+    "assets": [
+      "assets/snapback4_device.js",
+      "assets/snapback4_device_bg.wasm"
+    ]
+  }
+}
