@@ -1,5 +1,7 @@
 // @ref LLP 3000.017#24-the-client — one ordered, memory-only lane; only proven renewals coalesce.
 import type { Client, Ephemeral, Link, MutateOptions, Mutation, MutationPromise, Refusal, Signal } from "./contract.ts";
+import { mintId } from "./client.ts";
+import { companionKeysNeedDevice, hasCompanionKeys } from "./companion-keys.ts";
 import { refusal, readResponse, invalidResponse, transportRefusal } from "./http-response.ts";
 import { armKey, armRefusal, armRequest, operationArm, type ArmFence } from "./online-arm-fence.ts";
 
@@ -16,7 +18,11 @@ export function routeMutations(
   function mutate<A, R>(op: Ephemeral<A, R>, args: A): Promise<Signal<R>>;
   function mutate<A, R>(op: Mutation<A, R>, args: A, options?: MutateOptions): MutationPromise<R>;
   function mutate<A, R>(op: Ephemeral<A, R> | Mutation<A, R>, args: A, options?: MutateOptions) {
-    return op.ephemeral ? signal(op, args) : durable(op, args, options);
+    if (!op.ephemeral) return durable(op, args, options);
+    if (hasCompanionKeys(options?.companionKeys)) {
+      return Promise.resolve(failedSignal(options?.id ?? mintId(), companionKeysNeedDevice()));
+    }
+    return signal(op, args);
   }
   return mutate;
 }

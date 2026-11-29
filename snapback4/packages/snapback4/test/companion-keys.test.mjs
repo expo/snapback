@@ -63,6 +63,21 @@ test('the online-only client refuses companion keys before dispatch', async t =>
   assert.deepEqual(await client.pendingWrites(), []);
 });
 
+test('an ephemeral mutation refuses companion keys without sending a signal', async t => {
+  const signals = [];
+  const client = createClient({ url, persona: 'alice', fetch: async input => {
+    const path = new URL(input).pathname;
+    if (path === '/m/typing') signals.push(path);
+    return Response.json({ state: 'sent', result: null });
+  } });
+  t.after(() => client.close());
+  const typing = { kind: 'mutation', name: 'typing', ephemeral: true, renewMs: 1000 };
+  const reply = await client.mutate(typing, {}, { companionKeys: [['draft', null]] });
+  assert.equal(reply.state, 'failed', JSON.stringify(reply));
+  assert.equal(reply.why.code, 'E_ADMISSION_KEYS');
+  assert.deepEqual(signals, []);
+});
+
 test('a dispatched mutation carries its original arguments without companion metadata', { timeout: hangBudget(10) }, async t => {
   const host = await fixture(t);
   const write = await host.client.mutate(send, args, { companionKeys: [['selection', 'device-only-value']] });
