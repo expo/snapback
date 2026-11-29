@@ -107,6 +107,11 @@ impl World {
         self.store.current()
     }
 
+    pub(crate) fn use_shared_cut(mut self) -> Self {
+        self.store = Store::new(self.disk().clone().use_shared_cut());
+        self
+    }
+
     pub(crate) fn packet(&self, action: Action) -> Submission {
         Submission {
             incarnation: self.disk().epoch,
@@ -136,6 +141,15 @@ impl World {
     fn apply_sync(&mut self, index: usize, result: Commit) {
         let response = self.responses.remove(index);
         if response.cut.incarnation < self.disk().epoch {
+            return;
+        }
+        let oversized = self.disk().stage_oversized(&response);
+        if oversized.contains(&true) {
+            let builds = Part::BOTH
+                .into_iter()
+                .filter(|part| oversized[part.index()])
+                .map(|part| (part, Self::response_segment(&response, part)));
+            self.allocate(builds, result);
             return;
         }
         let mut disk = self.disk().clone();
@@ -183,39 +197,56 @@ impl World {
     }
 
     fn start(&mut self, part: Part, result: Commit) {
-        let segment = Segment::new(
+        let mut segment = Segment::new(
             self.server.image(part),
             self.server.refusal_evidence(),
             None,
         );
-        self.allocate(part, segment, result);
+        if self.disk().shared.is_some() {
+            segment.companion = Some(self.server.truth()[part.other().index()].clone());
+        }
+        self.allocate([(part, segment)], result);
     }
 
     fn start_pinned(&mut self, index: usize, part: Part, result: Commit) {
         let response = self.responses.remove(index);
+        let segment = Self::response_segment(&response, part);
+        self.allocate([(part, segment)], result);
+    }
+
+    fn response_segment(response: &Response, part: Part) -> Segment {
         let image = Image {
             cut: response.cut,
             rows: response.images[part.index()].as_ref().unwrap().clone(),
         };
-        let segment = Segment::new(image, response.refusals.clone(), None);
-        self.allocate(part, segment, result);
+        let mut segment = Segment::new(image, response.refusals.clone(), None);
+        segment.companion = response.images[part.other().index()].clone();
+        segment
     }
 
-    fn allocate(&mut self, part: Part, segment: Segment, result: Commit) {
+    fn allocate(&mut self, builds: impl IntoIterator<Item = (Part, Segment)>, result: Commit) {
         let mut disk = self.disk().clone();
-        let version = disk.allocate(part, segment.image.cut, self.defect);
+        let builds: Vec<_> = builds
+            .into_iter()
+            .map(|(part, segment)| {
+                let version = disk.allocate(part, segment.image.cut, self.defect);
+                (part, version, segment)
+            })
+            .collect();
         self.commit(disk, Durability::Strict, result);
         if result != Commit::UnknownAbsent {
-            if version <= self.allocated_through {
-                self.duplicate_version = Some(version);
-            } else {
-                self.allocated_through = version;
+            for (part, version, segment) in builds {
+                if version <= self.allocated_through {
+                    self.duplicate_version = Some(version);
+                } else {
+                    self.allocated_through = version;
+                }
+                self.pins[part.index()] = Some(Rc::new(Pin {
+                    version,
+                    base: segment,
+                    tail: None,
+                }));
             }
-            self.pins[part.index()] = Some(Rc::new(Pin {
-                version,
-                base: segment,
-                tail: None,
-            }));
         }
     }
 
@@ -233,13 +264,18 @@ impl World {
     }
 
     fn tail(&mut self, part: Part, result: Commit) {
+        let shared = self.disk().shared.is_some();
         let pin = Rc::make_mut(self.pins[part.index()].as_mut().unwrap());
         let tail = pin.tail.get_or_insert_with(|| {
-            Segment::new(
+            let mut segment = Segment::new(
                 self.server.image(part),
                 self.server.refusal_evidence(),
                 Some(&pin.base.image.rows),
-            )
+            );
+            if shared {
+                segment.companion = Some(self.server.truth()[part.other().index()].clone());
+            }
+            segment
         });
         let cut = tail.image.cut;
         let mut disk = self.disk().clone();
@@ -338,7 +374,12 @@ impl World {
             }
         }
         if self.responses.len() < Self::IN_FLIGHT {
-            for scope in Scope::ALL {
+            let scopes = if disk.shared.is_some() {
+                &[Scope::Both][..]
+            } else {
+                &Scope::ALL
+            };
+            for &scope in scopes {
                 events.push(Event::SendSync(scope, false));
                 if self.server.head() != 0 {
                     events.push(Event::SendSync(scope, true));
@@ -350,13 +391,18 @@ impl World {
                 Commit::ALL
                     .map(|result| Event::DeliverSync(index, response.scope, response.cut, result)),
             );
-            if let Scope::One(part) = response.scope
-                && response.cut.incarnation >= disk.epoch
-                && disk.attempts[part.index()].is_none()
+            if response.cut.incarnation >= disk.epoch
+                && (disk.shared.is_some() || matches!(response.scope, Scope::One(_)))
             {
-                events.extend(
-                    Commit::ALL.map(|result| Event::StartPinned(index, part, response.cut, result)),
-                );
+                for &part in response.scope.parts() {
+                    if disk.attempts[part.index()].is_none() {
+                        events.extend(
+                            Commit::ALL.map(|result| {
+                                Event::StartPinned(index, part, response.cut, result)
+                            }),
+                        );
+                    }
+                }
             }
         }
     }

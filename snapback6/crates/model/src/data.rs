@@ -17,6 +17,13 @@ impl Part {
     pub(crate) fn index(self) -> usize {
         self as usize
     }
+
+    pub(crate) fn other(self) -> Self {
+        match self {
+            Self::A => Self::B,
+            Self::B => Self::A,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
@@ -42,6 +49,21 @@ impl Rows {
 
     pub(crate) fn row_count(&self) -> usize {
         self.messages.len() + 2
+    }
+
+    pub(crate) fn changed_keys(&self, next: &Self) -> usize {
+        usize::from(self.counter != next.counter)
+            + usize::from(self.count != next.count)
+            + self
+                .messages
+                .iter()
+                .filter(|(id, tag)| next.messages.get(id) != Some(tag))
+                .count()
+            + next
+                .messages
+                .keys()
+                .filter(|id| !self.messages.contains_key(id))
+                .count()
     }
 }
 

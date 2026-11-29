@@ -1,6 +1,7 @@
 mod client;
 mod data;
 mod invariants;
+mod one_cut;
 mod runs;
 mod search;
 mod server;
@@ -11,6 +12,10 @@ mod world;
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.as_slice() == ["one-cut"] {
+        one_cut::reading();
+        return;
+    }
     if let [command, seed, steps] = args.as_slice()
         && command == "walk"
     {
@@ -23,7 +28,10 @@ fn main() {
         walk::run(seed, steps.parse().expect("number of walk events"));
         return;
     }
-    assert!(args.is_empty(), "Usage: snapback6-model [walk SEED STEPS]");
+    assert!(
+        args.is_empty(),
+        "Usage: snapback6-model [one-cut | walk SEED STEPS]"
+    );
     tiny::reading(5);
     for defect in data::Defect::ALL {
         runs::seed(defect);

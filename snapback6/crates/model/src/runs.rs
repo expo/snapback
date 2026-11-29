@@ -53,7 +53,7 @@ pub(crate) fn seed(defect: Defect) {
 
 // These are subsets of the ordinary event generator. For the deeper seeds
 // each retains a path attaining the causal lower bound in LANE-REPORT.md.
-fn focused(defect: Defect, event: Event) -> bool {
+pub(crate) fn focused(defect: Defect, event: Event) -> bool {
     use Event::*;
     match defect {
         Defect::RelaxedRefusal => matches!(

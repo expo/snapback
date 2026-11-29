@@ -50,6 +50,12 @@ pub(crate) struct Attempt {
     pub(crate) tail: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct SharedCut {
+    pub(crate) cut: Cut,
+    pub(crate) detached: [bool; 2],
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct Disk {
     pub(crate) epoch: u32,
@@ -63,9 +69,14 @@ pub(crate) struct Disk {
     pub(crate) local: BTreeMap<WriteId, LocalKey>,
     pub(crate) refused: BTreeMap<WriteId, Decision>,
     pub(crate) overlay_stamp: u64,
+    pub(crate) shared: Option<SharedCut>,
 }
 
 impl Disk {
+    // The toy budget counts changed data keys. Fixed metadata and the bounded
+    // intent queue have their own reserved space in an atomic batch.
+    pub(crate) const SYNC_KEYS: usize = 2;
+
     pub(crate) fn new(server: &Server) -> Self {
         let mut disk = Self {
             epoch: server.incarnation,
@@ -79,6 +90,7 @@ impl Disk {
             local: BTreeMap::new(),
             refused: BTreeMap::new(),
             overlay_stamp: 0,
+            shared: None,
         };
         for part in Part::BOTH {
             let image = server.image(part);
@@ -94,11 +106,24 @@ impl Disk {
         disk
     }
 
+    pub(crate) fn use_shared_cut(mut self) -> Self {
+        self.shared = Some(SharedCut {
+            cut: self.cut(Part::A),
+            detached: [false; 2],
+        });
+        self
+    }
+
     pub(crate) fn active(&self, part: Part) -> &Version {
         &self.versions[&(part, self.current[part.index()])]
     }
 
     pub(crate) fn cut(&self, part: Part) -> Cut {
+        if let Some(shared) = self.shared
+            && !shared.detached[part.index()]
+        {
+            return shared.cut;
+        }
         self.active(part).seal.unwrap().cut
     }
 
@@ -225,6 +250,9 @@ impl Disk {
         if incarnation > self.epoch {
             self.epoch = incarnation;
             self.attempts = [None; 2];
+            if let Some(shared) = &mut self.shared {
+                shared.detached = [true; 2];
+            }
         }
     }
 
@@ -245,6 +273,11 @@ impl Disk {
             return;
         }
         self.observe_epoch(response.cut.incarnation);
+        if self.shared.is_some() {
+            self.install_shared(response, defect);
+            self.settle(&response.refusals, defect);
+            return;
+        }
         for &part in response.scope.parts() {
             let old = self.cut(part);
             let cut = response.cut;
@@ -261,12 +294,7 @@ impl Disk {
             if defect == Defect::MissingDecided {
                 seal.cut.decided = old.decided;
             }
-            let version = self
-                .versions
-                .get_mut(&(part, self.current[part.index()]))
-                .unwrap();
-            version.rows.clone_from(rows);
-            version.seal = Some(seal);
+            self.write_image(part, rows, seal);
         }
         self.settle(&response.refusals, defect);
     }
@@ -291,6 +319,9 @@ impl Disk {
 
     pub(crate) fn allocate(&mut self, part: Part, cut: Cut, defect: Defect) -> VersionId {
         self.observe_epoch(cut.incarnation);
+        if let Some(shared) = &mut self.shared {
+            shared.detached[part.index()] = true;
+        }
         let version = match (defect, self.abandoned[part.index()]) {
             (Defect::ReuseVersion, Some(id)) => id,
             _ => {
@@ -311,6 +342,10 @@ impl Disk {
 
     pub(crate) fn abandon(&mut self, part: Part, defect: Defect) {
         let attempt = self.attempts[part.index()].take().unwrap();
+        let old = self.cut(part);
+        if let Some(shared) = &mut self.shared {
+            shared.detached[part.index()] = old != shared.cut || old.incarnation != self.epoch;
+        }
         if defect == Defect::ReuseVersion {
             self.abandoned[part.index()] = Some(attempt.version);
         }
@@ -334,7 +369,7 @@ impl Disk {
         let attempt = self.attempts[part.index()].unwrap();
         let old = self.cut(part);
         let cut = segment.image.cut;
-        let Some(version) = self.versions.get_mut(&(part, attempt.version)) else {
+        let Some(version) = self.versions.get(&(part, attempt.version)) else {
             return false;
         };
         let expected = Seal::for_image(cut, &segment.image.rows);
@@ -352,7 +387,14 @@ impl Disk {
         {
             return false;
         }
-        version.seal = Some(expected);
+        let mut seal = expected;
+        if self.shared.is_some() && !self.join_shared(part, segment, &mut seal) {
+            return false;
+        }
+        self.versions
+            .get_mut(&(part, attempt.version))
+            .unwrap()
+            .seal = Some(seal);
         self.current[part.index()] = attempt.version;
         self.attempts[part.index()] = None;
         self.settle(&segment.refusals, defect);
@@ -371,6 +413,92 @@ impl Disk {
         if version.rows.messages.pop_first().is_none() {
             self.versions.remove(&key);
         }
+    }
+
+    fn write_image(&mut self, part: Part, rows: &Rows, seal: Seal) {
+        let version = self
+            .versions
+            .get_mut(&(part, self.current[part.index()]))
+            .unwrap();
+        version.rows.clone_from(rows);
+        version.seal = Some(seal);
+    }
+
+    fn fresh_shared(&self, cut: Cut) -> Option<SharedCut> {
+        let shared = self.shared?;
+        (cut.incarnation == self.epoch
+            && cut.incarnation == shared.cut.incarnation
+            && cut.generation == Server::GENERATION
+            && cut.head >= shared.cut.head
+            && cut.decided >= shared.cut.decided
+            && shared.detached != [true; 2])
+            .then_some(shared)
+    }
+
+    pub(crate) fn stage_oversized(&self, response: &Response) -> [bool; 2] {
+        let Some(shared) = self.fresh_shared(response.cut) else {
+            return [false; 2];
+        };
+        let changes: usize = Part::BOTH
+            .into_iter()
+            .filter(|part| !shared.detached[part.index()])
+            .map(|part| {
+                self.active(part)
+                    .rows
+                    .changed_keys(response.images[part.index()].as_ref().unwrap())
+            })
+            .sum();
+        Part::BOTH.map(|part| changes > Self::SYNC_KEYS && !shared.detached[part.index()])
+    }
+
+    fn install_shared(&mut self, response: &Response, defect: Defect) {
+        assert_eq!(response.scope, Scope::Both);
+        let Some(mut shared) = self.fresh_shared(response.cut) else {
+            return;
+        };
+        shared.cut = Cut {
+            watermark: shared.cut.watermark.max(response.cut.watermark),
+            decided: if defect == Defect::MissingDecided {
+                shared.cut.decided
+            } else {
+                response.cut.decided
+            },
+            ..response.cut
+        };
+        for part in Part::BOTH {
+            if !shared.detached[part.index()] {
+                let rows = response.images[part.index()].as_ref().unwrap();
+                let mut seal = Seal::for_image(response.cut, rows);
+                seal.cut = shared.cut;
+                self.write_image(part, rows, seal);
+            }
+        }
+        self.shared = Some(shared);
+    }
+
+    fn join_shared(&mut self, part: Part, segment: &Segment, seal: &mut Seal) -> bool {
+        let mut shared = self.shared.unwrap();
+        let cut = seal.cut;
+        if cut.incarnation == shared.cut.incarnation {
+            if cut.head < shared.cut.head || cut.decided < shared.cut.decided {
+                return false;
+            }
+            seal.cut.watermark = cut.watermark.max(shared.cut.watermark);
+        }
+        let peer = part.other();
+        if !shared.detached[peer.index()] {
+            let rows = segment.companion.as_ref().unwrap();
+            if self.active(peer).rows.changed_keys(rows) > Self::SYNC_KEYS {
+                // The peer must stage its changes before this version can
+                // join. Publishing here would split two attached cuts.
+                return false;
+            }
+            self.write_image(peer, rows, Seal::for_image(seal.cut, rows));
+        }
+        shared.cut = seal.cut;
+        shared.detached[part.index()] = false;
+        self.shared = Some(shared);
+        true
     }
 }
 
@@ -401,6 +529,7 @@ pub(crate) struct Segment {
     pub(crate) image: Image,
     pub(crate) refusals: Vec<Decision>,
     pub(crate) writes: Vec<RowWrite>,
+    pub(crate) companion: Option<Rows>,
 }
 
 impl Segment {
@@ -428,6 +557,7 @@ impl Segment {
             image,
             refusals,
             writes,
+            companion: None,
         }
     }
 }
