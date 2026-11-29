@@ -1,0 +1,15 @@
+{
+  "name": "exact3-chat-example",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "End-to-end Exact3 reference Chat app backed by Snapback 4's apps/chat schema and frozen-clock simulator.",
+  "dependencies": {
+    "snapback4-exact": "file:../../packages/snapback4-exact"
+  },
+  "scripts": {
+    "schema": "snapback4 schema ../../apps/chat --format exact --out ./snapback/generated/chat.exact.json",
+    "verify": "exact verify --sim-backend \"snapback4 sim ../../apps/chat --clock 1700000000000\" --json",
+    "build-web": "exact --static-web build . --out ./dist"
+  }
+}

@@ -1,0 +1,61 @@
+use Messages, SendResult, thread, send from "./snapback/generated/chat.exact.json"
+
+routes nav
+  room "/"
+  roomById "/rooms/:id"
+  notfound
+
+component ChatApp
+  state draft = ""
+  derive activeRoom = top(nav).name == "roomById" ? top(nav).params.id : "conv-1"
+  resource messages = thread(conversationId=activeRoom) as shape Messages[] else empty()
+  mutation sent as shape SendResult refreshes messages
+
+  action goHome
+    nav = go(nav, path("room"))
+
+  action editDraft(v: string)
+    draft = v
+
+  action sendMessage
+    if activeRoom != "" and draft != ""
+      send sent = send(conversationId=activeRoom, body=draft)
+      draft = ""
+
+  view
+    main navigationKey=`${top(nav).id}`
+      if top(nav).name == "room" or top(nav).name == "roomById"
+        column navigationKey=`${top(nav).id}` padding=16 gap=12 testId="chat-screen"
+          row gap=8
+            h1 `Room ${activeRoom}` testId="room-title"
+            if pending(messages)
+              text "Loading…" testId="messages-loading"
+            if failed(messages)
+              text "Access denied" testId="messages-denied"
+            if not pending(messages) and not failed(messages)
+              text "Ready" testId="messages-ready"
+          if failed(messages)
+            text "You do not have access to this conversation." testId="denied-banner"
+          if not pending(messages) and not failed(messages)
+            column gap=8 testId="message-list"
+              for msg in messages.slice(0, 50) key=msg.id
+                column padding=10 gap=4 testId=`message-${msg.id}`
+                  row gap=8
+                    text msg.authorId font-weight=600 testId=`author-${msg.id}`
+                    if match msg.pending { case some(v) => v, case none => false }
+                      text "Pending" font-size=12 testId=`pending-${msg.id}`
+                  text match msg.body { case some(v) => v, case none => "[attachment]" } testId=`body-${msg.id}`
+          row gap=8 testId="composer"
+            input value=draft input=editDraft aria-label="Message" placeholder="Write a message…" testId="composer-input"
+            button press=sendMessage testId="send-button"
+              text "Send"
+          if pending(sent)
+            text "Sending…" testId="send-pending"
+          if failed(sent)
+            text "Could not send message." testId="send-error"
+      if top(nav).name == "notfound"
+        column navigationKey=`${top(nav).id}` padding=16 gap=8 testId="not-found"
+          h1 "Conversation not found" testId="not-found-title"
+          text `No route matches ${top(nav).url}.` testId="not-found-message"
+          button press=goHome testId="not-found-home"
+            text "Back to chat"

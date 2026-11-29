@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Read, Write } from "snapback4/contract";
@@ -70,6 +70,45 @@ describe("exact.json web.assets manifest", () => {
     ]);
     expect(DEFAULT_WASM_GLUE_ASSET_URL).toBe("/assets/snapback4-exact/assets/snapback4_device.js");
     expect(DEFAULT_WASM_ASSET_URL).toBe("/assets/snapback4-exact/assets/snapback4_device_bg.wasm");
+  });
+
+  test("matches Exact3 contract/cli/src/native/slot.rs native manifest schema", () => {
+    const exactJson = JSON.parse(readFileSync(resolve(pkgRoot, "exact.json"), "utf8")) as {
+      native?: {
+        rust?: unknown;
+        class?: unknown;
+        link?: unknown;
+        prewarmSafe?: unknown;
+        library?: unknown;
+      };
+    };
+
+    expect(exactJson.native).toBeObject();
+    const native = exactJson.native!;
+    expect(typeof native.rust).toBe("string");
+    expect(existsSync(resolve(pkgRoot, native.rust as string))).toBe(true);
+
+    expect(typeof native.class).toBe("string");
+    expect(native.class as string).toMatch(/^[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)*$/);
+
+    expect(typeof native.link).toBe("string");
+    expect(native.link as string).toMatch(/^[A-Za-z_][A-Za-z0-9_-]*$/);
+
+    expect(typeof native.prewarmSafe).toBe("boolean");
+    expect(native.prewarmSafe).toBe(false);
+
+    expect(native.library).toBeObject();
+    expect(Array.isArray(native.library)).toBe(false);
+    for (const [triple, entry] of Object.entries(native.library as Record<string, unknown>)) {
+      expect(triple).toMatch(/^[A-Za-z0-9_-]+$/);
+      expect(entry).toBeObject();
+      const artifact = entry as Record<string, unknown>;
+      expect(typeof artifact.url).toBe("string");
+      expect((artifact.url as string).length).toBeGreaterThan(0);
+      expect(artifact.url as string).not.toMatch(/[\s\x00-\x1f]/);
+      expect(typeof artifact.sha256).toBe("string");
+      expect(artifact.sha256 as string).toMatch(/^[0-9a-f]{64}$/);
+    }
   });
 });
 

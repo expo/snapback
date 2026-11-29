@@ -18,6 +18,9 @@
     "exact.json",
     "src",
     "assets",
+    "native/Cargo.toml",
+    "native/src",
+    "scripts",
     "README.md"
   ],
   "peerDependencies": {
@@ -25,6 +28,7 @@
   },
   "scripts": {
     "sync-wasm": "node scripts/sync-wasm.mjs",
+    "build-native": "node scripts/build-native.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "bun test"
   },
