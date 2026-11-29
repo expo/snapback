@@ -19,6 +19,7 @@ pub(crate) struct Submission {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum Answer {
     Outcome(Decision),
+    GenerationMismatch(Decision),
     Decided,
     Gap,
     Incarnation,
@@ -53,6 +54,7 @@ struct State {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct Server {
     pub(crate) incarnation: u32,
+    pub(crate) generation: u32,
     live: Arc<State>,
     previous: Option<Arc<State>>,
     pub(crate) evaluations: BTreeMap<WriteId, u32>,
@@ -65,6 +67,7 @@ impl Server {
     pub(crate) fn new() -> Self {
         Self {
             incarnation: 1,
+            generation: Self::GENERATION,
             live: Arc::new(State {
                 rows: Rows::initial(),
                 head: 0,
@@ -133,17 +136,21 @@ impl Server {
                 Answer::Decided
             }
         } else if let Some(decision) = self.live.outcomes.get(&action.number) {
-            if submission.digest == decision.digest {
-                Answer::Outcome(*decision)
-            } else {
+            if submission.digest != decision.digest {
                 Answer::Mismatch
+            } else if decision.action.pinned.generation != self.generation
+                && defect != Defect::HideGenerationMismatch
+            {
+                Answer::GenerationMismatch(*decision)
+            } else {
+                Answer::Outcome(*decision)
             }
         } else if action.number != self.live.decided + 1 {
             Answer::Gap
         } else {
             self.previous = Some(self.live.clone());
             let live = Arc::make_mut(&mut self.live);
-            let outcome = if action.pinned.generation != Self::GENERATION {
+            let outcome = if action.pinned.generation != self.generation {
                 Outcome::Refused
             } else {
                 let evaluation = evaluate(&live.rows, action);
@@ -209,7 +216,7 @@ impl Server {
         let head = self.live.head;
         Cut {
             incarnation: self.incarnation,
-            generation: Self::GENERATION,
+            generation: self.generation,
             head,
             watermark: if lag { head.saturating_sub(1) } else { head },
             decided: self.live.decided,

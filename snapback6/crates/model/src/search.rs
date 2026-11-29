@@ -56,6 +56,36 @@ pub(crate) fn bounded<M: Model>(initial: M, depth: usize, states: usize) -> Boun
     bounded_where(initial, depth, states, |_| true)
 }
 
+pub(crate) fn check_clean<M: Model>(label: &str, initial: M, depth: usize) {
+    let run = bounded(initial, depth, 200_000);
+    let search = run.search;
+    if let Some(failure) = search.failure {
+        panic!(
+            "Unseeded {label} failed at depth {}, {} states\n{failure}",
+            search.depth, search.states
+        );
+    }
+    assert!(
+        run.complete,
+        "{label} hit the state cap at depth {}",
+        search.depth
+    );
+    println!(
+        "Clean {label}: depth {}, {} states",
+        search.depth, search.states
+    );
+}
+
+pub(crate) fn check_seed<M: Model>(label: &str, initial: M, depth: usize, check: &str) {
+    let search = bounded(initial, depth, 200_000).search;
+    let failure = search.failure.expect("seed escaped its focused alphabet");
+    println!(
+        "Seed {label}: depth {}, {} states\n{failure}",
+        search.depth, search.states
+    );
+    assert!(failure.reason.starts_with(check), "{failure}");
+}
+
 pub(crate) fn bounded_where<M: Model>(
     initial: M,
     max_depth: usize,

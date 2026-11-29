@@ -121,6 +121,7 @@ fn labels(event: Event) -> [Option<&'static str>; 2] {
         Restore => "restore",
         Reopen => "reopen",
         CertifyOpen(_) => "certify open",
+        Deploy => "deploy program",
     };
     let fault = match event.outcome() {
         Commit::Known => None,

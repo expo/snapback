@@ -4,7 +4,7 @@ use crate::oracle::{History, Observation, ReadAt};
 use crate::search::Model;
 use crate::server::{Answer, Reply, Response, Restore, Server, Submission};
 use crate::store::{Commit, Durability, Recovery, Store};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Display};
 use std::sync::Arc;
 
@@ -46,6 +46,8 @@ pub(crate) struct World {
     pub(crate) app_accepted: BTreeSet<WriteId>,
     pub(crate) app_not_saved: Option<(WriteId, Commit)>,
     pub(crate) app_refused: BTreeSet<WriteId>,
+    pub(crate) app_generation_mismatches: BTreeMap<WriteId, Decision>,
+    deployments: bool,
     pub(crate) allocated_through: VersionId,
     pub(crate) duplicate_version: Option<VersionId>,
     unexposed_versions: Vec<(Part, VersionId)>,
@@ -79,6 +81,7 @@ pub(crate) enum Event {
     Restore,
     Reopen,
     CertifyOpen(Certify),
+    Deploy,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -146,6 +149,8 @@ impl World {
             app_accepted: BTreeSet::new(),
             app_not_saved: None,
             app_refused: BTreeSet::new(),
+            app_generation_mismatches: BTreeMap::new(),
+            deployments: false,
             allocated_through: 2,
             duplicate_version: None,
             unexposed_versions: vec![],
@@ -187,6 +192,11 @@ impl World {
     pub(crate) fn with_recovery(mut self, recovery: Recovery) -> Self {
         self.store = self.store.with_recovery(recovery);
         self.observed = self.observed.with_recovery(recovery);
+        self
+    }
+
+    pub(crate) fn with_deployment(mut self) -> Self {
+        self.deployments = true;
         self
     }
 
@@ -295,6 +305,21 @@ impl World {
     fn apply_reply(&mut self, index: usize, result: Commit) {
         let reply = self.replies.remove(index);
         if reply.incarnation != self.disk().epoch {
+            return;
+        }
+        if let Answer::GenerationMismatch(original) = reply.answer {
+            let id = original.action.id;
+            // @ref LLP 3000.043#4-the-wire-a-response-says-what-it-includes — program drift is distinct from a refusal of the action.
+            self.app_generation_mismatches.insert(id, original);
+            if self.defect == Defect::FailGenerationMismatch {
+                self.app_refused.insert(id);
+            }
+            if self.defect == Defect::DropMismatchedIntent {
+                let mut disk = self.disk().clone();
+                disk.intents.remove(&original.action.number);
+                disk.overlay_stamp = disk.stamp();
+                self.commit(disk, Durability::Relaxed, result);
+            }
             return;
         }
         let Answer::Outcome(decision) = reply.answer else {
@@ -588,7 +613,12 @@ impl World {
             self.history.record(&self.server, Some(decision));
         }
         if send_reply {
-            if self.restore == Restore::KeepExposed && matches!(reply.answer, Answer::Outcome(_)) {
+            if self.restore == Restore::KeepExposed
+                && matches!(
+                    reply.answer,
+                    Answer::Outcome(_) | Answer::GenerationMismatch(_)
+                )
+            {
                 self.server.expose(reply.number);
             }
             self.replies.push(reply);
@@ -841,6 +871,9 @@ impl Model for World {
         if self.server.can_restore(self.restore, self.defect) {
             events.push(Event::Restore);
         }
+        if self.deployments && self.server.generation == Server::GENERATION {
+            events.push(Event::Deploy);
+        }
         events
     }
 
@@ -937,6 +970,7 @@ impl Model for World {
             Event::CertifyOpen(Certify::StrictCommit) => {
                 self.commit(self.disk().clone(), Durability::Strict, Commit::Known);
             }
+            Event::Deploy => self.server.generation += 1,
         }
     }
 
@@ -993,6 +1027,9 @@ impl Display for Event {
                 )?;
                 match reply.answer {
                     Answer::Outcome(decision) => write!(f, "{:?}", decision.outcome)?,
+                    Answer::GenerationMismatch(original) => {
+                        write!(f, "{:?} with a generation mismatch", original.outcome)?
+                    }
                     other => write!(f, "{other:?}")?,
                 }
             }
@@ -1050,6 +1087,7 @@ impl Display for Event {
             Self::CertifyOpen(Certify::StrictCommit) => {
                 write!(f, "Complete a strict commit after open")?
             }
+            Self::Deploy => write!(f, "Deploy the next program generation")?,
         }
         match self.outcome() {
             Commit::Known => Ok(()),

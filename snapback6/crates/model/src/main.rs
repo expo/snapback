@@ -2,6 +2,7 @@ mod backup;
 mod bounds;
 mod client;
 mod data;
+mod generation;
 mod invariants;
 mod one_cut;
 mod oracle;
@@ -12,6 +13,7 @@ mod search;
 mod server;
 mod store;
 mod tiny;
+mod visibility;
 mod walk;
 mod world;
 
@@ -34,6 +36,18 @@ fn main() {
     }
     if args.as_slice() == ["backup"] {
         backup::reading();
+        return;
+    }
+    if args.as_slice() == ["installations"] {
+        backup::installations();
+        return;
+    }
+    if args.as_slice() == ["generation"] {
+        generation::reading();
+        return;
+    }
+    if args.as_slice() == ["visibility"] {
+        visibility::reading();
         return;
     }
     if args.as_slice() == ["restore"] {
@@ -62,7 +76,7 @@ fn main() {
     }
     assert!(
         args.is_empty(),
-        "Usage: snapback6-model [full DEPTH STATES | full-partitioned DEPTH STATES | bounds | one-cut | restore | backup | walk SEED STEPS]"
+        "Usage: snapback6-model [full DEPTH STATES | full-partitioned DEPTH STATES | bounds | one-cut | restore | backup | installations | generation | visibility | walk SEED STEPS]"
     );
     tiny::reading(5);
     for defect in data::Defect::ALL {

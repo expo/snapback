@@ -276,6 +276,9 @@ pub(crate) enum Defect {
     ForgetRepair,
     ForgetExposure,
     ReportBeforeCertification,
+    HideGenerationMismatch,
+    FailGenerationMismatch,
+    DropMismatchedIntent,
 }
 
 impl Defect {

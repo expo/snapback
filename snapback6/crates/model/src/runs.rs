@@ -35,7 +35,10 @@ pub(crate) fn seed(defect: Defect) {
         | Defect::OutrunJoin
         | Defect::ForgetRepair
         | Defect::ForgetExposure
-        | Defect::ReportBeforeCertification => unreachable!(),
+        | Defect::ReportBeforeCertification
+        | Defect::HideGenerationMismatch
+        | Defect::FailGenerationMismatch
+        | Defect::DropMismatchedIntent => unreachable!(),
     };
     let run = search::explore_where(
         World::new_partitioned(defect, Restore::KeepDecisions),

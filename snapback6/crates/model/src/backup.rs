@@ -62,6 +62,7 @@ enum Defect {
     ChangeWriteId,
     DropWriteRecord,
     UnscopedRoot,
+    UserWideSync,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -433,6 +434,21 @@ impl World {
         world
     }
 
+    fn independent(collision: bool, defect: Defect) -> Self {
+        let mut world = Self::new(defect);
+        let installation = if collision { 1 } else { 2 };
+        world.clients[1] = Some(Client::new(Image::new(
+            installation,
+            INCARNATION,
+            0,
+            world.server.rows.clone(),
+            defect,
+        )));
+        world.booted = true;
+        world.next_installation = 3;
+        world
+    }
+
     fn client(&self, slot: usize) -> &Client {
         self.clients[slot].as_ref().unwrap()
     }
@@ -551,9 +567,31 @@ impl World {
 
     fn sync(&mut self, slot: usize) -> Packet {
         let request = self.client(slot).request(slot);
+        let mut frontier = self.server.frontier(&request, self.defect);
+        if self.defect == Defect::UserWideSync
+            && let Some(ledger) = self
+                .server
+                .installations
+                .values()
+                .max_by_key(|l| l.chain.number())
+        {
+            frontier.decided = ledger.chain.number();
+            frontier.chain.ids.clone_from(&ledger.chain.ids);
+        }
+        let decided = self
+            .history
+            .iter()
+            .filter(|cut| {
+                cut.advanced
+                    .is_some_and(|(installation, _)| installation == request.installation)
+            })
+            .count();
+        if frontier.decided as usize != decided {
+            self.fault = Some("Sync advertised another installation's decided prefix");
+        }
         Packet::Sync {
             slot,
-            frontier: self.server.frontier(&request, self.defect),
+            frontier,
             cut: self.server.head,
             rows: self.server.rows.clone(),
         }
@@ -614,6 +652,57 @@ impl World {
             action: intent.action,
             chain: intent.chain.clone(),
         }
+    }
+}
+
+pub(crate) fn installations() {
+    search::check_clean(
+        "distinct installations of one user",
+        World::independent(false, Defect::None),
+        8,
+    );
+    search::check_seed(
+        "use the user's prefix across installations",
+        World::independent(false, Defect::UserWideSync),
+        8,
+        "Sync advertised another installation",
+    );
+    search::check_clean(
+        "independent installations with colliding ids",
+        World::independent(true, Defect::None),
+        8,
+    );
+    search::check_seed(
+        "retire by number after an installation id collision",
+        World::independent(true, Defect::RetireBlindly),
+        8,
+        "Invariant 1",
+    );
+    let mut world = World::independent(true, Defect::None);
+    use Event::*;
+    for event in [
+        Admit(0, Part::A),
+        Admit(1, Part::A),
+        Offer(0, 1),
+        Offer(1, 1),
+        Submit(0),
+        Submit(0),
+        Receive(1),
+        Recover(1),
+        Offer(1, 1),
+        Submit(1),
+        Sync(0),
+        Sync(1),
+        Receive(0),
+        Receive(0),
+    ] {
+        step(&mut world, event);
+    }
+    assert_eq!(world.server.rows[0].counter, 12);
+    assert!(world.packets.is_empty());
+    for client in world.clients.iter().flatten() {
+        assert!(client.store.current().pending.is_empty());
+        assert_eq!(client.store.current().view(), world.server.rows);
     }
 }
 
@@ -961,5 +1050,10 @@ mod tests {
     #[test]
     fn copied_store_hash_chain() {
         super::reading();
+    }
+
+    #[test]
+    fn same_user_installations_have_independent_prefixes() {
+        super::installations();
     }
 }

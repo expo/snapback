@@ -7,6 +7,32 @@ use crate::world::{Event, World};
 impl World {
     pub(crate) fn check(&self, prior: Option<(&Self, &Event)>) -> Option<String> {
         let disk = self.disk();
+        if let Some((before, Event::DeliverSubmission(index, _))) = prior {
+            let packet = before.submissions[*index];
+            if packet.incarnation == before.server.incarnation
+                && packet.action.number > before.server.ack()
+                && let Some(original) = before.history.decision(packet.action)
+                && original.action.pinned.generation != before.server.generation
+                && self.replies.last().unwrap().answer != Answer::GenerationMismatch(original)
+            {
+                return Some(
+                    "Generation retry did not return its original decision with a mismatch".into(),
+                );
+            }
+        }
+        if let Some((_, Event::DeliverReply(_, reply, _))) = prior
+            && let Answer::GenerationMismatch(original) = reply.answer
+            && reply.incarnation == self.server.incarnation
+        {
+            let id = original.action.id;
+            if self.app_generation_mismatches.get(&id) != Some(&original)
+                || (self.app_refused.contains(&id) && original.outcome == Outcome::Accepted)
+            {
+                return Some(
+                    "Generation mismatch was hidden or reported as an action failure".into(),
+                );
+            }
+        }
 
         for (&number, intent) in &disk.intents {
             if !disk.local.get(&intent.action.id).is_some_and(|local| {
