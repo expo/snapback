@@ -101,7 +101,6 @@ impl Probe {
         if observation.versions[index] != base.version
             || (local.incarnation, local.head, local.decided)
                 != (base.cut.incarnation, base.cut.head, base.cut.decided)
-            || !before.world.disk().behind()[index]
         {
             return None;
         }

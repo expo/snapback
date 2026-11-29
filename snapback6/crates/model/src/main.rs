@@ -29,6 +29,10 @@ mod world;
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.as_slice() == ["forms2-part4"] {
+        backup::collision::attached::reading();
+        return;
+    }
     if args.as_slice() == ["forms2-part3"] {
         form_costs::ordered::reading();
         return;
@@ -139,7 +143,7 @@ fn main() {
     }
     assert!(
         args.is_empty(),
-        "Usage: snapback6-model [forms-s | forms | forms-costs | forms-join | full DEPTH STATES | full-partitioned DEPTH STATES | bounds | one-cut | restore | multi-restore | backup | installations | generation | visibility | host-reads | delta | completion | stream-expiry | join-fairness | walk SEED STEPS]"
+        "Usage: snapback6-model [forms-s | forms | forms-costs | forms-join | forms2-part1 | forms2-part2 | forms2-part3 | forms2-part4 | full DEPTH STATES | full-partitioned DEPTH STATES | bounds | one-cut | restore | multi-restore | backup | installations | generation | visibility | host-reads | delta | completion | stream-expiry | join-fairness | walk SEED STEPS]"
     );
     tiny::reading(5);
     for defect in data::Defect::ALL {

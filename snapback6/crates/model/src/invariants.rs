@@ -502,7 +502,7 @@ impl World {
                 ) || before.arrived_response(event).is_some()
                     && old.attempts[index].is_some()
                     && !joined_in_response
-                    && old.behind()[index];
+                    && (old.form() != Some(Form::O2) || old.behind()[index]);
                 if staged_only
                     && (disk.current[index] != old.current[index]
                         || active.rows != old.active(part).rows

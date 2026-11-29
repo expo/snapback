@@ -1,12 +1,14 @@
+pub(crate) mod attached;
+
 use super::{Event, PACKETS};
 use crate::client::Disk;
 use crate::data::{Action, Defect, Inputs, Mutation, Part, Scope, WriteId};
 use crate::oracle::{History, Observation, ReadAt};
-use crate::protocol::Form;
+use crate::protocol::{Form, Token};
 use crate::search::{Model, bounded};
-use crate::server::{Answer, Reply, Response, Server, Submission};
+use crate::server::{Answer, JoinReady, Reply, Response, Server, Submission};
 use crate::store::{Commit, Durability, Store};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 const REUSED: WriteId = 7;
@@ -19,8 +21,17 @@ struct Replica {
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct ImageRequest {
+    epoch: u32,
+    ack: u32,
+    exact: BTreeSet<Token>,
+    scope: Scope,
+    behind: [Option<JoinReady>; 2],
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum Packet {
-    Submit(usize, Vec<Submission>),
+    Submit(usize, Vec<Submission>, Option<Arc<ImageRequest>>),
     Reply(usize, Reply),
     Sync(usize, Arc<Response>, ReadAt),
 }
@@ -38,6 +49,7 @@ struct Collision {
     admissions: usize,
     booted: bool,
     exception: bool,
+    compose_join: bool,
 }
 
 impl Collision {
@@ -66,23 +78,55 @@ impl Collision {
             admissions: 0,
             booted: false,
             exception,
+            compose_join: false,
         }
     }
 
-    fn capture(&mut self, slot: usize) -> Packet {
+    fn image_request(&self, slot: usize) -> ImageRequest {
         let replica = self.replicas[slot].as_ref().unwrap();
-        let disk = replica.store.durable();
-        self.server
-            .acknowledge_exact(disk.epoch, &disk.exact_acks(self.defect));
+        let durable = replica.store.durable();
+        ImageRequest {
+            epoch: durable.epoch,
+            ack: durable.ack(self.defect),
+            exact: durable.exact_acks(self.defect),
+            scope: if self.compose_join {
+                replica
+                    .store
+                    .current()
+                    .attached_scope()
+                    .unwrap_or(Scope::Both)
+            } else {
+                Scope::Both
+            },
+            behind: Part::BOTH.map(|part| durable.join_base(part)),
+        }
+    }
+
+    fn capture_image(&mut self, slot: usize, request: &ImageRequest) -> Packet {
+        self.server.acknowledge_exact(request.epoch, &request.exact);
+        let mut response = self
+            .server
+            .sync(request.scope, request.epoch, request.ack, false);
+        if self.compose_join {
+            // This composition grants enough room for all of its changed keys.
+            self.server
+                .carry_join_tails(&mut response, request.behind, 32);
+        }
+        Packet::Sync(slot, Arc::new(response), self.history.last())
+    }
+
+    fn capture(&mut self, slot: usize) -> Packet {
+        let request = self.image_request(slot);
         if self.form == Form::O2 {
-            let run = replica.store.current().run(PACKETS, self.defect);
+            let run = self.replicas[slot]
+                .as_ref()
+                .unwrap()
+                .store
+                .current()
+                .run(PACKETS, self.defect);
             self.submit_all(&run);
         }
-        let disk = self.replicas[slot].as_ref().unwrap().store.durable();
-        let response = self
-            .server
-            .sync(Scope::Both, disk.epoch, disk.ack(self.defect), false);
-        Packet::Sync(slot, Arc::new(response), self.history.last())
+        self.capture_image(slot, &request)
     }
 
     fn receive(&mut self, packet: Packet) {
@@ -158,7 +202,15 @@ impl Collision {
         self.admissions += 1;
     }
 
-    fn request(&self, disk: &Disk, number: u32) -> Vec<Submission> {
+    fn request(&self, slot: usize, disk: &Disk, number: u32) -> Packet {
+        let image = self
+            .compose_join
+            .then(|| Arc::new(self.image_request(slot)));
+        let run = self.request_run(disk, number);
+        Packet::Submit(slot, run, image)
+    }
+
+    fn request_run(&self, disk: &Disk, number: u32) -> Vec<Submission> {
         if self.form == Form::O2 {
             disk.run(number as usize, self.defect)
         } else {
@@ -187,12 +239,17 @@ impl Collision {
     }
 
     fn submit(&mut self, index: usize) {
-        let Packet::Submit(slot, submissions) = self.packets.remove(index) else {
+        let Packet::Submit(slot, submissions, image) = self.packets.remove(index) else {
             unreachable!()
         };
         let replies = self.submit_all(&submissions);
-        for reply in replies {
-            self.packets.push(Packet::Reply(slot, reply));
+        if let Some(request) = image {
+            let packet = self.capture_image(slot, &request);
+            self.packets.push(packet);
+        } else {
+            for reply in replies {
+                self.packets.push(Packet::Reply(slot, reply));
+            }
         }
     }
 }
@@ -225,11 +282,10 @@ impl Model for Collision {
                     if self.exception && intent.action.id != REUSED {
                         continue;
                     }
-                    let request = self.request(disk, number);
-                    if request.is_empty() {
+                    let packet = self.request(slot, disk, number);
+                    if matches!(&packet, Packet::Submit(_, run, _) if run.is_empty()) {
                         continue;
                     }
-                    let packet = Packet::Submit(slot, request);
                     if !self.packets.contains(&packet) {
                         events.push(Event::Offer(slot, number));
                     }
@@ -274,8 +330,7 @@ impl Model for Collision {
             Event::Admit(slot, part) => self.admit(slot, part),
             Event::Offer(slot, number) => {
                 let disk = self.replicas[slot].as_ref().unwrap().store.current();
-                self.packets
-                    .push(Packet::Submit(slot, self.request(disk, number)));
+                self.packets.push(self.request(slot, disk, number));
             }
             Event::Submit(index) => self.submit(index),
             Event::Receive(index) => {
@@ -312,10 +367,9 @@ impl Model for Collision {
                 if disk.intents.contains_key(&action.number) {
                     continue;
                 }
-                let writes = action.mutation.writes();
+                let needed = self.history.needed(action, self.form);
                 if observed.images.into_iter().enumerate().any(|(part, read)| {
-                    (self.form != Form::S || writes[part])
-                        && self.history.decision_at(action, read, self.form).is_none()
+                    needed[part] && self.history.decision_at(action, read, self.form).is_none()
                 }) {
                     return Some(format!(
                         "Reused id: replica {slot} retired its {:?} for id {} without that submission's decision",
