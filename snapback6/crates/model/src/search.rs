@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt::Display;
 use std::hash::Hash;
 
@@ -7,7 +7,7 @@ pub(crate) trait Model: Clone + Eq + Hash {
 
     fn events(&self) -> Vec<Self::Event>;
     fn apply(&mut self, event: &Self::Event);
-    fn violation(&self, previous: Option<&Self>) -> Option<String>;
+    fn violation(&self, previous: Option<(&Self, &Self::Event)>) -> Option<String>;
     fn summary(&self) -> String;
 }
 
@@ -36,7 +36,15 @@ impl<E: Display> Display for Failure<E> {
 // Iterative deepening DFS proves minimal event count without keeping a frontier.
 // A state reached with more steps left can cover every shorter revisit.
 pub(crate) fn explore<M: Model>(initial: M, max_depth: usize) -> Search<M::Event> {
-    let mut distinct = HashSet::new();
+    explore_where(initial, max_depth, |_| true)
+}
+
+pub(crate) fn explore_where<M: Model>(
+    initial: M,
+    max_depth: usize,
+    enabled: impl Fn(&M::Event) -> bool,
+) -> Search<M::Event> {
+    let mut visited = HashMap::new();
     if let Some(reason) = initial.violation(None) {
         return Search {
             depth: 0,
@@ -49,13 +57,11 @@ pub(crate) fn explore<M: Model>(initial: M, max_depth: usize) -> Search<M::Event
         };
     }
     for depth in 0..=max_depth {
-        let mut visited = HashMap::new();
-        let failure = dfs(&initial, depth, &mut visited, &mut vec![]);
+        let failure = dfs(&initial, depth, &mut visited, &mut vec![], &enabled);
         if failure.is_some() || depth == max_depth {
-            distinct.extend(visited.into_keys());
             return Search {
                 depth,
-                states: distinct.len(),
+                states: visited.len(),
                 failure,
             };
         }
@@ -68,6 +74,7 @@ fn dfs<M: Model>(
     remaining: usize,
     visited: &mut HashMap<M, usize>,
     trace: &mut Vec<M::Event>,
+    enabled: &impl Fn(&M::Event) -> bool,
 ) -> Option<Failure<M::Event>> {
     if visited.get(state).is_some_and(|&prior| prior >= remaining) {
         return None;
@@ -76,11 +83,11 @@ fn dfs<M: Model>(
     if remaining == 0 {
         return None;
     }
-    for event in state.events() {
+    for event in state.events().into_iter().filter(enabled) {
         let mut next = state.clone();
         next.apply(&event);
-        trace.push(event);
-        if let Some(reason) = next.violation(Some(state)) {
+        if let Some(reason) = next.violation(Some((state, &event))) {
+            trace.push(event);
             visited.entry(next.clone()).or_insert(remaining - 1);
             return Some(Failure {
                 trace: trace.clone(),
@@ -88,7 +95,8 @@ fn dfs<M: Model>(
                 end: next.summary(),
             });
         }
-        let result = dfs(&next, remaining - 1, visited, trace);
+        trace.push(event);
+        let result = dfs(&next, remaining - 1, visited, trace, enabled);
         if result.is_some() {
             return result;
         }

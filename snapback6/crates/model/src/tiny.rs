@@ -117,7 +117,7 @@ impl Model for Tiny {
         }
     }
 
-    fn violation(&self, _: Option<&Self>) -> Option<String> {
+    fn violation(&self, _: Option<(&Self, &Self::Event)>) -> Option<String> {
         let expected = self.disk.counter + i32::from(self.intent && self.disk.decided == 0);
         (self.view() != expected).then(|| {
             format!(
