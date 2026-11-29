@@ -1,0 +1,28 @@
+test "Chat room renders heading, denied fallback without backend, and composer"
+  at "/"
+  expect tree has "chat-screen"
+  expect text "room-title" == "Room conv-1"
+  expect text "messages-denied" == "Access denied"
+  expect tree has "denied-banner"
+  expect tree has "composer-input"
+  expect text "send-button" == "Send"
+
+test "Submitting an empty draft leaves no send error"
+  at "/"
+  before data
+  tap "send-button"
+  expect tree missing "send-error"
+  expect tree missing "send-pending"
+
+test "Cold room URL addresses the requested conversation"
+  at "/rooms/conv-42"
+  expect text "room-title" == "Room conv-42"
+  expect tree has "composer-input"
+  expect text "send-button" == "Send"
+
+test "Unknown route renders not-found view and returns to chat"
+  at "/unknown/path"
+  expect text "not-found-title" == "Conversation not found"
+  tap "not-found-home"
+  expect text "room-title" == "Room conv-1"
+  expect tree has "chat-screen"

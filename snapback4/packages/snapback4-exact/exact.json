@@ -5,5 +5,12 @@
       "assets/snapback4_device.js",
       "assets/snapback4_device_bg.wasm"
     ]
+  },
+  "native": {
+    "rust": "native/src/lib.rs",
+    "class": "SnapbackNativeHandle",
+    "link": "snapback4_device",
+    "prewarmSafe": false,
+    "library": {}
   }
 }

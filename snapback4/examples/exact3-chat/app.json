@@ -1,0 +1,16 @@
+{
+  "name": "Exact3 Chat",
+  "short_name": "Chat",
+  "id": "dev.snapback.exact3-chat",
+  "start_url": "/",
+  "display": "standalone",
+  "theme_color": "#ffffff",
+  "background_color": "#ffffff",
+  "app": {
+    "id": "dev.snapback.exact3-chat",
+    "name": "Exact3 Chat"
+  },
+  "host": {
+    "web": {}
+  }
+}

@@ -1,0 +1,187 @@
+{
+  "compatibility": {
+    "capabilities": [
+      "maintained-id-sha256-v1",
+      "reference-actions",
+      "source-write-reservations-v1",
+      "source-write-reservations-v2",
+      "sync-generation-v1"
+    ],
+    "version": "0.4.50"
+  },
+  "kind": "schema",
+  "mutations": [
+    {
+      "name": "addMember",
+      "params": {
+        "conversationId": "string",
+        "principal": "string"
+      },
+      "refusals": [
+        "NOT_ADMIN"
+      ],
+      "result": "option<Memberships>"
+    },
+    {
+      "name": "leave",
+      "params": {
+        "conversationId": "string"
+      },
+      "refusals": [
+        "NOT_MEMBER"
+      ],
+      "result": null
+    },
+    {
+      "name": "send",
+      "params": {
+        "body": "string",
+        "conversationId": "string"
+      },
+      "refusals": [
+        "NOT_MEMBER"
+      ],
+      "result": "SendResult"
+    },
+    {
+      "name": "sendPhoto",
+      "params": {
+        "body": "option<string>",
+        "conversationId": "string",
+        "photo": "string"
+      },
+      "refusals": [
+        "NOT_MEMBER"
+      ],
+      "result": "SendPhotoResult"
+    },
+    {
+      "name": "edit",
+      "params": {
+        "body": "string",
+        "messageId": "string"
+      },
+      "refusals": [
+        "NOT_AUTHOR",
+        "NOT_FOUND"
+      ],
+      "result": null
+    },
+    {
+      "name": "unsend",
+      "params": {
+        "messageId": "string"
+      },
+      "refusals": [
+        "NOT_AUTHOR",
+        "NOT_FOUND"
+      ],
+      "result": null
+    },
+    {
+      "name": "markRead",
+      "params": {
+        "conversationId": "string"
+      },
+      "refusals": [
+        "NOT_MEMBER"
+      ],
+      "result": null
+    }
+  ],
+  "name": "chat",
+  "shapes": {
+    "Conversations": {
+      "creatorId": "string",
+      "id": "string",
+      "pending": "option<bool>",
+      "title": "string"
+    },
+    "InboxResultItem": {
+      "conversation": "option<Conversations>",
+      "conversationId": "string",
+      "count": "option<number>"
+    },
+    "Memberships": {
+      "conversationId": "string",
+      "id": "string",
+      "joinedAt": "number",
+      "pending": "option<bool>",
+      "principal": "string",
+      "role": "enum<member|admin>"
+    },
+    "MessageCounts": {
+      "conversationId": "string",
+      "id": "string",
+      "pending": "option<bool>",
+      "value": "number"
+    },
+    "Messages": {
+      "at": "number",
+      "authorId": "string",
+      "body": "option<string>",
+      "conversationId": "string",
+      "editedAt": "option<number>",
+      "id": "string",
+      "pending": "option<bool>",
+      "photo": "option<string>"
+    },
+    "Profiles": {
+      "avatarUrl": "option<string>",
+      "displayName": "string",
+      "handle": "string",
+      "id": "string",
+      "pending": "option<bool>",
+      "principal": "string"
+    },
+    "ReadMarkers": {
+      "at": "number",
+      "conversationId": "string",
+      "id": "string",
+      "pending": "option<bool>",
+      "principal": "string"
+    },
+    "RoomResult": {
+      "conversation": "option<Conversations>",
+      "membership": "option<Memberships>"
+    },
+    "SendPhotoResult": {
+      "id": "string"
+    },
+    "SendResult": {
+      "id": "string"
+    }
+  },
+  "sources": [
+    {
+      "name": "thread",
+      "params": {
+        "c": "option<string>",
+        "conversationId": "string"
+      },
+      "refusals": [
+        "MEMBERSHIP_REQUIRED"
+      ],
+      "result": "Messages[]"
+    },
+    {
+      "name": "inbox",
+      "params": {},
+      "result": "InboxResultItem[]"
+    },
+    {
+      "name": "myMembership",
+      "params": {
+        "conversationId": "string"
+      },
+      "result": "option<Memberships>"
+    },
+    {
+      "name": "room",
+      "params": {
+        "conversationId": "string"
+      },
+      "result": "RoomResult"
+    }
+  ]
+}
