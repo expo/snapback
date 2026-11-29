@@ -4,10 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
+default-run = "snapback4-difftest"
 
 [features]
 default = []
 postgres = ["snapback4-core/postgres", "dep:postgres"]
+reading = ["dep:rusqlite"]
 
 [dependencies]
 snapback4-core = { path = "../snapback4-core", features = ["evaluation-support"] }
@@ -16,6 +18,7 @@ snapback4-device = { path = "../snapback4-device" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 postgres = { version = "0.19.14", optional = true }
+rusqlite = { version = "0.40.2", features = ["preupdate_hook"], optional = true }
 
 [dev-dependencies]
 snapback4-core = { path = "../snapback4-core", default-features = false, features = ["test-support"] }
@@ -23,3 +26,11 @@ snapback4-core = { path = "../snapback4-core", default-features = false, feature
 [[test]]
 name = "smoke"
 path = "tests/smoke.rs"
+
+[[bin]]
+name = "device-sqlite-reading"
+path = "src/bin/device_sqlite_reading.rs"
+required-features = ["reading"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(sqlite_scanstats)'] }
