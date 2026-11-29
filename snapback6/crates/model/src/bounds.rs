@@ -17,7 +17,7 @@ const CASES: [(Defect, usize, &str); 4] = [
 
 pub(crate) fn run() {
     for (defect, depth, invariant) in CASES {
-        let initial = |defect| World::new(defect, RestorePolicy::KeepDecisions);
+        let initial = |defect| World::new_partitioned(defect, RestorePolicy::KeepDecisions);
         let allow = |event: &Event| focused(defect, *event);
         let seed = search::explore_where(initial(defect), depth, allow);
         let failure = seed.failure.expect("the focused seed must fail");
@@ -82,7 +82,7 @@ fn revalidation_across_reopen() {
     use Event::*;
     use Mutation::{Dependent, Increment};
     use Part::{A as Left, B};
-    let mut world = World::new(Defect::None, RestorePolicy::KeepDecisions);
+    let mut world = World::new_partitioned(Defect::None, RestorePolicy::KeepDecisions);
     macro_rules! step {
         ($pattern:pat) => {
             selected(&mut world, stringify!($pattern), |event| {
@@ -142,7 +142,7 @@ fn weak_recovery() {
         }),
     ];
     for (depth, invariant, allow) in witnesses {
-        let initial = || World::new(Defect::None, RestorePolicy::KeepDecisions);
+        let initial = || World::new_partitioned(Defect::None, RestorePolicy::KeepDecisions);
         let clean = search::explore_where(initial(), depth, allow);
         println!(
             "Durable reopen {invariant}: depth {}, {} states",
@@ -161,7 +161,7 @@ fn weak_recovery() {
         assert_eq!(failure.trace.len(), depth);
         assert!(failure.reason.starts_with(invariant), "{failure}");
     }
-    let mut world = World::new(Defect::None, RestorePolicy::KeepDecisions);
+    let mut world = World::new_partitioned(Defect::None, RestorePolicy::KeepDecisions);
     for failure in [Commit::Busy, Commit::Full] {
         let before = world.disk().clone();
         selected(

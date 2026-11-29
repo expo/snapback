@@ -1,27 +1,21 @@
 use crate::data::*;
-use crate::runs::focused;
+use crate::runs::{required, selected};
 use crate::search::{self, Model};
-use crate::server::Restore;
+use crate::server::Restore as RestorePolicy;
+use crate::store::Commit;
 use crate::world::{Event, World};
 
+const A: Scope = Scope::One(Part::A);
+const B: Scope = Scope::One(Part::B);
+type EventFilter = fn(&Event) -> bool;
+
 #[derive(Clone, Eq, Hash, PartialEq)]
-struct Observation {
+struct HistoricalRead {
     world: World,
-    history: Vec<[Rows; 2]>,
-    allow_detached: bool,
+    check_behind: bool,
 }
 
-impl Observation {
-    fn new(world: World, allow_detached: bool) -> Self {
-        Self {
-            history: vec![world.server.truth().clone()],
-            world,
-            allow_detached,
-        }
-    }
-}
-
-impl Model for Observation {
+impl Model for HistoricalRead {
     type Event = Event;
 
     fn events(&self) -> Vec<Event> {
@@ -30,10 +24,6 @@ impl Model for Observation {
 
     fn apply(&mut self, event: &Event) {
         self.world.apply(event);
-        let truth = self.world.server.truth();
-        if !self.history.contains(truth) {
-            self.history.push(truth.clone());
-        }
     }
 
     fn violation(&self, previous: Option<(&Self, &Event)>) -> Option<String> {
@@ -43,226 +33,288 @@ impl Model for Observation {
         {
             return Some(reason);
         }
-        let disk = self.world.disk();
-        if let Some(shared) = disk.shared {
-            for part in Part::BOTH {
-                if !shared.detached[part.index()] {
-                    assert_eq!(disk.active(part).seal.unwrap().cut, shared.cut);
-                }
-            }
-            if !self.allow_detached && shared.detached.contains(&true) {
-                return None;
-            }
-        }
-        if !self.world.open || !disk.intents.is_empty() {
+        let read = self.world.disk().read(self.world.defect);
+        if !self.world.open
+            || !self.world.history.saved.is_empty()
+            || (!self.check_behind && read.behind.contains(&true))
+        {
             return None;
         }
-        let view = disk.visible(self.world.defect);
-        (!self.history.contains(&view)).then(|| "No single server cut gives this view".into())
+        (!self.world.history.contains_rows(&read.rows))
+            .then(|| "No single server cut gives this view".into())
     }
 
     fn summary(&self) -> String {
-        let counters: Vec<_> = self
-            .history
-            .iter()
-            .map(|rows| rows.each_ref().map(|row| row.counter))
-            .collect();
         format!(
-            "{}\nshared={:?}\nserver history (counter pairs)={counters:?}",
+            "{}\nbehind={:?}",
             self.world.summary(),
-            self.world.disk().shared
+            self.world.disk().behind()
         )
     }
 }
 
-fn world(defect: Defect, shared: bool) -> World {
-    let world = World::new(defect, Restore::KeepDecisions);
-    if shared {
-        world.use_shared_cut()
-    } else {
-        world
-    }
+fn clean() -> World {
+    World::new(Defect::None, RestorePolicy::KeepDecisions)
 }
 
-fn split_view(shared: bool, allow_detached: bool, minimum: Option<usize>) {
-    let initial = Observation::new(world(Defect::None, shared), allow_detached);
-    let run = search::explore(initial, 5);
-    println!(
-        "Shared cut={shared}, include detached={allow_detached}, depth {}, {} states",
-        run.depth, run.states
-    );
-    if let Some(failure) = &run.failure {
-        println!("{failure}");
-        assert_eq!(failure.reason, "No single server cut gives this view");
-    }
-    assert_eq!(
-        run.failure.as_ref().map(|failure| failure.trace.len()),
-        minimum
-    );
-}
-
-fn shared_seeds() {
-    for (defect, depth, invariant) in [
-        (Defect::Watermark, 5, Some("Invariant 5")),
-        (Defect::MissingDecided, 5, Some("Invariant 5")),
-        (Defect::RelaxedRefusal, 6, Some("Invariant 10")),
-        (Defect::ReuseVersion, 3, Some("Invariant 6")),
-        (Defect::LowerDecided, 10, None),
-        (Defect::RestoreWithoutIncarnation, 6, Some("Invariant 3")),
-        (Defect::SkipRevalidation, 4, Some("Invariant 4")),
+pub(crate) fn reading() {
+    for (world, check_behind, first) in [
+        (
+            World::new_partitioned(Defect::None, RestorePolicy::KeepDecisions),
+            true,
+            Some(4),
+        ),
+        (clean(), true, Some(5)),
+        (clean(), false, None),
     ] {
-        let run =
-            search::explore_where(world(defect, true), depth, |event| focused(defect, *event));
+        let shared = world.disk().shared.is_some();
+        let run = search::explore(
+            HistoricalRead {
+                world,
+                check_behind,
+            },
+            5,
+        );
         println!(
-            "Shared-cut {defect:?}, depth {}, {} states",
+            "Shared cut {shared}, check behind {check_behind}: depth {}, {} states",
             run.depth, run.states
         );
         if let Some(failure) = &run.failure {
             println!("{failure}");
+            assert_eq!(failure.reason, "No single server cut gives this view");
         }
-        match (run.failure, invariant) {
-            (Some(failure), Some(expected)) => assert!(failure.reason.starts_with(expected)),
-            (None, None) => println!("The shared publish guard rejects the lower prefix"),
-            _ => panic!("Unexpected result for {defect:?}"),
+        assert_eq!(run.failure.map(|f| f.trace.len()), first);
+    }
+    seeded_rules();
+    replacement_and_costs();
+    inline_peer_cost();
+    abandoned_stays_behind();
+    retention();
+}
+
+fn seeded_rules() {
+    use Commit::Known;
+    use Event::*;
+    let cases: [(Defect, usize, &str, EventFilter); 4] = [
+        (Defect::HideBehind, 1, "Attached read omitted", |_| true),
+        (
+            Defect::ForgetRepair,
+            2,
+            "Behind partition has no scheduled replacement",
+            |e| matches!(e, Start(Part::A, Known) | Abandon(Part::A, _, Known)),
+        ),
+        (Defect::OutrunJoin, 7, "Ordinary install advanced", |e| {
+            matches!(
+                e,
+                Start(Part::A, Known)
+                    | Step(Part::A, .., Known)
+                    | Tail(Part::A, Known)
+                    | Other(Part::B)
+                    | SendSync(B, false)
+                    | DeliverSync(_, B, _, Known)
+                    | Publish(Part::A, .., Known)
+            )
+        }),
+        (Defect::MinAck, 8, "Acknowledgement fell behind", |e| {
+            matches!(
+                e,
+                Start(Part::B, Known)
+                    | Act(Mutation::Increment(Part::A), Known)
+                    | Offer(_)
+                    | DeliverSubmission(..)
+                    | SendSync(A | Scope::Both, false)
+                    | DeliverSync(_, A | Scope::Both, _, Known)
+            )
+        }),
+    ];
+    for (defect, depth, expected, allow) in cases {
+        let control = search::explore_where(clean(), depth, allow);
+        println!(
+            "Clean {defect:?}: depth {}, {} states",
+            control.depth, control.states
+        );
+        if let Some(failure) = control.failure {
+            panic!("Clean model failed\n{failure}");
         }
+        let seed = search::explore_where(
+            World::new(defect, RestorePolicy::KeepDecisions),
+            depth,
+            allow,
+        );
+        let failure = seed.failure.expect("seed must fail");
+        println!(
+            "Seeded {defect:?}: depth {}, {} states\n{failure}",
+            seed.depth, seed.states
+        );
+        assert_eq!(failure.trace.len(), depth);
+        assert!(failure.reason.starts_with(expected), "{failure}");
     }
 }
 
-pub(crate) fn reading() {
-    split_view(false, true, Some(4));
-    split_view(true, true, Some(5));
-    split_view(true, false, None);
-    shared_seeds();
+macro_rules! step {
+    ($world:expr, $pattern:pat $(if $guard:expr)?) => {
+        selected($world, stringify!($pattern), |e| matches!(e, $pattern $(if $guard)?))
+    };
+}
+
+fn abandoned_stays_behind() {
+    use Commit::Known;
+    use Event::*;
+    let mut world = clean();
+    step!(&mut world, Start(Part::A, Known));
+    step!(&mut world, Abandon(Part::A, _, Known));
+    assert!(world.disk().read(Defect::None).behind[0]);
+    assert!(world.disk().attempts[0].is_none());
+    assert!(!world.quiet());
+    assert_eq!(world.disk().next_repair(), Some(Part::A));
+    assert!(
+        !world
+            .events()
+            .iter()
+            .any(|e| matches!(e, Act(..) | Start(Part::B, _)))
+    );
+    step!(&mut world, Start(Part::A, Known));
+    assert!(world.disk().attempts[0].is_some());
+}
+
+fn replacement_and_costs() {
+    use Commit::{Busy, Known};
+    use Event::*;
+    let mut world = clean();
+    step!(&mut world, Other(Part::A));
+    step!(&mut world, SendSync(Scope::Both, false));
+    let ordinary = world.queued_payload_keys();
+    let before = world.disk().confirmed();
+    step!(&mut world, DeliverSync(_, Scope::Both, _, Known));
+    let ordinary_changes: usize = Part::BOTH
+        .into_iter()
+        .map(|part| before[part.index()].changed_keys(&world.disk().active(part).rows))
+        .sum();
+    assert_eq!((ordinary, ordinary_changes), (4, 1));
+
+    step!(&mut world, Start(Part::A, Known));
+    step!(&mut world, Step(Part::A, _, 1, Known));
+    step!(&mut world, Step(Part::A, _, 2, Known));
+    for _ in 0..2 {
+        step!(&mut world, Act(Mutation::Send(Part::B, _), Known));
+        let number = world.disk().next_number - 1;
+        step!(&mut world, Offer(packet) if packet.action.number == number);
+        step!(&mut world, DeliverSubmission(..));
+        step!(&mut world, DeliverReply(_, _, Known));
+    }
+    step!(&mut world, Other(Part::A));
+    step!(&mut world, Tail(Part::A, Known));
+    let pin = world.disk().attempts[0].unwrap().cut.head;
+    let before = world.disk().current;
+    assert_eq!(world.join_steps_left(), Some(6));
+    let mut unavailable = world.clone();
+    for _ in 0..3 {
+        step!(&mut unavailable, Other(Part::B));
+        step!(&mut unavailable, SendSync(B, false));
+        step!(&mut unavailable, DeliverSync(_, B, _, Known));
+        step!(&mut unavailable, Step(Part::A, _, 1, Busy));
+        assert_eq!(unavailable.join_steps_left(), Some(6));
+    }
+    for left in (2..=6).rev() {
+        step!(&mut world, Other(Part::B));
+        step!(&mut world, SendSync(B, false));
+        step!(&mut world, DeliverSync(_, B, _, Known));
+        assert_eq!(world.join_steps_left(), Some(left));
+        match left {
+            6 => {
+                step!(&mut world, Step(Part::A, _, 1, Known));
+            }
+            _ => {
+                step!(&mut world, StagePeer(Part::B, _, _, Known));
+            }
+        }
+        assert_eq!(world.disk().current, before);
+    }
+    assert_eq!(world.held_head(), Some(world.server.head()));
+    assert_eq!(world.join_steps_left(), Some(1));
+    step!(&mut world, Publish(Part::A, _, _, Known));
+    assert_eq!(world.disk().behind(), [false; 2]);
+    assert_eq!(world.disk().shared.unwrap().cut.head, pin);
+    assert!(
+        world
+            .disk()
+            .current
+            .iter()
+            .zip(before)
+            .all(|(now, old)| *now != old)
+    );
+    assert_eq!(world.disk().active(Part::B).rows.count, 2);
+    assert_eq!(world.disk().active(Part::B).rows.counter, 20);
+    step!(&mut world, DeliverHeld(B, _, Known));
+    assert_eq!(world.disk().shared.unwrap().cut.head, pin);
+    step!(&mut world, SendSync(Scope::Both, false));
+    step!(&mut world, DeliverSync(_, Scope::Both, _, Known));
+    assert!(world.quiet());
+    println!(
+        "Ordinary one-counter edit: {ordinary} image keys, {ordinary_changes} changed row key, one header. Oversized peer join: one tail row and four peer rows staged, two pointers, two seals and one header in the publication, zero visible rows copied in the flip. Six successful local turns from final pin."
+    );
+}
+
+fn inline_peer_cost() {
+    use Commit::Known;
+    use Event::*;
+    let mut world = clean();
+    step!(&mut world, Start(Part::A, Known));
+    step!(&mut world, Step(Part::A, _, 1, Known));
+    step!(&mut world, Step(Part::A, _, 2, Known));
+    step!(&mut world, Other(Part::B));
+    step!(&mut world, Tail(Part::A, Known));
+    assert_eq!(world.join_steps_left(), Some(1));
+    assert!(world.disk().join.unwrap().peer_version.is_none());
+    let [a, b] = world.disk().current;
+    let old = world.disk().active(Part::B).rows.clone();
+    step!(&mut world, Publish(Part::A, _, _, Known));
+    let [new_a, new_b] = world.disk().current;
+    assert_ne!(new_a, a);
+    assert_eq!(new_b, b);
+    assert_eq!(old.changed_keys(&world.disk().active(Part::B).rows), 1);
+    println!(
+        "Inline peer join: one changed row key, one moved pointer, two seals and one header in the publication."
+    );
+}
+
+fn retention() {
+    use Commit::Known;
+    use Event::*;
+    for (defect, expected) in [(Defect::None, 2), (Defect::MinAck, 24)] {
+        let mut world = World::new(defect, RestorePolicy::KeepDecisions).with_pending_limit(24);
+        step!(&mut world, Start(Part::B, Known));
+        let mut peak = 0;
+        for _ in 0..24 {
+            step!(&mut world, Act(Mutation::Increment(Part::A), Known));
+            let number = world.disk().next_number - 1;
+            step!(&mut world, Offer(packet) if packet.action.number == number);
+            step!(&mut world, DeliverSubmission(..));
+            peak = peak.max(world.server.retained());
+            step!(&mut world, DeliverReply(_, _, Known));
+            let send = required(&world, "sync attached A", |e| {
+                matches!(e, SendSync(A, false))
+            });
+            if defect == Defect::MinAck {
+                world.apply(&send);
+            } else {
+                crate::invariants::checked_step(&mut world, send).unwrap();
+            }
+            step!(&mut world, DeliverSync(_, A, _, Known));
+            assert!(world.disk().behind()[1]);
+        }
+        assert_eq!(peak, expected);
+        assert_eq!(world.disk().intents.len(), 24);
+        println!(
+            "Behind retention {defect:?}: {peak} server outcomes at peak, 24 client intents retained."
+        );
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::client::Disk;
-    use crate::runs::selected;
-    use crate::store::Commit;
-    use Event::*;
-
-    macro_rules! step {
-        ($world:expr, $pattern:pat $(if $guard:expr)?) => {
-            selected($world, stringify!($pattern), |event| {
-                matches!(event, $pattern $(if $guard)?)
-            })
-        };
-    }
-
     #[test]
-    fn single_cut_reading() {
-        reading();
-    }
-
-    #[test]
-    fn oversized_response_stages_both_without_changing_visible_versions() {
-        let mut world = world(Defect::None, true);
-        for part in Part::BOTH {
-            step!(&mut world, Act(Mutation::Send(p, _), Commit::Known) if *p == part);
-            step!(&mut world, Offer(packet) if packet.action.mutation.target() == part);
-            step!(&mut world, DeliverSubmission(..));
-        }
-        assert_eq!(Disk::SYNC_KEYS, 2);
-        let old = world.disk().current;
-        step!(&mut world, SendSync(Scope::Both, false));
-        step!(
-            &mut world,
-            DeliverSync(0, Scope::Both, _, Commit::UnknownPresent)
-        );
-        assert!(!world.open);
-        assert_eq!(world.disk().current, old);
-        assert!(world.disk().attempts.iter().all(Option::is_some));
-        step!(&mut world, Reopen);
-        step!(&mut world, Step(Part::A, _, 1, Commit::Known));
-        step!(&mut world, PowerCut { keep: 0, drop: 1 });
-        assert_eq!(world.disk().attempts[0].unwrap().cursor, 0);
-        step!(&mut world, Reopen);
-
-        for part in Part::BOTH {
-            for cursor in 1..=3 {
-                step!(&mut world, Step(p, _, row, Commit::Known) if *p == part && *row == cursor);
-            }
-            step!(&mut world, Publish(p, _, _, Commit::Known) if *p == part);
-        }
-        for _ in Part::BOTH {
-            step!(&mut world, DeliverReply(0, _, Commit::Known));
-        }
-        let disk = world.disk();
-        assert!(world.quiet());
-        assert!(disk.intents.is_empty());
-        assert_eq!(disk.shared.unwrap().detached, [false; 2]);
-        assert_eq!(disk.confirmed(), *world.server.truth());
-    }
-
-    #[test]
-    fn publication_advances_the_attached_peer_in_the_same_batch() {
-        let mut world = world(Defect::None, true);
-        step!(&mut world, Start(Part::A, Commit::Known));
-        step!(&mut world, Other(Part::A));
-        step!(&mut world, Other(Part::B));
-        step!(&mut world, Step(Part::A, _, 1, Commit::Known));
-        step!(&mut world, Step(Part::A, _, 2, Commit::Known));
-        step!(&mut world, Tail(Part::A, Commit::Known));
-        step!(&mut world, Step(Part::A, _, 1, Commit::Known));
-        let before = world.disk().current;
-        step!(&mut world, Publish(Part::A, _, _, Commit::Known));
-        let after = world.disk();
-        assert_ne!(before[0], after.current[0]);
-        assert_eq!(before[1], after.current[1]);
-        assert_eq!(after.cut(Part::A), after.cut(Part::B));
-        assert_eq!(after.confirmed(), *world.server.truth());
-    }
-
-    #[test]
-    fn stale_replacement_must_catch_up_before_it_joins() {
-        let mut world = world(Defect::None, true);
-        step!(&mut world, Start(Part::A, Commit::Known));
-        step!(&mut world, Other(Part::A));
-        step!(&mut world, Other(Part::B));
-        step!(&mut world, SendSync(Scope::Both, false));
-        step!(&mut world, DeliverSync(0, Scope::Both, _, Commit::Known));
-        assert_eq!(world.disk().shared.unwrap().detached, [true, false]);
-        step!(&mut world, Step(Part::A, _, 1, Commit::Known));
-        step!(&mut world, Step(Part::A, _, 2, Commit::Known));
-        let old = world.disk().clone();
-        step!(&mut world, Publish(Part::A, _, _, Commit::Known));
-        assert_eq!(world.disk(), &old);
-        step!(&mut world, Tail(Part::A, Commit::Known));
-        step!(&mut world, Step(Part::A, _, 1, Commit::Known));
-        step!(&mut world, Publish(Part::A, _, _, Commit::Known));
-        assert_eq!(world.disk().shared.unwrap().detached, [false; 2]);
-        assert!(world.quiet());
-    }
-
-    #[test]
-    fn publication_that_cannot_fit_the_peer_waits_for_peer_staging() {
-        let mut world = world(Defect::None, true);
-        step!(&mut world, Start(Part::A, Commit::Known));
-        for number in 1..=2 {
-            step!(&mut world, Act(Mutation::Send(Part::B, _), Commit::Known));
-            step!(&mut world, Offer(packet) if packet.action.number == number);
-            step!(&mut world, DeliverSubmission(0, n) if *n == number);
-        }
-        step!(&mut world, Step(Part::A, _, 1, Commit::Known));
-        step!(&mut world, Step(Part::A, _, 2, Commit::Known));
-        step!(&mut world, Tail(Part::A, Commit::Known));
-        let old = world.disk().clone();
-        step!(&mut world, Publish(Part::A, _, _, Commit::Known));
-        assert_eq!(world.disk(), &old);
-        step!(&mut world, Start(Part::B, Commit::Known));
-        for cursor in 1..=4 {
-            step!(&mut world, Step(Part::B, _, row, Commit::Known) if *row == cursor);
-        }
-        step!(&mut world, Publish(Part::A, _, _, Commit::Known));
-        step!(&mut world, Publish(Part::B, _, _, Commit::Known));
-        for _ in Part::BOTH {
-            step!(&mut world, DeliverReply(0, _, Commit::Known));
-        }
-        assert!(world.quiet());
-        assert_eq!(world.disk().shared.unwrap().detached, [false; 2]);
-        assert!(world.disk().intents.is_empty());
-        assert_eq!(world.disk().confirmed(), *world.server.truth());
+    fn shared_header_and_join() {
+        super::reading();
     }
 }

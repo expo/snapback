@@ -16,10 +16,15 @@ mod world;
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if let [command, depth, states] = args.as_slice()
-        && command == "full"
+        && (command == "full" || command == "full-partitioned")
     {
+        let start = if command == "full" {
+            world::World::new
+        } else {
+            world::World::new_partitioned
+        };
         parallel::run(
-            world::World::new(data::Defect::None, server::Restore::KeepDecisions),
+            start(data::Defect::None, server::Restore::KeepDecisions),
             depth.parse().expect("maximum depth"),
             states.parse().expect("maximum states"),
         );
@@ -47,7 +52,7 @@ fn main() {
     }
     assert!(
         args.is_empty(),
-        "Usage: snapback6-model [full DEPTH STATES | bounds | one-cut | walk SEED STEPS]"
+        "Usage: snapback6-model [full DEPTH STATES | full-partitioned DEPTH STATES | bounds | one-cut | walk SEED STEPS]"
     );
     tiny::reading(5);
     for defect in data::Defect::ALL {

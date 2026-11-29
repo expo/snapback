@@ -104,12 +104,12 @@ fn labels(event: Event) -> [Option<&'static str>; 2] {
         DeliverReply(..) => "deliver reply",
         LoseReply(..) => "lose reply",
         SendSync(..) => "send sync",
-        DeliverSync(..) => "deliver sync",
+        DeliverSync(..) | DeliverHeld(..) => "deliver sync",
         LoseSync(..) => "lose sync",
         Revalidate(..) => "revalidate intent",
         Other(_) => "another user's write",
         Start(..) | StartPinned(..) => "start replacement",
-        Step(..) => "stage row",
+        Step(..) | StagePeer(..) => "stage row",
         Tail(..) => "pin replacement changes",
         Publish(..) => "attempt publication",
         Abandon(..) => "abandon replacement",
@@ -144,6 +144,7 @@ fn finish(world: &mut World) -> usize {
     if !world.open {
         step!(Reopen);
     }
+    steps += settle_replacements(world);
     while !world.submissions.is_empty() || !world.replies.is_empty() {
         if world.replies.is_empty() {
             step!(DeliverSubmission(0, _));
@@ -153,33 +154,10 @@ fn finish(world: &mut World) -> usize {
     while !world.responses.is_empty() {
         step!(DeliverSync(0, _, _, Commit::Known));
     }
-    for part in Part::BOTH {
-        if world.disk().attempts[part.index()].is_some() {
-            step!(Abandon(p, _, Commit::Known) if *p == part);
-        }
+    if world.held_sync.is_some() {
+        step!(DeliverHeld(_, _, Commit::Known));
     }
-    for part in Part::BOTH {
-        if world.disk().cut(part).incarnation != world.server.incarnation {
-            step!(Start(p, Commit::Known) if *p == part);
-            while world.disk().attempts[part.index()].is_some() {
-                steps += 1;
-                if let Some(event) = world
-                    .events()
-                    .into_iter()
-                    .find(|e| matches!(e, Step(p, _, _, Commit::Known) if *p == part))
-                {
-                    checked_step(world, event).unwrap();
-                } else {
-                    selected(
-                        world,
-                        "publish current server image",
-                        |e| matches!(e, Publish(p, _, _, Commit::Known) if *p == part),
-                    );
-                    assert!(world.disk().attempts[part.index()].is_none());
-                }
-            }
-        }
-    }
+    steps += settle_replacements(world);
     while world.server.decided() + 1 < world.disk().next_number {
         let next = world.server.decided() + 1;
         step!(Offer(packet) if packet.action.number == next);
@@ -189,12 +167,63 @@ fn finish(world: &mut World) -> usize {
     }
     step!(SendSync(Scope::Both, false));
     step!(DeliverSync(0, Scope::Both, _, Commit::Known));
+    steps += settle_replacements(world);
     while world.disk().next_validation().is_some() {
         step!(Revalidate(_, Commit::Known));
     }
     assert!(world.quiet(), "{}", world.summary());
     assert!(world.disk().intents.is_empty());
     steps
+}
+
+fn settle_replacements(world: &mut World) -> usize {
+    use Commit::Known;
+    use Event::*;
+    let mut steps = 0;
+    loop {
+        let disk = world.disk();
+        let part = disk.next_repair().or_else(|| {
+            Part::BOTH.into_iter().find(|&part| {
+                disk.attempts[part.index()].is_some()
+                    || disk.cut(part).incarnation != world.server.incarnation
+            })
+        });
+        let next = if let Some(join) = disk.join {
+            world.events().into_iter().find(|e| {
+                matches!(
+                    e,
+                    Step(p, _, _, Known) | Publish(p, _, _, Known) if *p == join.part
+                ) || matches!(e, StagePeer(_, _, _, Known))
+            })
+        } else if let Some(part) = part {
+            world.events().into_iter().find(|e| {
+                let stale = disk.attempts[part.index()].is_some_and(|a| a.cut.incarnation != world.server.incarnation);
+                if stale {
+                    matches!(e, Abandon(p, _, Known) if *p == part)
+                } else {
+                    matches!(e, Start(p, Known) | Step(p, _, _, Known) | Tail(p, Known) if *p == part)
+                }
+            })
+        } else {
+            return steps;
+        };
+        let event = next.unwrap_or_else(|| {
+            panic!(
+                "No replacement progress
+{}",
+                world.summary()
+            )
+        });
+        if let Err(reason) = checked_step(world, event) {
+            panic!(
+                "{event}
+{}
+{reason}",
+                world.summary()
+            );
+        }
+        steps += 1;
+    }
 }
 
 #[cfg(test)]

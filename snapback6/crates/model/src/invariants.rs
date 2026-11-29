@@ -66,18 +66,15 @@ impl World {
         }
 
         for &id in &self.app_refused {
-            if !disk
-                .refused
-                .get(&id)
-                .is_some_and(|decision| decision.outcome == Outcome::Refused)
-            {
+            if !disk.local.get(&id).is_some_and(|key| key.refused) {
                 return Some(format!(
                     "Invariant 10: app was told id {id} was refused but the refusal disappeared"
                 ));
             }
         }
 
-        let visible = disk.visible(self.defect);
+        let read = disk.read(self.defect);
+        let visible = read.rows;
         // There are no secondary indexes in this scope. Counts are maintained
         // rows, so check them against the corresponding message collections.
         for rows in visible
@@ -115,6 +112,75 @@ impl World {
                 return Some(format!(
                     "Invariant 4: history replay {expected:?} differs from cached view {visible:?}"
                 ));
+            }
+        }
+
+        if let Some(shared) = disk.shared {
+            if self.open && disk.next_repair().is_some() && self.scheduled_repair().is_none() {
+                return Some("Behind partition has no scheduled replacement".into());
+            }
+            if self
+                .join_steps_left()
+                .is_some_and(|left| left > World::JOIN_STEPS)
+            {
+                return Some(
+                    "The final pin reserves more than the bounded publication work".into(),
+                );
+            }
+            if read.behind != shared.behind {
+                return Some("Attached read omitted a behind partition's flag".into());
+            }
+            for part in Part::BOTH {
+                let index = part.index();
+                let retained = disk.active(part).seal.unwrap().cut;
+                if retained.is_some() != shared.behind[index] {
+                    return Some(
+                        "Attached and behind partitions have the wrong cut ownership".into(),
+                    );
+                }
+                if !shared.behind[index] {
+                    let cut = cuts[index];
+                    if (cut.incarnation, cut.head, cut.decided)
+                        != (shared.cut.incarnation, shared.cut.head, shared.cut.decided)
+                    {
+                        return Some("Attached read is not from the shared server cut".into());
+                    }
+                }
+            }
+            if read.behind == [false; 2] && observed.images[0] != observed.images[1] {
+                return Some("Attached read spans two physical server snapshots".into());
+            }
+            if let Some((before, event)) = prior {
+                let durable = before.store.durable();
+                if matches!(event, Event::SendSync(..))
+                    && durable.epoch == self.server.incarnation
+                    && let Some(header) = durable.shared
+                    && header.cut.incarnation == durable.epoch
+                    && self.server.ack() < header.cut.decided
+                {
+                    return Some("Acknowledgement fell behind the durable attached header".into());
+                }
+                if let Some(join) = before.disk().join {
+                    let pinned = before.disk().attempts[join.part.index()].unwrap().cut;
+                    if self.disk().join.is_some()
+                        && (shared.cut.incarnation, shared.cut.head)
+                            > (pinned.incarnation, pinned.head)
+                    {
+                        return Some("Ordinary install advanced beyond the final join pin".into());
+                    }
+                    if matches!(
+                        event,
+                        Event::Step(..) | Event::StagePeer(..) | Event::Publish(..)
+                    ) && event.outcome().known()
+                        && self.join_steps_left().unwrap_or_default() + 1
+                            != before.join_steps_left().unwrap()
+                    {
+                        return Some(
+                            "Successful join step failed to reduce remaining publication work"
+                                .into(),
+                        );
+                    }
+                }
             }
         }
 
@@ -232,38 +298,43 @@ impl World {
                 } else {
                     before.disk()
                 };
-                let staged_only = matches!(
-                    event,
-                    Event::Start(..)
-                        | Event::Step(..)
-                        | Event::Tail(..)
-                        | Event::StartPinned(..)
-                        | Event::Abandon(..)
-                        | Event::Reclaim(..)
-                ) || matches!(event, Event::DeliverSync(..))
-                    && old.attempts[index].is_some();
+                let staged_only =
+                    matches!(
+                        event,
+                        Event::Start(..)
+                            | Event::Step(..)
+                            | Event::Tail(..)
+                            | Event::StagePeer(..)
+                            | Event::StartPinned(..)
+                            | Event::Abandon(..)
+                            | Event::Reclaim(..)
+                    ) || matches!(event, Event::DeliverSync(..) | Event::DeliverHeld(..))
+                        && old.attempts[index].is_some();
                 if staged_only
-                    && (disk.current[index] != old.current[index] || active != old.active(part))
+                    && (disk.current[index] != old.current[index]
+                        || active.rows != old.active(part).rows
+                        || disk.cut(part) != old.cut(part))
                 {
                     return Some(format!(
                         "Invariant 6: {part:?} changed before any publication"
                     ));
                 }
                 let old_cut = old.cut(part);
-                if old_cut.incarnation == seal.cut.incarnation
-                    && (seal.cut.head < old_cut.head
-                        || seal.cut.decided < old_cut.decided
+                let new_cut = disk.cut(part);
+                if old_cut.incarnation == new_cut.incarnation
+                    && (new_cut.head < old_cut.head
+                        || new_cut.decided < old_cut.decided
                         || (disk.current[index] == old.current[index]
-                            && seal.cut.watermark < old_cut.watermark))
+                            && new_cut.watermark < old_cut.watermark))
                 {
                     return Some(format!(
                         "Invariant 8: {part:?} regressed from head {} / decided_through {} / watermark {} to {} / {} / {}",
                         old_cut.head,
                         old_cut.decided,
                         old_cut.watermark,
-                        seal.cut.head,
-                        seal.cut.decided,
-                        seal.cut.watermark,
+                        new_cut.head,
+                        new_cut.decided,
+                        new_cut.watermark,
                     ));
                 }
             }

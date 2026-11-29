@@ -1,4 +1,4 @@
-use crate::client::{Disk, Segment};
+use crate::client::{Disk, RowWrite, Segment};
 use crate::data::*;
 use crate::oracle::{History, Observation, ReadAt};
 use crate::search::Model;
@@ -15,6 +15,7 @@ pub(crate) struct Pin {
     pub(crate) tail: Option<Segment>,
     base_read: ReadAt,
     tail_read: Option<ReadAt>,
+    pub(crate) peer_writes: Vec<RowWrite>,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -36,6 +37,8 @@ pub(crate) struct World {
     pub(crate) submissions: Vec<Submission>,
     pub(crate) replies: Vec<Reply>,
     pub(crate) responses: Vec<Arc<Captured>>,
+    pub(crate) held_sync: Option<Arc<Captured>>,
+    pending_limit: usize,
     next_action: WriteId,
     unresolved_action: Option<Action>,
     pub(crate) app_accepted: BTreeSet<WriteId>,
@@ -55,12 +58,14 @@ pub(crate) enum Event {
     LoseReply(usize, Number),
     SendSync(Scope, bool),
     DeliverSync(usize, Scope, Cut, Commit),
+    DeliverHeld(Scope, Cut, Commit),
     LoseSync(usize, Scope, Cut),
     Revalidate(Number, Commit),
     Other(Part),
     Start(Part, Commit),
     StartPinned(usize, Part, Cut, Commit),
     Step(Part, VersionId, usize, Commit),
+    StagePeer(Part, VersionId, usize, Commit),
     Tail(Part, Commit),
     Publish(Part, VersionId, Cut, Commit),
     Abandon(Part, VersionId, Commit),
@@ -77,9 +82,11 @@ impl Event {
             Self::Act(_, result)
             | Self::DeliverReply(_, _, result)
             | Self::DeliverSync(_, _, _, result)
+            | Self::DeliverHeld(_, _, result)
             | Self::Start(_, result)
             | Self::StartPinned(_, _, _, result)
             | Self::Step(_, _, _, result)
+            | Self::StagePeer(_, _, _, result)
             | Self::Tail(_, result)
             | Self::Publish(_, _, _, result)
             | Self::Abandon(_, _, result)
@@ -94,8 +101,16 @@ impl World {
     pub(crate) const PENDING: usize = 3;
     const IN_FLIGHT: usize = 3;
     const MESSAGE_LIMIT: usize = 4;
+    pub(crate) const JOIN_STEPS: usize =
+        (2 * Self::MESSAGE_LIMIT + 2) + (Self::MESSAGE_LIMIT + 2) + 1;
 
     pub(crate) fn new(defect: Defect, restore: Restore) -> Self {
+        let mut world = Self::new_partitioned(defect, restore);
+        world.store = Store::new(world.disk().clone().use_shared_cut());
+        world
+    }
+
+    pub(crate) fn new_partitioned(defect: Defect, restore: Restore) -> Self {
         let server = Server::new();
         let store = Store::new(Disk::new(&server));
         let history = History::new(&server);
@@ -111,6 +126,8 @@ impl World {
             submissions: vec![],
             replies: vec![],
             responses: vec![],
+            held_sync: None,
+            pending_limit: Self::PENDING,
             next_action: 1,
             unresolved_action: None,
             app_accepted: BTreeSet::new(),
@@ -125,8 +142,26 @@ impl World {
         self.store.current()
     }
 
-    pub(crate) fn use_shared_cut(mut self) -> Self {
-        self.store = Store::new(self.disk().clone().use_shared_cut());
+    pub(crate) fn queued_payload_keys(&self) -> usize {
+        self.responses
+            .last()
+            .unwrap()
+            .response
+            .images
+            .iter()
+            .flatten()
+            .map(Rows::row_count)
+            .sum()
+    }
+
+    pub(crate) fn held_head(&self) -> Option<u32> {
+        self.held_sync
+            .as_ref()
+            .map(|captured| captured.response.cut.head)
+    }
+
+    pub(crate) fn with_pending_limit(mut self, limit: usize) -> Self {
+        self.pending_limit = limit;
         self
     }
 
@@ -194,8 +229,18 @@ impl World {
         }
     }
 
-    fn apply_sync(&mut self, index: usize, result: Commit) {
-        let captured = self.responses.remove(index);
+    fn apply_sync(&mut self, captured: Arc<Captured>, result: Commit) {
+        if self.disk().join.is_some() && self.defect != Defect::OutrunJoin {
+            let cut = captured.response.cut;
+            let order = (cut.incarnation, cut.head, cut.watermark);
+            if self.held_sync.as_ref().is_none_or(|current| {
+                let old = current.response.cut;
+                order >= (old.incarnation, old.head, old.watermark)
+            }) {
+                self.held_sync = Some(captured);
+            }
+            return;
+        }
         let read = captured.read;
         let mut response = captured.response.clone();
         self.server.finish_read(&mut response, self.defect);
@@ -281,10 +326,11 @@ impl World {
             .map(|&part| disk.cut(part).decided)
             .max()
             .unwrap();
-        self.app_accepted
-            .extend(disk.local.iter().filter_map(|(&id, key)| {
-                (key.number <= covered && !disk.refused.contains_key(&id)).then_some(id)
-            }));
+        self.app_accepted.extend(
+            disk.local
+                .iter()
+                .filter_map(|(&id, key)| (key.number <= covered && !key.refused).then_some(id)),
+        );
     }
 
     fn refusal_durability(&self, has_refusal: bool) -> Durability {
@@ -325,6 +371,14 @@ impl World {
         segment
     }
 
+    fn record_allocation(&mut self, version: VersionId) {
+        if version <= self.allocated_through {
+            self.duplicate_version = Some(version);
+        } else {
+            self.allocated_through = version;
+        }
+    }
+
     fn allocate(
         &mut self,
         builds: impl IntoIterator<Item = (Part, Segment, ReadAt)>,
@@ -341,17 +395,14 @@ impl World {
         self.commit(disk, Durability::Strict, result);
         if result.written() {
             for (part, version, segment, read) in builds {
-                if version <= self.allocated_through {
-                    self.duplicate_version = Some(version);
-                } else {
-                    self.allocated_through = version;
-                }
+                self.record_allocation(version);
                 self.pins[part.index()] = Some(Arc::new(Pin {
                     version,
                     base: segment,
                     tail: None,
                     base_read: read,
                     tail_read: None,
+                    peer_writes: vec![],
                 }));
             }
         }
@@ -371,43 +422,47 @@ impl World {
     }
 
     fn tail(&mut self, part: Part, result: Commit) {
-        let shared = self.disk().shared.is_some();
-        let pin = Arc::make_mut(self.pins[part.index()].as_mut().unwrap());
-        let tail = pin.tail.get_or_insert_with(|| {
-            pin.tail_read = Some(self.history.last());
-            let mut segment = Segment::new(
-                self.server.image(part),
-                self.server.refusal_evidence(),
-                Some(&pin.base.image.rows),
-            );
-            if shared {
-                segment.companion = Some(self.server.truth()[part.other().index()].clone());
-            }
-            segment
-        });
-        let cut = tail.image.cut;
+        let pin = self.pins[part.index()].as_ref().unwrap();
+        let mut segment = Segment::new(
+            self.server.image(part),
+            self.server.refusal_evidence(),
+            Some(&pin.base.image.rows),
+        );
         let mut disk = self.disk().clone();
-        disk.start_tail(part, cut);
-        self.commit(disk, Durability::Relaxed, result);
+        disk.start_tail(part, segment.image.cut);
+        let (durability, peer_writes) = if disk.shared.is_some() {
+            segment.companion = Some(self.server.truth()[part.other().index()].clone());
+            let writes = disk.reserve_join(part, &segment);
+            (Durability::Strict, writes)
+        } else {
+            (Durability::Relaxed, vec![])
+        };
+        let peer_version = disk.join.and_then(|join| join.peer_version);
+        self.commit(disk, durability, result);
+        if result.written() {
+            let pin = Arc::make_mut(self.pins[part.index()].as_mut().unwrap());
+            pin.tail = Some(segment);
+            pin.tail_read = Some(self.history.last());
+            pin.peer_writes = peer_writes;
+            if let Some(version) = peer_version {
+                self.record_allocation(version);
+            }
+        }
     }
 
     fn publish(&mut self, part: Part, result: Commit) {
         let mut disk = self.disk().clone();
         let segment = self.segment(part).unwrap();
-        if disk.publish(part, segment, self.defect) {
-            let pin = self.pins[part.index()].as_ref().unwrap();
+        let pin = self.pins[part.index()].as_ref().unwrap();
+        if disk.publish(part, segment, pin.peer_writes.len(), self.defect) {
             let attempt = self.disk().attempts[part.index()].unwrap();
             let read = if attempt.tail {
                 pin.tail_read.unwrap()
             } else {
                 pin.base_read
             };
-            let installed = Part::BOTH.map(|p| {
-                p == part
-                    || disk
-                        .shared
-                        .is_some_and(|shared| !shared.detached[p.index()])
-            });
+            let installed = Part::BOTH
+                .map(|p| p == part || disk.shared.is_some_and(|shared| !shared.behind[p.index()]));
             let observation = self.observe_install(installed, read, &segment.refusals);
             let refusals: Vec<_> = segment
                 .refusals
@@ -436,8 +491,13 @@ impl World {
         {
             self.history.saved.insert(action.id, action);
         }
-        self.app_refused
-            .extend(self.store.recovered_strict().refused.keys().copied());
+        self.app_refused.extend(
+            self.store
+                .recovered_strict()
+                .local
+                .iter()
+                .filter_map(|(&id, key)| key.refused.then_some(id)),
+        );
         self.notify_accepted_from_images();
     }
 
@@ -447,6 +507,9 @@ impl World {
             && self.submissions.is_empty()
             && self.replies.is_empty()
             && self.responses.is_empty()
+            && self.held_sync.is_none()
+            && disk.attempts.iter().all(Option::is_none)
+            && self.scheduled_repair().is_none()
             && disk.validation_cursor.is_none()
             && disk.epoch == self.server.incarnation
             && self.server.decided() + 1 == disk.next_number
@@ -464,7 +527,7 @@ impl World {
             events.push(Event::LoseSubmission(index, packet.action.number));
         }
         for (index, &reply) in self.replies.iter().enumerate() {
-            if self.open {
+            if self.open && self.disk().join.is_none() {
                 if matches!(
                     reply.answer,
                     Answer::Outcome(Decision {
@@ -489,7 +552,7 @@ impl World {
         let disk = self.disk();
         if disk.has_epoch() && self.submissions.len() < Self::IN_FLIGHT {
             for intent in disk.intents.values() {
-                if intent.action.number <= disk.ack() {
+                if intent.action.number <= disk.ack(self.defect) {
                     continue;
                 }
                 let packet = self.packet(intent.action);
@@ -499,8 +562,9 @@ impl World {
             }
         }
         if self.responses.len() < Self::IN_FLIGHT {
+            let attached = disk.attached_scope();
             let scopes = if disk.shared.is_some() {
-                &[Scope::Both][..]
+                attached.as_slice()
             } else {
                 &Scope::ALL
             };
@@ -511,6 +575,14 @@ impl World {
                 }
             }
         }
+        if let Some(captured) = &self.held_sync
+            && disk.join.is_none()
+        {
+            let response = &captured.response;
+            events.extend(
+                Commit::ALL.map(|result| Event::DeliverHeld(response.scope, response.cut, result)),
+            );
+        }
         for (index, captured) in self.responses.iter().enumerate() {
             let response = &captured.response;
             events.push(Event::LoseSync(index, response.scope, response.cut));
@@ -518,7 +590,9 @@ impl World {
                 Commit::ALL
                     .map(|result| Event::DeliverSync(index, response.scope, response.cut, result)),
             );
-            if response.cut.incarnation >= disk.epoch
+            if disk.join.is_none()
+                && self.scheduled_repair().is_none()
+                && response.cut.incarnation >= disk.epoch
                 && (disk.shared.is_some() || matches!(response.scope, Scope::One(_)))
             {
                 for &part in response.scope.parts() {
@@ -534,8 +608,38 @@ impl World {
         }
     }
 
+    pub(crate) fn scheduled_repair(&self) -> Option<Part> {
+        if self.defect == Defect::ForgetRepair {
+            None
+        } else {
+            self.disk().next_repair()
+        }
+    }
+
+    pub(crate) fn join_steps_left(&self) -> Option<usize> {
+        let join = self.disk().join?;
+        let attempt = self.disk().attempts[join.part.index()].unwrap();
+        let pin = self.pins[join.part.index()].as_ref().unwrap();
+        Some(
+            pin.tail.as_ref().unwrap().writes.len() - attempt.cursor + pin.peer_writes.len()
+                - join.peer_cursor
+                + 1,
+        )
+    }
+
+    fn has_message_room(&self, part: Part) -> bool {
+        let mut possible = BTreeSet::new();
+        possible.extend(self.server.truth()[part.index()].messages.keys().copied());
+        possible.extend(self.disk().active(part).rows.messages.keys().copied());
+        possible.extend(self.disk().intents.values().filter_map(|intent| {
+            matches!(intent.action.mutation, Mutation::Send(target, _) if target == part)
+                .then_some(intent.action.pinned.message_id)
+        }));
+        possible.len() < Self::MESSAGE_LIMIT
+    }
+
     fn action_events(&self, events: &mut Vec<Event>) {
-        if self.disk().intents.len() >= Self::PENDING {
+        if self.disk().intents.len() >= self.pending_limit {
             return;
         }
         let view = self.disk().visible(self.defect);
@@ -549,7 +653,9 @@ impl World {
         for part in Part::BOTH {
             actions.push(Mutation::Increment(part));
             let rows = &view[part.index()];
-            if rows.messages.len() < Self::MESSAGE_LIMIT {
+            if rows.messages.len() < Self::MESSAGE_LIMIT
+                && (self.disk().shared.is_none() || self.has_message_room(part))
+            {
                 actions.push(Mutation::Send(part, (self.next_action % 3) as u8));
             }
             actions.extend(rows.messages.keys().map(|&id| Mutation::Delete(part, id)));
@@ -561,6 +667,33 @@ impl World {
 
     fn replacement_events(&self, events: &mut Vec<Event>) {
         let disk = self.disk();
+        if let Some(join) = disk.join {
+            let (part, attempt) = (join.part, disk.attempts[join.part.index()].unwrap());
+            let pin = self.pins[part.index()].as_ref().unwrap();
+            if attempt.cursor < pin.tail.as_ref().unwrap().writes.len() {
+                events.extend(
+                    Commit::ALL.map(|result| {
+                        Event::Step(part, attempt.version, attempt.cursor + 1, result)
+                    }),
+                );
+            } else if let Some(version) = join.peer_version
+                && join.peer_cursor < pin.peer_writes.len()
+            {
+                events.extend(Commit::ALL.map(|result| {
+                    Event::StagePeer(part.other(), version, join.peer_cursor + 1, result)
+                }));
+            } else {
+                events.extend(
+                    Commit::ALL
+                        .map(|result| Event::Publish(part, attempt.version, attempt.cut, result)),
+                );
+            }
+            return;
+        }
+        if let Some(part) = self.scheduled_repair() {
+            events.extend(Commit::ALL.map(|result| Event::Start(part, result)));
+            return;
+        }
         for part in Part::BOTH {
             let Some(attempt) = disk.attempts[part.index()] else {
                 events.extend(Commit::ALL.map(|result| Event::Start(part, result)));
@@ -572,14 +705,14 @@ impl World {
                         Event::Step(part, attempt.version, attempt.cursor + 1, result)
                     }));
                 } else {
-                    events.extend(
-                        Commit::ALL.map(|result| {
+                    if disk.shared.is_none() {
+                        events.extend(Commit::ALL.map(|result| {
                             Event::Publish(part, attempt.version, attempt.cut, result)
-                        }),
-                    );
+                        }));
+                    }
                     if !attempt.tail
                         && attempt.cut.incarnation == self.server.incarnation
-                        && attempt.cut.head < self.server.head()
+                        && (disk.shared.is_some() || attempt.cut.head < self.server.head())
                     {
                         events.extend(Commit::ALL.map(|result| Event::Tail(part, result)));
                     }
@@ -598,13 +731,15 @@ impl Model for World {
 
     fn events(&self) -> Vec<Event> {
         let mut events = vec![];
-        if self.open {
+        let client_work_available =
+            self.open && self.disk().join.is_none() && self.scheduled_repair().is_none();
+        if client_work_available {
             self.action_events(&mut events);
         }
         self.network_events(&mut events);
         events.extend(Part::BOTH.map(Event::Other));
         if self.open {
-            if let Some(number) = self.disk().next_validation() {
+            if client_work_available && let Some(number) = self.disk().next_validation() {
                 events.extend(Commit::ALL.map(|result| Event::Revalidate(number, result)));
             }
             self.replacement_events(&mut events);
@@ -648,13 +783,22 @@ impl Model for World {
             }
             Event::SendSync(scope, lag) => {
                 let durable = self.store.durable();
-                let response = self.server.sync(scope, durable.epoch, durable.ack(), lag);
+                let response =
+                    self.server
+                        .sync(scope, durable.epoch, durable.ack(self.defect), lag);
                 self.responses.push(Arc::new(Captured {
                     response,
                     read: self.history.last(),
                 }));
             }
-            Event::DeliverSync(index, _, _, result) => self.apply_sync(index, result),
+            Event::DeliverSync(index, _, _, result) => {
+                let captured = self.responses.remove(index);
+                self.apply_sync(captured, result);
+            }
+            Event::DeliverHeld(_, _, result) => {
+                let captured = self.held_sync.take().unwrap();
+                self.apply_sync(captured, result);
+            }
             Event::LoseSync(index, ..) => {
                 self.responses.remove(index);
             }
@@ -672,6 +816,12 @@ impl Model for World {
             Event::Step(part, _, _, result) => {
                 let mut disk = self.disk().clone();
                 disk.stage(part, self.segment(part).unwrap());
+                self.commit(disk, Durability::Relaxed, result);
+            }
+            Event::StagePeer(part, _, _, result) => {
+                let mut disk = self.disk().clone();
+                let pin = self.pins[part.other().index()].as_ref().unwrap();
+                disk.stage_peer(&pin.peer_writes);
                 self.commit(disk, Durability::Relaxed, result);
             }
             Event::Tail(part, result) => self.tail(part, result),
@@ -766,6 +916,9 @@ impl Display for Event {
                 "Deliver sync for {scope:?} (slot {slot}, incarnation {}, head {}, watermark {}, decided_through {})",
                 cut.incarnation, cut.head, cut.watermark, cut.decided,
             )?,
+            Self::DeliverHeld(scope, cut, _) => {
+                write!(f, "Install held sync for {scope:?} at head {}", cut.head)?
+            }
             Self::LoseSync(slot, scope, cut) => write!(
                 f,
                 "Lose sync for {scope:?} (slot {slot}, head {})",
@@ -782,6 +935,10 @@ impl Display for Event {
             Self::Step(part, id, cursor, _) => {
                 write!(f, "Stage {part:?} v{id} row step {cursor} (relaxed)")?
             }
+            Self::StagePeer(part, id, cursor, _) => write!(
+                f,
+                "Stage join peer {part:?} v{id} row step {cursor} (relaxed)"
+            )?,
             Self::Tail(part, _) => write!(f, "Pin changes since the base cut for {part:?}")?,
             Self::Publish(part, id, cut, _) => write!(
                 f,

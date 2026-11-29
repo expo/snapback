@@ -49,6 +49,10 @@ impl History {
         &self.events[read]
     }
 
+    pub(crate) fn contains_rows(&self, rows: &[Rows; 2]) -> bool {
+        self.events.iter().any(|event| &event.rows == rows)
+    }
+
     pub(crate) fn decision(&self, action: Action) -> Option<Decision> {
         self.events
             .iter()

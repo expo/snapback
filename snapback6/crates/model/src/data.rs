@@ -270,6 +270,10 @@ pub(crate) enum Defect {
     SecondStale,
     WrongAckRetry,
     FourthMessage,
+    HideBehind,
+    MinAck,
+    OutrunJoin,
+    ForgetRepair,
 }
 
 impl Defect {

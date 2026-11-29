@@ -29,10 +29,14 @@ pub(crate) fn seed(defect: Defect) {
         | Defect::ThirdStale
         | Defect::SecondStale
         | Defect::WrongAckRetry
-        | Defect::FourthMessage => unreachable!(),
+        | Defect::FourthMessage
+        | Defect::HideBehind
+        | Defect::MinAck
+        | Defect::OutrunJoin
+        | Defect::ForgetRepair => unreachable!(),
     };
     let run = search::explore_where(
-        World::new(defect, Restore::KeepDecisions),
+        World::new_partitioned(defect, Restore::KeepDecisions),
         depth.max(FULL_DEPTH),
         |event| focused(defect, *event),
     );
@@ -46,7 +50,7 @@ pub(crate) fn seed(defect: Defect) {
 
     if depth > FULL_DEPTH {
         let control = search::explore_where(
-            World::new(Defect::None, Restore::KeepDecisions),
+            World::new_partitioned(Defect::None, Restore::KeepDecisions),
             depth,
             |event| focused(defect, *event),
         );
@@ -137,7 +141,7 @@ pub(crate) fn selected(
 
 pub(crate) fn restore_reading() {
     use Event::*;
-    let mut world = World::new(Defect::None, crate::server::Restore::Literal);
+    let mut world = World::new_partitioned(Defect::None, crate::server::Restore::Literal);
     let mut trace = Vec::new();
     macro_rules! step {
         ($pattern:pat) => {{

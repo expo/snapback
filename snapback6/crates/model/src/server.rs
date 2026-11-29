@@ -99,6 +99,10 @@ impl Server {
         self.live.ack
     }
 
+    pub(crate) fn retained(&self) -> usize {
+        self.live.outcomes.len()
+    }
+
     pub(crate) fn submit(&mut self, submission: Submission, defect: Defect) -> Reply {
         let action = submission.action;
         // @ref LLP 3000.043#4-the-wire-a-response-says-what-it-includes — a restored process must fence packets before evaluating them.
