@@ -78,6 +78,12 @@ impl<T> Store<T> {
         &self.certified
     }
 
+    pub(crate) fn pin(&self) -> Arc<T> {
+        self.relaxed
+            .last()
+            .map_or_else(|| self.certified.clone(), |batch| batch.image.clone())
+    }
+
     pub(crate) fn with_recovery(mut self, recovery: Recovery) -> Self {
         self.recovery = recovery;
         self

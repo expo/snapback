@@ -14,7 +14,7 @@ pub(crate) enum Part {
 impl Part {
     pub(crate) const BOTH: [Self; 2] = [Self::A, Self::B];
 
-    pub(crate) fn index(self) -> usize {
+    pub(crate) const fn index(self) -> usize {
         self as usize
     }
 
@@ -279,6 +279,9 @@ pub(crate) enum Defect {
     HideGenerationMismatch,
     FailGenerationMismatch,
     DropMismatchedIntent,
+    IgnoreCompletionVersion,
+    UseExpiredPin,
+    ForgetRestoredOutcomes,
 }
 
 impl Defect {

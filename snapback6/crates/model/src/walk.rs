@@ -118,10 +118,13 @@ fn labels(event: Event) -> [Option<&'static str>; 2] {
         Kill => "kill",
         PowerCut { drop: 0, .. } => "cut with no dropped batches",
         PowerCut { .. } => "cut dropping batches",
-        Restore => "restore",
+        Restore | RestoreOlder(_) => "restore",
         Reopen => "reopen",
         CertifyOpen(_) => "certify open",
         Deploy => "deploy program",
+        QueueCompletion(..) => "queue stream completion",
+        DeliverCompletion(..) => "deliver stream completion",
+        ExpirePin(..) => "expire stream pin",
     };
     let fault = match event.outcome() {
         Commit::Known => None,

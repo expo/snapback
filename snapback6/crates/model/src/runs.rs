@@ -6,10 +6,20 @@ use crate::store::Commit;
 use crate::world::{Event, World};
 
 pub(crate) const FULL_DEPTH: usize = 6;
+const FULL_STATES: usize = 4_100_000;
 const A: Scope = Scope::One(Part::A);
 
 pub(crate) fn clean() -> Search<Event> {
-    search::explore(World::new(Defect::None, Restore::KeepDecisions), FULL_DEPTH)
+    let run = search::bounded(
+        World::new(Defect::None, Restore::KeepDecisions),
+        FULL_DEPTH,
+        FULL_STATES,
+    );
+    assert!(
+        run.complete,
+        "the full regression search reached its state cap"
+    );
+    run.search
 }
 
 pub(crate) fn seed(defect: Defect) {
@@ -38,7 +48,10 @@ pub(crate) fn seed(defect: Defect) {
         | Defect::ReportBeforeCertification
         | Defect::HideGenerationMismatch
         | Defect::FailGenerationMismatch
-        | Defect::DropMismatchedIntent => unreachable!(),
+        | Defect::DropMismatchedIntent
+        | Defect::IgnoreCompletionVersion
+        | Defect::UseExpiredPin
+        | Defect::ForgetRestoredOutcomes => unreachable!(),
     };
     let run = search::explore_where(
         World::new_partitioned(defect, Restore::KeepDecisions),

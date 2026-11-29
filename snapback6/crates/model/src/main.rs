@@ -2,8 +2,11 @@ mod backup;
 mod bounds;
 mod client;
 mod data;
+mod delta;
 mod generation;
+mod host_reads;
 mod invariants;
+mod join;
 mod one_cut;
 mod oracle;
 mod parallel;
@@ -12,6 +15,7 @@ mod runs;
 mod search;
 mod server;
 mod store;
+mod stream;
 mod tiny;
 mod visibility;
 mod walk;
@@ -50,8 +54,32 @@ fn main() {
         visibility::reading();
         return;
     }
+    if args.as_slice() == ["host-reads"] {
+        host_reads::reading();
+        return;
+    }
+    if args.as_slice() == ["delta"] {
+        delta::reading();
+        return;
+    }
+    if args.as_slice() == ["completion"] {
+        stream::completion();
+        return;
+    }
+    if args.as_slice() == ["stream-expiry"] {
+        stream::expiry();
+        return;
+    }
+    if args.as_slice() == ["join-fairness"] {
+        join::reading();
+        return;
+    }
     if args.as_slice() == ["restore"] {
         restore::reading();
+        return;
+    }
+    if args.as_slice() == ["multi-restore"] {
+        restore::multi_checkpoint();
         return;
     }
     if args.as_slice() == ["bounds"] {
@@ -76,7 +104,7 @@ fn main() {
     }
     assert!(
         args.is_empty(),
-        "Usage: snapback6-model [full DEPTH STATES | full-partitioned DEPTH STATES | bounds | one-cut | restore | backup | installations | generation | visibility | walk SEED STEPS]"
+        "Usage: snapback6-model [full DEPTH STATES | full-partitioned DEPTH STATES | bounds | one-cut | restore | multi-restore | backup | installations | generation | visibility | host-reads | delta | completion | stream-expiry | join-fairness | walk SEED STEPS]"
     );
     tiny::reading(5);
     for defect in data::Defect::ALL {

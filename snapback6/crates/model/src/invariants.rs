@@ -6,6 +6,22 @@ use crate::world::{Event, World};
 
 impl World {
     pub(crate) fn check(&self, prior: Option<(&Self, &Event)>) -> Option<String> {
+        if let Some((_, Event::DeliverCompletion(_, expected))) = prior
+            && let Some(published) = self.completed_publication
+            && published != *expected
+        {
+            return Some(
+                "Invariant 6: old completion published a different replacement attempt".into(),
+            );
+        }
+        if let Some((
+            before,
+            Event::Step(_, id, _, Commit::Known) | Event::Publish(_, id, _, Commit::Known),
+        )) = prior
+            && before.expired_pins.contains(id)
+        {
+            return Some("Invariant 6: stream work succeeded using an expired pin".into());
+        }
         let disk = self.disk();
         if let Some((before, Event::DeliverSubmission(index, _))) = prior {
             let packet = before.submissions[*index];
@@ -81,8 +97,22 @@ impl World {
                 "Invariant 3: write id {id} has {count} effects in surviving history"
             ));
         }
-        if self.restore == Restore::KeepExposed && self.server.decided() < self.server.exposed() {
-            return Some("Restore removed an exposed decision".into());
+        if self.restore == Restore::KeepExposed
+            && let Some((_, Event::Restore | Event::RestoreOlder(_))) = prior
+        {
+            for (&number, &decision) in self.history.exposed_decisions() {
+                if number > self.server.decided()
+                    || (decision.outcome == Outcome::Accepted
+                        && self.server.effects().get(&decision.action.id) != Some(&1))
+                {
+                    return Some("Restore removed an exposed decision".into());
+                }
+                if number > self.history.acknowledged
+                    && self.server.retained_decision(number) != Some(decision)
+                {
+                    return Some("Restore lost an exposed outcome still owed".into());
+                }
+            }
         }
         if (self.strict_evaluations || self.defect == Defect::RestoreWithoutIncarnation)
             && let Some((&id, count)) = self

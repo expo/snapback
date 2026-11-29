@@ -18,6 +18,8 @@ pub(crate) struct ServerEvent {
 pub(crate) struct History {
     events: Arc<Vec<ServerEvent>>,
     pub(crate) saved: BTreeMap<WriteId, Action>,
+    exposed: Arc<BTreeMap<Number, Decision>>,
+    pub(crate) acknowledged: Number,
 }
 
 impl History {
@@ -25,6 +27,8 @@ impl History {
         let mut history = Self {
             events: Arc::default(),
             saved: BTreeMap::new(),
+            exposed: Arc::default(),
+            acknowledged: 0,
         };
         history.record(server, None);
         history
@@ -58,6 +62,27 @@ impl History {
             .iter()
             .rev()
             .find_map(|event| event.decision.filter(|d| d.action == action))
+    }
+
+    pub(crate) fn exposed_decisions(&self) -> &BTreeMap<Number, Decision> {
+        &self.exposed
+    }
+
+    pub(crate) fn expose(&mut self, through: Number) {
+        let seen = self
+            .exposed
+            .last_key_value()
+            .map_or(0, |(&number, _)| number);
+        if through <= seen {
+            return;
+        }
+        let exposed = Arc::make_mut(&mut self.exposed);
+        for decision in self.events.iter().rev().filter_map(|event| event.decision) {
+            let number = decision.action.number;
+            if number > seen && number <= through {
+                exposed.entry(number).or_insert(decision);
+            }
+        }
     }
 
     // @ref LLP 3000.043#6-predictions — each action reads the assembled prefix of the replay.

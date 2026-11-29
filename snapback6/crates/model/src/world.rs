@@ -25,6 +25,13 @@ pub(crate) struct Captured {
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct Completion {
+    part: Part,
+    pin: Arc<Pin>,
+    tail: bool,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct World {
     pub(crate) defect: Defect,
     pub(crate) restore: Restore,
@@ -48,6 +55,11 @@ pub(crate) struct World {
     pub(crate) app_refused: BTreeSet<WriteId>,
     pub(crate) app_generation_mismatches: BTreeMap<WriteId, Decision>,
     deployments: bool,
+    delay_completions: bool,
+    completion: Option<Completion>,
+    pub(crate) completed_publication: Option<VersionId>,
+    expire_streams: bool,
+    pub(crate) expired_pins: BTreeSet<VersionId>,
     pub(crate) allocated_through: VersionId,
     pub(crate) duplicate_version: Option<VersionId>,
     unexposed_versions: Vec<(Part, VersionId)>,
@@ -79,9 +91,13 @@ pub(crate) enum Event {
     Kill,
     PowerCut { keep: usize, drop: usize },
     Restore,
+    RestoreOlder(usize),
     Reopen,
     CertifyOpen(Certify),
     Deploy,
+    QueueCompletion(Part, VersionId),
+    DeliverCompletion(Part, VersionId),
+    ExpirePin(Part, VersionId),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -151,6 +167,11 @@ impl World {
             app_refused: BTreeSet::new(),
             app_generation_mismatches: BTreeMap::new(),
             deployments: false,
+            delay_completions: false,
+            completion: None,
+            completed_publication: None,
+            expire_streams: false,
+            expired_pins: BTreeSet::new(),
             allocated_through: 2,
             duplicate_version: None,
             unexposed_versions: vec![],
@@ -198,6 +219,25 @@ impl World {
     pub(crate) fn with_deployment(mut self) -> Self {
         self.deployments = true;
         self
+    }
+
+    pub(crate) fn with_delayed_completion(mut self) -> Self {
+        self.delay_completions = true;
+        self
+    }
+
+    pub(crate) fn with_expiring_pins(mut self) -> Self {
+        self.expire_streams = true;
+        self
+    }
+
+    pub(crate) fn with_checkpoints(mut self, limit: usize) -> Self {
+        self.server = self.server.with_checkpoints(limit);
+        self
+    }
+
+    fn pin_available(&self, id: VersionId) -> bool {
+        self.defect == Defect::UseExpiredPin || !self.expired_pins.contains(&id)
     }
 
     pub(crate) fn next_write_id(&self) -> WriteId {
@@ -507,34 +547,45 @@ impl World {
         }
     }
 
-    fn publish(&mut self, part: Part, result: Commit) {
-        let mut disk = self.disk().clone();
-        let segment = self.segment(part).unwrap();
-        let pin = self.pins[part.index()].as_ref().unwrap();
-        if disk.publish(part, segment, pin.peer_writes.len(), self.defect) {
-            let attempt = self.disk().attempts[part.index()].unwrap();
-            let read = if attempt.tail {
-                pin.tail_read.unwrap()
-            } else {
-                pin.base_read
-            };
-            let installed = Part::BOTH
-                .map(|p| p == part || disk.shared.is_some_and(|shared| !shared.behind[p.index()]));
-            let observation = self.observe_install(installed, read, &segment.refusals);
-            let refusals: Vec<_> = segment
-                .refusals
-                .iter()
-                .map(|decision| decision.action.id)
-                .collect();
-            self.commit_observed(disk, observation, Durability::Strict, result);
-            if result.written() {
-                self.pins[part.index()] = None;
-            }
-            if result.known() {
-                self.app_refused.extend(refusals);
-                self.notify_accepted_from_images();
-            }
+    fn capture_completion(&self, part: Part) -> Completion {
+        Completion {
+            part,
+            pin: self.pins[part.index()].as_ref().unwrap().clone(),
+            tail: self.disk().attempts[part.index()].unwrap().tail,
         }
+    }
+
+    fn publish(&mut self, completion: Completion, result: Commit) -> Option<VersionId> {
+        let mut disk = self.disk().clone();
+        let Completion { part, pin, tail } = completion;
+        if !self.pin_available(pin.version) {
+            return None;
+        }
+        let (segment, read) = if tail {
+            (pin.tail.as_ref().unwrap(), pin.tail_read.unwrap())
+        } else {
+            (&pin.base, pin.base_read)
+        };
+        let published = disk.publish(
+            part,
+            pin.version,
+            segment,
+            pin.peer_writes.len(),
+            self.defect,
+        )?;
+        let installed = Part::BOTH
+            .map(|p| p == part || disk.shared.is_some_and(|shared| !shared.behind[p.index()]));
+        let observation = self.observe_install(installed, read, &segment.refusals);
+        self.commit_observed(disk, observation, Durability::Strict, result);
+        if result.written() {
+            self.pins[part.index()] = None;
+        }
+        if result.known() {
+            self.app_refused
+                .extend(segment.refusals.iter().map(|decision| decision.action.id));
+            self.notify_accepted_from_images();
+        }
+        result.written().then_some(published)
     }
 
     fn reopen(&mut self) {
@@ -599,6 +650,8 @@ impl World {
     fn expose_current_cut(&mut self) {
         if self.restore == Restore::KeepExposed {
             self.server.expose(self.server.decided());
+            self.history
+                .expose(self.history.at(self.history.last()).decided);
         }
     }
 
@@ -620,6 +673,7 @@ impl World {
                 )
             {
                 self.server.expose(reply.number);
+                self.history.expose(reply.number);
             }
             self.replies.push(reply);
         }
@@ -778,6 +832,12 @@ impl World {
         let disk = self.disk();
         if let Some(join) = disk.join {
             let (part, attempt) = (join.part, disk.attempts[join.part.index()].unwrap());
+            if !self.pin_available(attempt.version) {
+                events.extend(
+                    Commit::ALL.map(|result| Event::Abandon(part, attempt.version, result)),
+                );
+                return;
+            }
             let pin = self.pins[part.index()].as_ref().unwrap();
             if attempt.cursor < pin.tail.as_ref().unwrap().writes.len() {
                 events.extend(
@@ -808,7 +868,9 @@ impl World {
                 events.extend(Commit::ALL.map(|result| Event::Start(part, result)));
                 continue;
             };
-            if let Some(segment) = self.segment(part) {
+            if self.pin_available(attempt.version)
+                && let Some(segment) = self.segment(part)
+            {
                 if attempt.cursor < segment.writes.len() {
                     events.extend(Commit::ALL.map(|result| {
                         Event::Step(part, attempt.version, attempt.cursor + 1, result)
@@ -858,6 +920,23 @@ impl Model for World {
                     events.extend(Commit::ALL.map(|result| Event::Revalidate(number, result)));
                 }
                 self.replacement_events(&mut events);
+                if self.delay_completions {
+                    if let Some(completion) = &self.completion {
+                        events.push(Event::DeliverCompletion(
+                            completion.part,
+                            completion.pin.version,
+                        ));
+                    } else if let Some((part, version)) =
+                        events.iter().find_map(|event| match *event {
+                            Event::Publish(part, version, _, Commit::Known) => {
+                                Some((part, version))
+                            }
+                            _ => None,
+                        })
+                    {
+                        events.push(Event::QueueCompletion(part, version));
+                    }
+                }
             }
             events.push(Event::Kill);
         } else {
@@ -868,11 +947,29 @@ impl Model for World {
             keep,
             drop: relaxed - keep,
         }));
-        if self.server.can_restore(self.restore, self.defect) {
-            events.push(Event::Restore);
+        for distance in 1..=self.server.checkpoint_depth() {
+            if self.server.can_restore(distance, self.restore, self.defect) {
+                events.push(if distance == 1 {
+                    Event::Restore
+                } else {
+                    Event::RestoreOlder(distance)
+                });
+            }
         }
         if self.deployments && self.server.generation == Server::GENERATION {
             events.push(Event::Deploy);
+        }
+        if self.expire_streams {
+            for part in Part::BOTH {
+                if let Some(attempt) = self.disk().attempts[part.index()]
+                    && !self.expired_pins.contains(&attempt.version)
+                    && self.pins[part.index()]
+                        .as_ref()
+                        .is_some_and(|pin| pin.version == attempt.version)
+                {
+                    events.push(Event::ExpirePin(part, attempt.version));
+                }
+            }
         }
         events
     }
@@ -893,9 +990,14 @@ impl Model for World {
             Event::SendSync(scope, lag) => {
                 self.expose_current_cut();
                 let durable = self.store.durable();
-                let response =
-                    self.server
-                        .sync(scope, durable.epoch, durable.ack(self.defect), lag);
+                let ack = durable.ack(self.defect);
+                let response = self.server.sync(scope, durable.epoch, ack, lag);
+                if self.restore == Restore::KeepExposed
+                    && durable.epoch == response.cut.incarnation
+                    && ack <= self.history.at(self.history.last()).decided
+                {
+                    self.history.acknowledged = self.history.acknowledged.max(ack);
+                }
                 self.responses.push(Arc::new(Captured {
                     response,
                     read: self.history.last(),
@@ -935,7 +1037,9 @@ impl Model for World {
                 self.commit(disk, Durability::Relaxed, result);
             }
             Event::Tail(part, result) => self.tail(part, result),
-            Event::Publish(part, _, _, result) => self.publish(part, result),
+            Event::Publish(part, _, _, result) => {
+                self.publish(self.capture_completion(part), result);
+            }
             Event::Abandon(part, _, result) => {
                 let mut disk = self.disk().clone();
                 disk.abandon(part, self.defect);
@@ -957,8 +1061,12 @@ impl Model for World {
                     .retain(|key| self.store.current().versions.contains_key(key));
                 self.open = false;
             }
-            Event::Restore => {
-                self.server.restore(self.restore, self.defect);
+            Event::Restore | Event::RestoreOlder(_) => {
+                let distance = match *event {
+                    Event::RestoreOlder(distance) => distance,
+                    _ => 1,
+                };
+                self.server.restore(distance, self.restore, self.defect);
                 self.history.record(&self.server, None);
             }
             Event::Reopen => self.reopen(),
@@ -971,6 +1079,16 @@ impl Model for World {
                 self.commit(self.disk().clone(), Durability::Strict, Commit::Known);
             }
             Event::Deploy => self.server.generation += 1,
+            Event::QueueCompletion(part, _) => {
+                self.completion = Some(self.capture_completion(part))
+            }
+            Event::DeliverCompletion(..) => {
+                let completion = self.completion.take().unwrap();
+                self.completed_publication = self.publish(completion, Commit::Known);
+            }
+            Event::ExpirePin(_, version) => {
+                self.expired_pins.insert(version);
+            }
         }
     }
 
@@ -1080,6 +1198,7 @@ impl Display for Event {
                 write!(f, "Power cut, keep {keep} and drop {drop} relaxed batches")?
             }
             Self::Restore => write!(f, "Restore server to its previous checkpoint")?,
+            Self::RestoreOlder(distance) => write!(f, "Restore server by {distance} checkpoints")?,
             Self::Reopen => write!(f, "Reopen from the store")?,
             Self::CertifyOpen(Certify::Maintenance) => {
                 write!(f, "Maintenance reports nothing owed")?
@@ -1088,6 +1207,13 @@ impl Display for Event {
                 write!(f, "Complete a strict commit after open")?
             }
             Self::Deploy => write!(f, "Deploy the next program generation")?,
+            Self::QueueCompletion(part, id) => write!(f, "Queue completion for {part:?} v{id}")?,
+            Self::DeliverCompletion(part, id) => {
+                write!(f, "Deliver queued completion for {part:?} v{id}")?
+            }
+            Self::ExpirePin(part, id) => {
+                write!(f, "Server expires the stream pin for {part:?} v{id}")?
+            }
         }
         match self.outcome() {
             Commit::Known => Ok(()),

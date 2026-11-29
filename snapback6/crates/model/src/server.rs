@@ -56,7 +56,8 @@ pub(crate) struct Server {
     pub(crate) incarnation: u32,
     pub(crate) generation: u32,
     live: Arc<State>,
-    previous: Option<Arc<State>>,
+    checkpoints: Arc<Vec<Arc<State>>>,
+    checkpoint_limit: usize,
     pub(crate) evaluations: BTreeMap<WriteId, u32>,
     exposed: Number,
 }
@@ -76,7 +77,8 @@ impl Server {
                 outcomes: BTreeMap::new(),
                 effects: BTreeMap::new(),
             }),
-            previous: None,
+            checkpoints: Arc::default(),
+            checkpoint_limit: 1,
             evaluations: BTreeMap::new(),
             exposed: 0,
         }
@@ -109,6 +111,28 @@ impl Server {
 
     pub(crate) fn retained(&self) -> usize {
         self.live.outcomes.len()
+    }
+
+    pub(crate) fn retained_decision(&self, number: Number) -> Option<Decision> {
+        self.live.outcomes.get(&number).copied()
+    }
+
+    pub(crate) fn with_checkpoints(mut self, limit: usize) -> Self {
+        assert!(limit > 0);
+        self.checkpoint_limit = limit;
+        self
+    }
+
+    pub(crate) fn checkpoint_depth(&self) -> usize {
+        self.checkpoints.len()
+    }
+
+    fn checkpoint(&mut self) {
+        let checkpoints = Arc::make_mut(&mut self.checkpoints);
+        if checkpoints.len() == self.checkpoint_limit {
+            checkpoints.remove(0);
+        }
+        checkpoints.push(self.live.clone());
     }
 
     pub(crate) fn effects(&self) -> &BTreeMap<WriteId, u32> {
@@ -148,7 +172,7 @@ impl Server {
         } else if action.number != self.live.decided + 1 {
             Answer::Gap
         } else {
-            self.previous = Some(self.live.clone());
+            self.checkpoint();
             let live = Arc::make_mut(&mut self.live);
             let outcome = if action.pinned.generation != self.generation {
                 Outcome::Refused
@@ -231,14 +255,19 @@ impl Server {
     }
 
     pub(crate) fn remote_increment(&mut self, part: Part) {
-        self.previous = Some(self.live.clone());
+        self.checkpoint();
         let live = Arc::make_mut(&mut self.live);
         live.rows[part.index()].counter += 1;
         live.head += 1;
     }
 
-    pub(crate) fn can_restore(&self, policy: Restore, defect: Defect) -> bool {
-        let Some(previous) = &self.previous else {
+    pub(crate) fn can_restore(&self, distance: usize, policy: Restore, defect: Defect) -> bool {
+        let Some(previous) = self
+            .checkpoints
+            .len()
+            .checked_sub(distance)
+            .and_then(|index| self.checkpoints.get(index))
+        else {
             return false;
         };
         match (policy, defect) {
@@ -249,8 +278,10 @@ impl Server {
         }
     }
 
-    pub(crate) fn restore(&mut self, policy: Restore, defect: Defect) {
-        let mut previous = self.previous.take().unwrap();
+    pub(crate) fn restore(&mut self, distance: usize, policy: Restore, defect: Defect) {
+        let index = self.checkpoints.len() - distance;
+        let mut previous = self.checkpoints[index].clone();
+        Arc::make_mut(&mut self.checkpoints).truncate(index);
         if defect != Defect::RestoreWithoutIncarnation
             && (previous.decided == self.live.decided
                 || policy == Restore::KeepExposed && previous.decided >= self.exposed)
@@ -258,12 +289,15 @@ impl Server {
             // The exposed prefix, its effects and its owed outcomes survive together.
             let state = Arc::make_mut(&mut previous);
             state.ack = self.live.ack;
-            state.outcomes = self
-                .live
-                .outcomes
-                .range(..=state.decided)
-                .map(|(&number, &decision)| (number, decision))
-                .collect();
+            state.outcomes = if defect == Defect::ForgetRestoredOutcomes {
+                BTreeMap::new()
+            } else {
+                self.live
+                    .outcomes
+                    .range(..=state.decided)
+                    .map(|(&number, &decision)| (number, decision))
+                    .collect()
+            };
         }
         self.live = previous;
         if defect != Defect::RestoreWithoutIncarnation {

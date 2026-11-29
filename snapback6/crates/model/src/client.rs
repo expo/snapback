@@ -509,6 +509,9 @@ impl Disk {
 
     pub(crate) fn abandon(&mut self, part: Part, defect: Defect) {
         let attempt = self.attempts[part.index()].take().unwrap();
+        if self.join.is_some_and(|join| join.part == part) {
+            self.join = None;
+        }
         if defect == Defect::ReuseVersion {
             self.abandoned[part.index()] = Some(attempt.version);
         }
@@ -566,22 +569,22 @@ impl Disk {
     pub(crate) fn publish(
         &mut self,
         part: Part,
+        completed_version: VersionId,
         segment: &Segment,
         peer_writes: usize,
         defect: Defect,
-    ) -> bool {
-        let attempt = self.attempts[part.index()].unwrap();
+    ) -> Option<VersionId> {
+        let attempt = self.attempts[part.index()]?;
         let old = self.cut(part);
         let cut = segment.image.cut;
-        let Some(version) = self.versions.get(&(part, attempt.version)) else {
-            return false;
-        };
+        let version = self.versions.get(&(part, attempt.version))?;
         let expected = Seal::for_image(Some(cut), &segment.image.rows);
         let older_prefix = cut.decided < old.decided;
         let stale_cut = cut.decided == old.decided && cut.head < old.head;
         // @ref LLP 3000.043#7-installing-what-the-server-sends — detached rows do not become current until the strict seal and pointer flip.
         if cut.incarnation != self.epoch
             || cut.generation != Server::GENERATION
+            || (attempt.version != completed_version && defect != Defect::IgnoreCompletionVersion)
             || attempt.cut != cut
             || attempt.cursor != segment.writes.len()
             || version.rows.row_count() != expected.count
@@ -589,13 +592,13 @@ impl Disk {
             || (old.incarnation == cut.incarnation
                 && (stale_cut || (older_prefix && defect != Defect::LowerDecided)))
         {
-            return false;
+            return None;
         }
         let before = self.validation_basis();
         let mut seal = expected;
         if self.shared.is_some() {
             if !self.join_shared(part, segment, peer_writes) {
-                return false;
+                return None;
             }
             seal.cut = None;
         }
@@ -606,7 +609,7 @@ impl Disk {
         self.current[part.index()] = attempt.version;
         self.attempts[part.index()] = None;
         self.settle(&segment.refusals, before != self.validation_basis(), defect);
-        true
+        Some(attempt.version)
     }
 
     pub(crate) fn reclaimable(&self) -> Option<(Part, VersionId)> {
