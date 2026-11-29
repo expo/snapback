@@ -291,7 +291,13 @@ pub fn compare(store: &str, server: &mut Server, dev: &mut dyn Dev, case: &Case,
     let target = first_insert_at(case, &device_before);
     let clash = clashing_row_at(case, &rows, &device_before);
     let device_clash = clash.as_ref().map(|row| devices::device_answer_online(dev, case, "observe", &clash_args(case, row), server.online("observe")).outcome);
-    let admitted = dev.call_text(&json!({"op": "admit", "entry": entry}).to_string());
+    let key = "difftest:companion";
+    let value = case.clock.to_string();
+    let admitted = dev.call_text(&json!({"op": "admit", "entry": entry, "companion_keys": [[key, &value]]}).to_string());
+    let meta = dev.call_text(&json!({"op": "meta", "key": key}).to_string());
+    let expected_meta = if admitted.get("ok").is_some() { json!({"ok": value}) } else { json!({"ok": null}) };
+    if meta != expected_meta { return Err(format!("{store}: companion metadata diverged: {meta} instead of {expected_meta}")); }
+    *report.coverage.entry("write/companion-keys".into()).or_default() += 1;
     let (_, pending_device) = observe(server, dev, case);
     let (committed, seq) = mutate(server, case);
     report.executed += 2;

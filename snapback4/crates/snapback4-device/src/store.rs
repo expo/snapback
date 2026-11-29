@@ -65,8 +65,9 @@ pub trait DeviceTx: Rows {
     fn set_meta(&self, key: &str, value: &str) -> Result<(), RuntimeError>;
     /// Read a metadata namespace in key order. Keys ending in `:` name namespaces.
     fn meta_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>, RuntimeError>;
+    /// Delete a single key, including a literal trailing colon.
+    fn delete_meta_key(&self, key: &str) -> Result<(), RuntimeError>;
     /// Delete exact keys, or every entry of a namespace ending in `:`.
-    /// Delete exact keys; a trailing colon deletes the complete namespace.
     fn delete_meta(&self, keys: &[&str]) -> Result<(), RuntimeError>;
     /// Every row and index entry goes.
     fn clear_rows(&self) -> Result<(), RuntimeError>;

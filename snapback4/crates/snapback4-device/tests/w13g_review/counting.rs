@@ -32,6 +32,7 @@ impl DeviceTx for CountedTx<'_> {
     fn meta(&self, key: &str) -> Result<Option<String>, RuntimeError> { if key == "device:acquisition-boundaries" { self.counts.legacy.set(self.counts.legacy.get() + 1); } self.tx.meta(key) }
     fn set_meta(&self, key: &str, value: &str) -> Result<(), RuntimeError> { self.tx.set_meta(key, value) }
     fn meta_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>, RuntimeError> { if prefix == "device:acquisition-boundaries:" { self.counts.boundary_loads.set(self.counts.boundary_loads.get() + 1); } self.tx.meta_prefix(prefix) }
+    fn delete_meta_key(&self, key: &str) -> Result<(), RuntimeError> { self.tx.delete_meta_key(key) }
     fn delete_meta(&self, keys: &[&str]) -> Result<(), RuntimeError> { self.tx.delete_meta(keys) }
     fn clear_rows(&self) -> Result<(), RuntimeError> { self.tx.clear_rows() }
     fn outbox_insert(&self, seq: u64, id: &str, entry: &str) -> Result<(), RuntimeError> { self.tx.outbox_insert(seq, id, entry) }

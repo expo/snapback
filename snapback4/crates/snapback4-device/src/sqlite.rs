@@ -72,6 +72,9 @@ impl DeviceTx for Tx<'_> {
     fn meta_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>, RuntimeError> {
         self.device_meta_prefix(prefix)
     }
+    fn delete_meta_key(&self, key: &str) -> Result<(), RuntimeError> {
+        self.delete_device_meta_key(key)
+    }
     fn delete_meta(&self, keys: &[&str]) -> Result<(), RuntimeError> {
         self.delete_device_meta(keys)
     }

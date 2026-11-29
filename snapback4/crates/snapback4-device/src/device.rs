@@ -258,7 +258,12 @@ const ACQUIRED: &str = "device:acquired-generation";
 const BACKEND: &str = "device:backend";
 const SEND_REVISION: &str = "device:send_revision";
 const SUBMISSION: &str = "device:submission";
-const ISSUED_FLOOR: &str = "client:server-clock-floor";
+pub(super) const ISSUED_FLOOR: &str = "client:server-clock-floor";
+pub(super) const WRITE_HISTORY: &str = "client:write-history";
+
+pub(super) fn companion_key_error(message: impl Into<String>) -> RuntimeError {
+    RuntimeError::Structural { code: "E_ADMISSION_KEYS", message: message.into() }
+}
 const SNAPSHOT_OWNER: &str = "device:snapshot:owner";
 const SNAPSHOT_OWNERS: &str = "device:snapshot:owners";
 const SNAPSHOT_WATERMARK: &str = "device:snapshot:watermark";
@@ -1140,18 +1145,21 @@ impl<S: DeviceStore> Device<S> {
     /// A caller-supplied id may already have executed beyond the local receipt
     /// window. Its prediction refusal cannot decide the server's replay outcome.
     pub fn admit_with_replay(&mut self, entry: Queued, replay_candidate: bool) -> Result<Queued, RuntimeError> {
-        self.admit_checked(entry, replay_candidate, false)
+        self.admit_checked(entry, replay_candidate, false, &[])
     }
 
-    pub(crate) fn admit_checked(&mut self, mut entry: Queued, replay_candidate: bool, _identified: bool) -> Result<Queued, RuntimeError> {
+    pub(crate) fn admit_checked(&mut self, mut entry: Queued, replay_candidate: bool, identified: bool, keys: &[(&str, Option<&str>)]) -> Result<Queued, RuntimeError> {
+        if entry.upload.is_some() && !keys.is_empty() {
+            return Err(companion_key_error("admit_upload does not accept companion keys"));
+        }
         // @ref LLP 3000.017#4.5 — memory writes never enter durable admission or replay.
         if self.schema.operations.get(&entry.op).is_some_and(|f| f.ephemeral) {
             return Err(RuntimeError::Structural { code: "E_QUARRY_EPHEMERAL", message: "ephemeral writes cannot enter the device outbox; call the online ephemeral lane".into() });
         }
         let tx = self.store.transaction()?;
         // @ref LLP 3000.007#20.4 — recheck adoption under the admission writer lock, after the SDK's final identity read.
-        #[cfg(not(target_arch = "wasm32"))]
-        if (_identified || entry.upload.is_some()) && tx.meta(BACKEND_REQUIRED)?.is_some_and(|value| !value.is_empty()) {
+        if (!keys.is_empty() || (cfg!(not(target_arch = "wasm32")) && (identified || entry.upload.is_some())))
+            && tx.meta(BACKEND_REQUIRED)?.is_some_and(|value| !value.is_empty()) {
             return Err(RuntimeError::Structural { code: "E_ADMISSION_STORE", message: "The backend needs adoption before this write can be admitted. Reload the current backend, then submit a new attempt.".into() });
         }
         store_identity::require_owner(&tx, &self.backend_identity, &self.store_identity, self.native_digest.as_deref())?;
@@ -1171,7 +1179,7 @@ impl<S: DeviceStore> Device<S> {
             return Ok(original);
         }
         if entry.upload.is_some() {
-            let history: serde_json::Value=tx.meta("client:write-history")?.as_deref().map(decoded).transpose()?.unwrap_or(serde_json::json!([]));
+            let history: serde_json::Value=tx.meta(WRITE_HISTORY)?.as_deref().map(decoded).transpose()?.unwrap_or(serde_json::json!([]));
             if history.as_array().is_some_and(|items|items.iter().any(|w|w["id"]==entry.id)) {
                 return Err(RuntimeError::Structural {code:"E_WRITE_ID_REUSE",message:"this upload id already settled; inspect its retained receipt before another admission".into()});
             }
@@ -1208,6 +1216,14 @@ impl<S: DeviceStore> Device<S> {
         // its outbox entry, including synchronous web journal recovery.
         keep_issued_floor(&tx, entry.now)?;
         self.preserved = Some(tx.change_footprint().preserved(&self.schema));
+        // @ref LLP 3000.007#20.4 — the outbox and exact client metadata edits cross one admission boundary.
+        for (key, value) in keys {
+            let key = format!("client:{key}");
+            match value {
+                Some(value) => tx.set_meta(&key, value)?,
+                None => tx.delete_meta_key(&key)?,
+            }
+        }
         tx.commit()?;
         Ok(entry)
     }
@@ -1449,3 +1465,6 @@ mod union_hardening_tests;
 
 #[cfg(test)]
 mod progressive_tests;
+
+#[cfg(all(test, feature = "native"))]
+mod companion_tests;

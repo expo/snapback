@@ -58,6 +58,7 @@ impl<T: DeviceTx> DeviceTx for Recording<'_, T> {
         self.meta.borrow_mut().insert(k.into(), Some(v.into()));
         Ok(())
     }
+    fn delete_meta_key(&self, _: &str) -> Result<(), RuntimeError> { unreachable!("stream applicator does not edit companion keys") }
     fn delete_meta(&self, keys: &[&str]) -> Result<(), RuntimeError> {
         self.tx.delete_meta(keys)?;
         let mut meta = self.meta.borrow_mut();

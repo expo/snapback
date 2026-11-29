@@ -111272,3 +111272,17 @@ The [publication record](./reports/20261104-publication-0.4.53/REPORT.md)
 contains native, source-suite, installed-consumer, audit, smoke, registry and
 recovery evidence, plus the source bundle. The records landing adds both
 publication metrics and both native witness rows using affected verification.
+
+### 2026-11-29 — Companion metadata on ordinary admission (sbadmitkeys1)
+
+An ordinary device admission can carry up to 16 edits to the app's existing
+metadata keys in the same commit as prediction and the outbox. A composer can
+clear its draft at durable local admission. Web captures the edits with the
+intent and persists them with the outbox and the transfer marker on recovery.
+The list stays in the admitting device store. The SDK uses `MutateOptions`'s
+`companionKeys`, and the device request uses `companion_keys`. See LLP 3000.007
+§20.4.
+
+The locked Mac build measures 2,452,326 B raw / 749,905 B gzip, up 2,275 B
+raw and 855 B gzip for decoding, validation and atomic application. The budget
+is 750,405 B, allowing 500 B for platform differences.

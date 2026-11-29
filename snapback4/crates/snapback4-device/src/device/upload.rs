@@ -22,7 +22,7 @@ fn compare_terminal(entry:&Queued,write:&Json)->Result<Json,RuntimeError>{
             Ok(result)
  }
 pub(super) fn terminal<T:DeviceTx>(tx:&T,entry:&Queued)->Result<Option<Json>,RuntimeError>{
-    let history:Json=tx.meta("client:write-history")?.as_deref().map(decoded).transpose()?.unwrap_or(json!([]));
+    let history:Json=tx.meta(WRITE_HISTORY)?.as_deref().map(decoded).transpose()?.unwrap_or(json!([]));
     history.as_array().and_then(|items|items.iter().find(|w|w["id"]==entry.id)).map(|write|compare_terminal(entry,write)).transpose()
 }
 pub(super) fn same_input(original:&Queued,entry:&Queued)->bool{

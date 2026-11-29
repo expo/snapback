@@ -727,6 +727,10 @@ impl DeviceTx for MemoryTx<'_> {
     fn meta_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>, RuntimeError> {
         Ok(self.store.state.borrow().meta.range(prefix.to_owned()..).take_while(|(k, _)| k.starts_with(prefix)).map(|(k, v)| (k.clone(), v.clone())).collect())
     }
+    fn delete_meta_key(&self, key: &str) -> Result<(), RuntimeError> {
+        self.set_meta_value(key, None);
+        Ok(())
+    }
     fn delete_meta(&self, keys: &[&str]) -> Result<(), RuntimeError> {
         for key in keys {
             if key.ends_with(':') {

@@ -6,7 +6,7 @@
 //! admit, settle, predict, withdraw, enqueue, queued, next_submission,
 //! dequeue, meta, set_meta, clear_rows, install_native.
 
-use crate::device::{Backend, Device, Queued, StreamPage};
+use crate::device::{Backend, Device, Queued, StreamPage, ISSUED_FLOOR, WRITE_HISTORY, companion_key_error};
 use crate::store::DeviceStore;
 use serde_json::{Value as Json, json};
 use snapback4_core::error::RuntimeError;
@@ -24,6 +24,32 @@ fn arg<'a>(request: &'a Json, name: &str) -> Result<&'a Json, RuntimeError> {
 
 fn text<'a>(request: &'a Json, name: &str) -> Result<&'a str, RuntimeError> {
     arg(request, name)?.as_str().ok_or_else(|| RuntimeError::Input(format!("{name} is text")))
+}
+
+type CompanionKey<'a> = (&'a str, Option<&'a str>);
+
+fn companion_keys(value: Option<&Json>) -> Result<Vec<CompanionKey<'_>>, RuntimeError> {
+    let Some(value) = value else { return Ok(Vec::new()); };
+    let keys = value.as_array().filter(|keys| keys.len() <= 16)
+        .ok_or_else(|| companion_key_error("companion keys must be a list of at most 16 pairs"))?;
+    let mut result = Vec::with_capacity(keys.len());
+    let mut value_bytes = 0;
+    let bad_pair = || companion_key_error("each companion key must be a [text, text or null] pair");
+    for pair in keys {
+        let Some([key, value]) = pair.as_array().map(Vec::as_slice) else { return Err(bad_pair()); };
+        let key = key.as_str().ok_or_else(bad_pair)?;
+        if key.len() > 256 { return Err(companion_key_error("a companion key exceeds 256 UTF-8 bytes")); }
+        if [WRITE_HISTORY, ISSUED_FLOOR].iter().any(|name| name.strip_prefix("client:") == Some(key)) {
+            return Err(companion_key_error(format!("companion key {key} is reserved")));
+        }
+        let value = if value.is_null() { None } else { Some(value.as_str().ok_or_else(bad_pair)?) };
+        if let Some(text) = value {
+            if text.len() > 64 * 1024 - value_bytes { return Err(companion_key_error("companion values exceed 64 KiB in total")); }
+            value_bytes += text.len();
+        }
+        result.push((key, value));
+    }
+    Ok(result)
 }
 
 fn prediction_clock(request: &Json) -> Result<i64, RuntimeError> {
@@ -197,6 +223,11 @@ pub fn call<S: DeviceStore>(device: &mut Device<S>, mut request: Json) -> Json {
             "upload_state" => device.upload_state(text(&request, "id")?, text(&request, "viewer")?, text(&request, "state")?, request.get("why"))?,
             "upload_ready" => device.upload_ready(text(&request, "id")?, text(&request, "viewer")?, text(&request, "store_id")?, arg(&request, "asset")?)?,
             "admit_upload" | "admit" => {
+                let keys = request.get_mut("companion_keys").map(Json::take);
+                if op == "admit_upload" && keys.is_some() {
+                    return Err(companion_key_error("admit_upload does not accept companion keys"));
+                }
+                let keys = companion_keys(keys.as_ref())?;
                 #[cfg(not(target_arch = "wasm32"))]
                 let identified = request.get("expected_generation").and_then(Json::as_u64).is_some();
                 #[cfg(target_arch = "wasm32")]
@@ -211,7 +242,7 @@ pub fn call<S: DeviceStore>(device: &mut Device<S>, mut request: Json) -> Json {
                 if op=="admit_upload" {
                     if let Some(write)=device.upload_terminal(&entry)? { return Ok(json!({"write":write})); }
                 }
-                encoded(&device.admit_checked(entry, replay, identified)?)?
+                encoded(&device.admit_checked(entry, replay, identified, &keys)?)?
             }
             "settle" => {
                 device.settle_from(text(&request, "id")?, request.get("seq").and_then(Json::as_u64), request.get("store_id").and_then(Json::as_str))?;

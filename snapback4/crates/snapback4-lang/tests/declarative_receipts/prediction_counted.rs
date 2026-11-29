@@ -51,6 +51,7 @@ impl<T: DeviceTx> DeviceTx for Tx<T> {
     fn meta(&self, key: &str) -> Result<Option<String>, RuntimeError> { self.inner.meta(key) }
     fn set_meta(&self, key: &str, value: &str) -> Result<(), RuntimeError> { self.inner.set_meta(key, value) }
     fn meta_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>, RuntimeError> { self.inner.meta_prefix(prefix) }
+    fn delete_meta_key(&self, key: &str) -> Result<(), RuntimeError> { self.inner.delete_meta_key(key) }
     fn delete_meta(&self, keys: &[&str]) -> Result<(), RuntimeError> { self.inner.delete_meta(keys) }
     fn clear_rows(&self) -> Result<(), RuntimeError> { self.inner.clear_rows() }
     fn outbox_insert(&self, seq: u64, id: &str, entry: &str) -> Result<(), RuntimeError> { self.inner.outbox_insert(seq, id, entry) }

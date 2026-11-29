@@ -133,9 +133,14 @@ fn acquisition_marker_parser_rejects_partial_counts() {
 }
 
 fn child(dir: &Path, tier: &str, target: u64) -> u64 {
-    let mut child = Command::new(std::env::current_exe().unwrap()).args(["--exact", "acquisition_crash_worker", "--nocapture"])
+    run_child(dir, tier, target, "acquisition_crash_worker")
+}
+
+fn run_child(dir: &Path, tier: &str, target: u64, worker: &str) -> u64 {
+    let mut child = Command::new(std::env::current_exe().unwrap()).args(["--exact", worker, "--nocapture"])
         .env("NA_CRASH_DIR", dir).env("NA_CRASH_TIER", tier).env("NA_CRASH_CUT", target.to_string())
         .stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();
+    fs::write(dir.join("worker.pid"), child.id().to_string()).unwrap();
     let stdout = child.stdout.take().unwrap();
     let (send, receive) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
@@ -223,4 +228,68 @@ fn random_process_kills_preserve_atomic_acquisition_on_both_stores() {
         }
         println!("{tier}, refresh={refresh}: 12 process kills, {count} persistence cuts");
     } }
+}
+
+fn companion_backend() -> (snapback4_core::Engine, Backend) {
+    compile(r#"
+table items:
+  n: int
+  read <- allow
+  insert <- allow
+  sync public
+mutation send(n: int):
+  return insert items { n }
+"#)
+}
+
+#[test]
+fn companion_crash_worker() {
+    let Ok(dir) = std::env::var("NA_CRASH_DIR") else { return; };
+    let mut d = snapback4_device::native::Device::open(&Path::new(&dir).join("store.sqlite"), None).unwrap();
+    let cuts = Cuts { count: Arc::new(AtomicU64::new(0)), target: std::env::var("NA_CRASH_CUT").unwrap().parse().unwrap() };
+    let hook = cuts.clone();
+    d.store().test_support_conn().progress_handler(1, Some(move || { hook.tick(); false })).unwrap();
+    let request = serde_json::json!({"op":"admit", "entry":{
+        "id":"cut-write", "seq":1, "op":"send", "viewer":"alice", "now":100, "args":{"n":1},
+        "predictable":true, "new_ids":["00000000000000000000000001"]},
+        "companion_keys":[["draft", null], ["selection", "next"]]});
+    let result = call(&mut d, request);
+    d.store().test_support_conn().progress_handler(0, None::<fn() -> bool>).unwrap();
+    assert_eq!(result["ok"]["predicted"], serde_json::json!(["items/00000000000000000000000001"]), "{result}");
+    cuts.tick(); // The commit has returned but the process still has the database open.
+    println!("NA_DONE {}", cuts.count.load(SeqCst));
+}
+
+#[test]
+fn companion_keys_survive_every_sqlite_admission_cut() {
+    let root = std::env::temp_dir().join(format!("sb4-companion-cuts-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let result = std::panic::catch_unwind(|| {
+        let (mut engine, backend) = companion_backend();
+        let snapshot = snapshot_pages(&mut engine, "alice", 20);
+        let verify = |cut, committed| {
+            let dir = root.join(format!("cut-{cut}"));
+            fs::create_dir(&dir).unwrap();
+            let path = dir.join("store.sqlite");
+            let mut fresh = snapback4_device::native::Device::open(&path, Some(backend.clone())).unwrap();
+            apply(&mut fresh, &snapshot, |_| {});
+            fresh.set_meta("draft", "keep if interrupted").unwrap();
+            drop(fresh);
+            let count = run_child(&dir, "sqlite", cut, "companion_crash_worker");
+            let mut reopened = snapback4_device::native::Device::open(&path, None).unwrap();
+            let queued = reopened.queued().unwrap();
+            let admitted = !queued.is_empty();
+            if committed { assert!(admitted, "cut {cut}: the uncut admit must commit"); }
+            if admitted { assert_eq!(queued[0].id, "cut-write"); }
+            assert_eq!(reopened.meta("draft").unwrap().as_deref(), if admitted { None } else { Some("keep if interrupted") }, "cut {cut}, admitted={admitted}");
+            assert_eq!(reopened.meta("selection").unwrap().as_deref(), admitted.then_some("next"), "cut {cut}");
+            assert_eq!(reopened.store().count("items").unwrap(), u64::from(admitted), "cut {cut}");
+            count
+        };
+        let count = verify(0, true);
+        for cut in 1..=count { verify(cut, cut == count); }
+        println!("SQLite: {count} process kills across admission, including after COMMIT");
+    });
+    fs::remove_dir_all(&root).unwrap();
+    if let Err(error) = result { std::panic::resume_unwind(error); }
 }

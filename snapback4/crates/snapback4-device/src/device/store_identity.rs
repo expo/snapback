@@ -217,7 +217,7 @@ pub(super) fn keep_write<T: DeviceTx>(tx: &T, value: &str) -> Result<(), Runtime
     for entry in &incoming {
         if entry.get("id").and_then(|id| id.as_str()).is_none() { return Err(RuntimeError::Store("write receipt requires an id".into())); }
     }
-    let mut history = tx.meta("client:write-history")?.map(|text| parse(&text)).transpose()?.unwrap_or_else(|| serde_json::json!([]));
+    let mut history = tx.meta(WRITE_HISTORY)?.map(|text| parse(&text)).transpose()?.unwrap_or_else(|| serde_json::json!([]));
     let entries = history.as_array_mut().ok_or_else(|| RuntimeError::Store("write history must be a list".into()))?;
     let mut ids: std::collections::BTreeSet<String> = entries.iter().filter_map(|entry| entry["id"].as_str().map(str::to_owned)).collect();
     let mut added = Vec::new();
@@ -248,6 +248,6 @@ pub(super) fn keep_write<T: DeviceTx>(tx: &T, value: &str) -> Result<(), Runtime
     }
     if adopting { entries.splice(..0, added); } else { entries.extend(added); }
     if entries.len() > 256 { entries.drain(..entries.len() - 256); }
-    tx.set_meta("client:write-history", &history.to_string())?;
+    tx.set_meta(WRITE_HISTORY, &history.to_string())?;
     Ok(())
 }

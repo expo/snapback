@@ -58,11 +58,16 @@ impl Tx<'_> {
             .query_map(params![prefix, format!("{prefix}\u{10ffff}")], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?)
     }
     /// Intended caller: `snapback4-device::sqlite`.
+    pub fn delete_device_meta_key(&self, key: &str) -> Result<(), RuntimeError> {
+        self.conn().execute("DELETE FROM _meta WHERE key = ?1", [key])?;
+        Ok(())
+    }
+    /// Intended caller: `snapback4-device::sqlite`.
     pub fn delete_device_meta(&self, keys: &[&str]) -> Result<(), RuntimeError> {
         for key in keys {
             if key.ends_with(':') {
                 self.conn().execute("DELETE FROM _meta WHERE key >= ?1 AND key < ?2", params![key, format!("{key}\u{10ffff}")])?;
-            } else { self.conn().execute("DELETE FROM _meta WHERE key = ?1", [key])?; }
+            } else { self.delete_device_meta_key(key)?; }
         }
         Ok(())
     }
