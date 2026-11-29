@@ -113,6 +113,17 @@ fn isolated_device_workers_agree_with_serial_counts() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn generated_membership_witness_seeds_the_full_access_row() {
+    for seed in [30_676, 42_562] {
+        let case = generate(seed);
+        let mut report = snapback4_difftest::campaign::Report::default();
+        let mut files = devices::Files::new().unwrap();
+        devices::check(&case, &mut report, &mut files, |_| {})
+            .unwrap_or_else(|error| panic!("seed {seed} failed before comparison: {error}"));
+    }
+}
+
 fn unheld_id_case() -> snapback4_difftest::generate::Case {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("cases/found/device-sqlite--write-predicted-refused--admitted");
     let artifact: shrink::Artifact = serde_json::from_slice(&std::fs::read(path.join("case.json")).unwrap()).unwrap();
