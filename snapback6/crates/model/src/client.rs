@@ -1,11 +1,12 @@
 use crate::data::*;
 use crate::server::{Reply, Response, Server};
 use std::collections::BTreeMap;
+use std::ops::Bound::{Excluded, Unbounded};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct Intent {
     pub(crate) action: Action,
-    cached: Evaluation,
+    cached: Option<Evaluation>,
     receipt: Option<u32>,
 }
 
@@ -65,6 +66,8 @@ pub(crate) struct Disk {
     pub(crate) local: BTreeMap<WriteId, LocalKey>,
     pub(crate) refused: BTreeMap<WriteId, Decision>,
     pub(crate) overlay_stamp: u64,
+    pub(crate) validation_cursor: Option<Number>,
+    first_stale_head: Option<u32>,
     pub(crate) shared: Option<SharedCut>,
 }
 
@@ -86,6 +89,8 @@ impl Disk {
             local: BTreeMap::new(),
             refused: BTreeMap::new(),
             overlay_stamp: 0,
+            validation_cursor: None,
+            first_stale_head: None,
             shared: None,
         };
         for part in Part::BOTH {
@@ -133,6 +138,7 @@ impl Disk {
             Part::BOTH.map(|part| self.active(part).seal),
             &self.intents,
             &self.refused,
+            self.validation_cursor,
         ))
     }
 
@@ -161,11 +167,14 @@ impl Disk {
 
     pub(crate) fn visible(&self, defect: Defect) -> [Rows; 2] {
         let mut view = self.confirmed();
-        for intent in self.intents.values() {
+        for (&number, intent) in &self.intents {
+            if self.validation_cursor.is_some_and(|cursor| number > cursor) {
+                break;
+            }
             let part = intent.action.mutation.target();
             if !self.refused.contains_key(&intent.action.id)
                 && !Self::included(self.cut(part), intent, defect)
-                && let Some(delta) = intent.cached.delta
+                && let Some(delta) = intent.cached.and_then(|evaluation| evaluation.delta)
             {
                 delta.apply(&mut view[part.index()]);
             }
@@ -173,26 +182,47 @@ impl Disk {
         view
     }
 
-    // @ref LLP 3000.043#6-predictions — read observations are checked against the same ordered, partition-masked prefix the view would see.
-    fn revalidate(&mut self, defect: Defect) {
-        if defect != Defect::SkipRevalidation {
-            let mut view = self.confirmed();
-            let cuts = Part::BOTH.map(|part| self.cut(part));
-            for intent in self.intents.values_mut() {
-                let part = intent.action.mutation.target();
-                if self.refused.contains_key(&intent.action.id)
-                    || Self::included(cuts[part.index()], intent, defect)
-                {
-                    continue;
-                }
-                if !intent.cached.read.matches(&view) {
-                    intent.cached = Self::evaluate_prediction(&view, intent.action, defect);
-                }
-                if let Some(delta) = intent.cached.delta {
-                    delta.apply(&mut view[part.index()]);
-                }
+    fn validation_basis(&self) -> ([Rows; 2], [Cut; 2]) {
+        (self.confirmed(), Part::BOTH.map(|part| self.cut(part)))
+    }
+
+    pub(crate) fn next_validation(&self) -> Option<Number> {
+        let cursor = self.validation_cursor?;
+        self.intents
+            .range((Excluded(cursor), Unbounded))
+            .next()
+            .map(|(&number, _)| number)
+    }
+
+    // @ref LLP 3000.043#6-predictions — at most one intent moves from hidden to validated in a batch.
+    pub(crate) fn revalidate_turn(&mut self, defect: Defect, installing: bool) {
+        let Some(number) = self.next_validation() else {
+            self.validation_cursor = None;
+            self.overlay_stamp = self.stamp();
+            return;
+        };
+        let intent = self.intents[&number];
+        let target = intent.action.mutation.target();
+        let skip = (installing && defect == Defect::SkipRevalidation)
+            || (!installing && defect == Defect::ThirdStale && number == 3);
+        if !skip
+            && !self.refused.contains_key(&intent.action.id)
+            && !Self::included(self.cut(target), &intent, defect)
+        {
+            let view = self.visible(defect);
+            if intent
+                .cached
+                .is_none_or(|evaluation| !evaluation.read.matches(&view))
+            {
+                let cached = Self::evaluate_prediction(&view, intent.action, defect);
+                self.intents.get_mut(&number).unwrap().cached = Some(cached);
             }
         }
+        self.validation_cursor = self
+            .intents
+            .range((Excluded(number), Unbounded))
+            .next()
+            .map(|_| number);
         self.overlay_stamp = self.stamp();
     }
 
@@ -209,6 +239,13 @@ impl Disk {
             ) => {
                 *count_delta = 0;
             }
+            (
+                Defect::FourthMessage,
+                Mutation::Send(part, _),
+                Some(Delta::Message { count_delta, .. }),
+            ) if view[part.index()].messages.len() == 3 => {
+                *count_delta = 0;
+            }
             _ => {}
         }
         result
@@ -216,7 +253,10 @@ impl Disk {
 
     pub(crate) fn admit(&mut self, action: Action, defect: Defect) {
         self.next_number += 1;
-        let cached = Self::evaluate_prediction(&self.visible(defect), action, defect);
+        let cached = self
+            .validation_cursor
+            .is_none()
+            .then(|| Self::evaluate_prediction(&self.visible(defect), action, defect));
         // @ref LLP 3000.043#5-a-user-action — these keys become visible together at the strict commit.
         if defect != Defect::LocalWithoutIntent {
             self.intents.insert(
@@ -248,9 +288,9 @@ impl Disk {
         }
     }
 
-    fn settle(&mut self, refusals: &[Decision], defect: Defect) {
+    fn settle(&mut self, refusals: &[Decision], mut invalidates: bool, defect: Defect) {
         for decision in refusals {
-            self.refused.insert(decision.action.id, *decision);
+            invalidates |= self.refused.insert(decision.action.id, *decision).is_none();
         }
         if self.has_epoch() {
             let cuts = Part::BOTH.map(|part| self.cut(part));
@@ -263,17 +303,30 @@ impl Disk {
                 }
             });
         }
-        self.revalidate(defect);
+        if invalidates {
+            self.validation_cursor = Some(0);
+            self.revalidate_turn(defect, true);
+        } else {
+            if self.next_validation().is_none() {
+                self.validation_cursor = None;
+            }
+            self.overlay_stamp = self.stamp();
+        }
     }
 
     pub(crate) fn install(&mut self, response: &Response, defect: Defect) -> [bool; 2] {
         if response.cut.incarnation < self.epoch || response.cut.generation != Server::GENERATION {
             return [false; 2];
         }
+        let before = self.validation_basis();
         self.observe_epoch(response.cut.incarnation);
         if self.shared.is_some() {
             let installed = self.install_shared(response, defect);
-            self.settle(&response.refusals, defect);
+            self.settle(
+                &response.refusals,
+                before != self.validation_basis(),
+                defect,
+            );
             return installed;
         }
         let mut installed = [false; 2];
@@ -282,10 +335,18 @@ impl Disk {
             let cut = response.cut;
             if self.attempts[part.index()].is_some()
                 || cut.incarnation != old.incarnation
-                || cut.head < old.head
                 || cut.decided < old.decided
             {
                 continue;
+            }
+            if cut.head < old.head {
+                if defect != Defect::SecondStale {
+                    continue;
+                }
+                if self.first_stale_head.is_none_or(|first| cut.head <= first) {
+                    self.first_stale_head = Some(cut.head);
+                    continue;
+                }
             }
             let rows = response.images[part.index()].as_ref().unwrap();
             let mut seal = Seal::for_image(cut, rows);
@@ -296,7 +357,11 @@ impl Disk {
             self.write_image(part, rows, seal);
             installed[part.index()] = true;
         }
-        self.settle(&response.refusals, defect);
+        self.settle(
+            &response.refusals,
+            before != self.validation_basis(),
+            defect,
+        );
         installed
     }
 
@@ -304,10 +369,12 @@ impl Disk {
         if reply.incarnation != self.epoch {
             return;
         }
+        let mut invalidates = false;
         if defect == Defect::Watermark
             && let Some(intent) = self.intents.get_mut(&reply.number)
             && intent.action.id == decision.action.id
         {
+            invalidates = intent.receipt != Some(decision.sequence);
             intent.receipt = Some(decision.sequence);
         }
         let refusals = if decision.outcome == Outcome::Refused {
@@ -315,7 +382,7 @@ impl Disk {
         } else {
             &[]
         };
-        self.settle(refusals, defect);
+        self.settle(refusals, invalidates, defect);
     }
 
     pub(crate) fn allocate(&mut self, part: Part, cut: Cut, defect: Defect) -> VersionId {
@@ -388,6 +455,7 @@ impl Disk {
         {
             return false;
         }
+        let before = self.validation_basis();
         let mut seal = expected;
         if self.shared.is_some() && !self.join_shared(part, segment, &mut seal) {
             return false;
@@ -398,7 +466,7 @@ impl Disk {
             .seal = Some(seal);
         self.current[part.index()] = attempt.version;
         self.attempts[part.index()] = None;
-        self.settle(&segment.refusals, defect);
+        self.settle(&segment.refusals, before != self.validation_basis(), defect);
         true
     }
 

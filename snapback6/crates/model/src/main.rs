@@ -1,8 +1,10 @@
+mod bounds;
 mod client;
 mod data;
 mod invariants;
 mod one_cut;
 mod oracle;
+mod parallel;
 mod runs;
 mod search;
 mod server;
@@ -13,6 +15,20 @@ mod world;
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if let [command, depth, states] = args.as_slice()
+        && command == "full"
+    {
+        parallel::run(
+            world::World::new(data::Defect::None, server::Restore::KeepDecisions),
+            depth.parse().expect("maximum depth"),
+            states.parse().expect("maximum states"),
+        );
+        return;
+    }
+    if args.as_slice() == ["bounds"] {
+        bounds::run();
+        return;
+    }
     if args.as_slice() == ["one-cut"] {
         one_cut::reading();
         return;
@@ -31,7 +47,7 @@ fn main() {
     }
     assert!(
         args.is_empty(),
-        "Usage: snapback6-model [one-cut | walk SEED STEPS]"
+        "Usage: snapback6-model [full DEPTH STATES | bounds | one-cut | walk SEED STEPS]"
     );
     tiny::reading(5);
     for defect in data::Defect::ALL {

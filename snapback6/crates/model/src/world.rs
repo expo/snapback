@@ -3,10 +3,10 @@ use crate::data::*;
 use crate::oracle::{History, Observation, ReadAt};
 use crate::search::Model;
 use crate::server::{Answer, Reply, Response, Restore, Server, Submission};
-use crate::store::{Commit, Durability, Store};
+use crate::store::{Commit, Durability, Recovery, Store};
 use std::collections::BTreeSet;
 use std::fmt::{self, Display};
-use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct Pin {
@@ -32,13 +32,14 @@ pub(crate) struct World {
     pub(crate) observed: Store<Observation>,
     pub(crate) history: History,
     pub(crate) open: bool,
-    pub(crate) pins: [Option<Rc<Pin>>; 2],
+    pub(crate) pins: [Option<Arc<Pin>>; 2],
     pub(crate) submissions: Vec<Submission>,
     pub(crate) replies: Vec<Reply>,
-    pub(crate) responses: Vec<Rc<Captured>>,
+    pub(crate) responses: Vec<Arc<Captured>>,
     next_action: WriteId,
     unresolved_action: Option<Action>,
     pub(crate) app_accepted: BTreeSet<WriteId>,
+    pub(crate) app_not_saved: Option<(WriteId, Commit)>,
     pub(crate) app_refused: BTreeSet<WriteId>,
     pub(crate) allocated_through: VersionId,
     pub(crate) duplicate_version: Option<VersionId>,
@@ -54,6 +55,8 @@ pub(crate) enum Event {
     LoseReply(usize, Number),
     SendSync(Scope, bool),
     DeliverSync(usize, Scope, Cut, Commit),
+    LoseSync(usize, Scope, Cut),
+    Revalidate(Number, Commit),
     Other(Part),
     Start(Part, Commit),
     StartPinned(usize, Part, Cut, Commit),
@@ -61,7 +64,7 @@ pub(crate) enum Event {
     Tail(Part, Commit),
     Publish(Part, VersionId, Cut, Commit),
     Abandon(Part, VersionId, Commit),
-    Reclaim(Part, VersionId),
+    Reclaim(Part, VersionId, Commit),
     Kill,
     PowerCut { keep: usize, drop: usize },
     Restore,
@@ -79,16 +82,18 @@ impl Event {
             | Self::Step(_, _, _, result)
             | Self::Tail(_, result)
             | Self::Publish(_, _, _, result)
-            | Self::Abandon(_, _, result) => result,
+            | Self::Abandon(_, _, result)
+            | Self::Reclaim(_, _, result)
+            | Self::Revalidate(_, result) => result,
             _ => Commit::Known,
         }
     }
 }
 
 impl World {
-    pub(crate) const PENDING: usize = 2;
-    const IN_FLIGHT: usize = 2;
-    const MESSAGE_LIMIT: usize = 3;
+    pub(crate) const PENDING: usize = 3;
+    const IN_FLIGHT: usize = 3;
+    const MESSAGE_LIMIT: usize = 4;
 
     pub(crate) fn new(defect: Defect, restore: Restore) -> Self {
         let server = Server::new();
@@ -109,6 +114,7 @@ impl World {
             next_action: 1,
             unresolved_action: None,
             app_accepted: BTreeSet::new(),
+            app_not_saved: None,
             app_refused: BTreeSet::new(),
             allocated_through: 2,
             duplicate_version: None,
@@ -124,6 +130,16 @@ impl World {
         self
     }
 
+    pub(crate) fn with_recovery(mut self, recovery: Recovery) -> Self {
+        self.store = self.store.with_recovery(recovery);
+        self.observed = self.observed.with_recovery(recovery);
+        self
+    }
+
+    pub(crate) fn next_write_id(&self) -> WriteId {
+        self.next_action
+    }
+
     pub(crate) fn packet(&self, action: Action) -> Submission {
         Submission {
             incarnation: self.disk().epoch,
@@ -132,9 +148,9 @@ impl World {
         }
     }
 
-    fn commit(&mut self, disk: Disk, durability: Durability, result: Commit) {
+    fn commit(&mut self, disk: Disk, durability: Durability, result: Commit) -> Commit {
         let observation = self.observed.current().clone();
-        self.commit_observed(disk, observation, durability, result);
+        self.commit_observed(disk, observation, durability, result)
     }
 
     fn commit_observed(
@@ -143,10 +159,11 @@ impl World {
         observation: Observation,
         durability: Durability,
         result: Commit,
-    ) {
-        self.store.commit(disk, durability, result);
-        self.observed.commit(observation, durability, result);
-        self.open &= result.known();
+    ) -> Commit {
+        let outcome = self.store.commit(disk, durability, result);
+        self.observed.commit(observation, durability, outcome);
+        self.open &= !outcome.unknown();
+        outcome
     }
 
     fn apply_action(&mut self, mutation: Mutation, result: Commit) {
@@ -167,11 +184,13 @@ impl World {
         };
         let mut disk = self.disk().clone();
         disk.admit(action, self.defect);
-        self.commit(disk, Durability::Strict, result);
-        if result.known() {
-            self.history.saved.insert(id, action);
-        } else {
-            self.unresolved_action = Some(action);
+        self.app_not_saved = None;
+        match self.commit(disk, Durability::Strict, result) {
+            Commit::Known => {
+                self.history.saved.insert(id, action);
+            }
+            Commit::UnknownPresent | Commit::UnknownAbsent => self.unresolved_action = Some(action),
+            Commit::Busy | Commit::Full => self.app_not_saved = Some((id, result)),
         }
     }
 
@@ -320,14 +339,14 @@ impl World {
             })
             .collect();
         self.commit(disk, Durability::Strict, result);
-        if result != Commit::UnknownAbsent {
+        if result.written() {
             for (part, version, segment, read) in builds {
                 if version <= self.allocated_through {
                     self.duplicate_version = Some(version);
                 } else {
                     self.allocated_through = version;
                 }
-                self.pins[part.index()] = Some(Rc::new(Pin {
+                self.pins[part.index()] = Some(Arc::new(Pin {
                     version,
                     base: segment,
                     tail: None,
@@ -353,7 +372,7 @@ impl World {
 
     fn tail(&mut self, part: Part, result: Commit) {
         let shared = self.disk().shared.is_some();
-        let pin = Rc::make_mut(self.pins[part.index()].as_mut().unwrap());
+        let pin = Arc::make_mut(self.pins[part.index()].as_mut().unwrap());
         let tail = pin.tail.get_or_insert_with(|| {
             pin.tail_read = Some(self.history.last());
             let mut segment = Segment::new(
@@ -396,7 +415,7 @@ impl World {
                 .map(|decision| decision.action.id)
                 .collect();
             self.commit_observed(disk, observation, Durability::Strict, result);
-            if result != Commit::UnknownAbsent {
+            if result.written() {
                 self.pins[part.index()] = None;
             }
             if result.known() {
@@ -418,7 +437,7 @@ impl World {
             self.history.saved.insert(action.id, action);
         }
         self.app_refused
-            .extend(self.store.durable().refused.keys().copied());
+            .extend(self.store.recovered_strict().refused.keys().copied());
         self.notify_accepted_from_images();
     }
 
@@ -428,6 +447,7 @@ impl World {
             && self.submissions.is_empty()
             && self.replies.is_empty()
             && self.responses.is_empty()
+            && disk.validation_cursor.is_none()
             && disk.epoch == self.server.incarnation
             && self.server.decided() + 1 == disk.next_number
             && Part::BOTH.iter().all(|&part| {
@@ -493,6 +513,7 @@ impl World {
         }
         for (index, captured) in self.responses.iter().enumerate() {
             let response = &captured.response;
+            events.push(Event::LoseSync(index, response.scope, response.cut));
             events.extend(
                 Commit::ALL
                     .map(|result| Event::DeliverSync(index, response.scope, response.cut, result)),
@@ -567,7 +588,7 @@ impl World {
             events.extend(Commit::ALL.map(|result| Event::Abandon(part, attempt.version, result)));
         }
         if let Some((part, version)) = disk.reclaimable() {
-            events.push(Event::Reclaim(part, version));
+            events.extend(Commit::ALL.map(|result| Event::Reclaim(part, version, result)));
         }
     }
 }
@@ -583,6 +604,9 @@ impl Model for World {
         self.network_events(&mut events);
         events.extend(Part::BOTH.map(Event::Other));
         if self.open {
+            if let Some(number) = self.disk().next_validation() {
+                events.extend(Commit::ALL.map(|result| Event::Revalidate(number, result)));
+            }
             self.replacement_events(&mut events);
             events.push(Event::Kill);
         } else {
@@ -606,7 +630,7 @@ impl Model for World {
             Event::DeliverSubmission(index, _) => {
                 let packet = self.submissions.remove(index);
                 let before = self.server.decided();
-                let reply = self.server.submit(packet);
+                let reply = self.server.submit(packet, self.defect);
                 if self.server.decided() != before {
                     let Answer::Outcome(decision) = reply.answer else {
                         unreachable!("the deciding transaction reports its outcome");
@@ -625,12 +649,20 @@ impl Model for World {
             Event::SendSync(scope, lag) => {
                 let durable = self.store.durable();
                 let response = self.server.sync(scope, durable.epoch, durable.ack(), lag);
-                self.responses.push(Rc::new(Captured {
+                self.responses.push(Arc::new(Captured {
                     response,
                     read: self.history.last(),
                 }));
             }
             Event::DeliverSync(index, _, _, result) => self.apply_sync(index, result),
+            Event::LoseSync(index, ..) => {
+                self.responses.remove(index);
+            }
+            Event::Revalidate(_, result) => {
+                let mut disk = self.disk().clone();
+                disk.revalidate_turn(self.defect, false);
+                self.commit(disk, Durability::Relaxed, result);
+            }
             Event::Other(part) => {
                 self.server.remote_increment(part);
                 self.history.record(&self.server, None);
@@ -648,14 +680,14 @@ impl Model for World {
                 let mut disk = self.disk().clone();
                 disk.abandon(part, self.defect);
                 self.commit(disk, Durability::Strict, result);
-                if result != Commit::UnknownAbsent {
+                if result.written() {
                     self.pins[part.index()] = None;
                 }
             }
-            Event::Reclaim(part, id) => {
+            Event::Reclaim(part, id, result) => {
                 let mut disk = self.disk().clone();
                 disk.reclaim((part, id));
-                self.commit(disk, Durability::Relaxed, Commit::Known);
+                self.commit(disk, Durability::Relaxed, result);
             }
             Event::Kill => self.open = false,
             Event::PowerCut { keep, .. } => {
@@ -734,6 +766,12 @@ impl Display for Event {
                 "Deliver sync for {scope:?} (slot {slot}, incarnation {}, head {}, watermark {}, decided_through {})",
                 cut.incarnation, cut.head, cut.watermark, cut.decided,
             )?,
+            Self::LoseSync(slot, scope, cut) => write!(
+                f,
+                "Lose sync for {scope:?} (slot {slot}, head {})",
+                cut.head
+            )?,
+            Self::Revalidate(number, _) => write!(f, "Revalidate intent #{number} (relaxed)")?,
             Self::Other(part) => write!(f, "Another user increments {part:?}")?,
             Self::Start(part, _) => write!(f, "Start replacement of {part:?} (strict allocation)")?,
             Self::StartPinned(slot, part, cut, _) => write!(
@@ -751,7 +789,7 @@ impl Display for Event {
                 cut.head, cut.decided
             )?,
             Self::Abandon(part, id, _) => write!(f, "Abandon {part:?} v{id}")?,
-            Self::Reclaim(part, id) => write!(f, "Reclaim one part of {part:?} v{id}")?,
+            Self::Reclaim(part, id, _) => write!(f, "Reclaim one part of {part:?} v{id}")?,
             Self::Kill => write!(f, "Kill client, retaining all committed batches")?,
             Self::PowerCut { keep, drop } => {
                 write!(f, "Power cut, keep {keep} and drop {drop} relaxed batches")?
@@ -763,6 +801,8 @@ impl Display for Event {
             Commit::Known => Ok(()),
             Commit::UnknownPresent => write!(f, " [unknown commit, batch present]"),
             Commit::UnknownAbsent => write!(f, " [unknown commit, batch absent]"),
+            Commit::Busy => write!(f, " [store busy, no batch written]"),
+            Commit::Full => write!(f, " [store full, no batch written]"),
         }
     }
 }

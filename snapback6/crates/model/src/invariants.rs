@@ -1,5 +1,6 @@
 use crate::data::*;
 use crate::search::Model;
+use crate::server::Answer;
 use crate::store::Commit;
 use crate::world::{Event, World};
 
@@ -21,12 +22,32 @@ impl World {
         if let Some((before, Event::Act(_, result))) = prior {
             let added_intent = disk.intents.len() == before.disk().intents.len() + 1;
             let added_key = disk.local.len() == before.disk().local.len() + 1;
-            let expected = *result != Commit::UnknownAbsent;
+            let expected = result.written();
             if added_intent != expected || added_key != expected {
                 return Some(
                     "Invariant 2: admission did not commit both keys or neither key".into(),
                 );
             }
+        }
+
+        if let Some((before, Event::Act(_, result @ (Commit::Busy | Commit::Full)))) = prior
+            && (!self.open
+                || disk != before.disk()
+                || self.app_not_saved != Some((before.next_write_id(), *result)))
+        {
+            return Some(
+                "Known admission failure changed the store or failed to tell the app".into(),
+            );
+        }
+
+        if let Some((before, Event::DeliverSubmission(index, number))) = prior
+            && before.submissions[*index].incarnation == before.server.incarnation
+            && *number <= before.server.ack()
+            && self.replies.last().unwrap().answer != Answer::Decided
+        {
+            return Some(format!(
+                "Retry after acknowledgement: #{number} did not return Decided"
+            ));
         }
 
         if let Some((&id, count)) = self
@@ -83,7 +104,7 @@ impl World {
                     ));
                 }
             }
-            let (expected, pending) = self.history.view(observed);
+            let (expected, pending) = self.history.view(observed, disk.validation_cursor);
             if !pending && visible != expected {
                 return Some(
                     "Invariant 5: view differs from the server images with no pending intents"
@@ -230,13 +251,19 @@ impl World {
                 }
                 let old_cut = old.cut(part);
                 if old_cut.incarnation == seal.cut.incarnation
-                    && (seal.cut.decided < old_cut.decided
+                    && (seal.cut.head < old_cut.head
+                        || seal.cut.decided < old_cut.decided
                         || (disk.current[index] == old.current[index]
                             && seal.cut.watermark < old_cut.watermark))
                 {
                     return Some(format!(
-                        "Invariant 8: {part:?} regressed from decided_through {} / watermark {} to {} / {}",
-                        old_cut.decided, old_cut.watermark, seal.cut.decided, seal.cut.watermark,
+                        "Invariant 8: {part:?} regressed from head {} / decided_through {} / watermark {} to {} / {} / {}",
+                        old_cut.head,
+                        old_cut.decided,
+                        old_cut.watermark,
+                        seal.cut.head,
+                        seal.cut.decided,
+                        seal.cut.watermark,
                     ));
                 }
             }

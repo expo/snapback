@@ -266,6 +266,10 @@ pub(crate) enum Defect {
     ReplyOnlyCompletion,
     LocalWithoutIntent,
     RowWithoutCount,
+    ThirdStale,
+    SecondStale,
+    WrongAckRetry,
+    FourthMessage,
 }
 
 impl Defect {

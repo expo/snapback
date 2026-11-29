@@ -1,4 +1,4 @@
-use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum Durability {
@@ -11,51 +11,100 @@ pub(crate) enum Commit {
     Known,
     UnknownPresent,
     UnknownAbsent,
+    Busy,
+    Full,
 }
 
 impl Commit {
-    pub(crate) const ALL: [Self; 3] = [Self::Known, Self::UnknownPresent, Self::UnknownAbsent];
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Known,
+        Self::UnknownPresent,
+        Self::UnknownAbsent,
+        Self::Busy,
+        Self::Full,
+    ];
 
     pub(crate) fn known(self) -> bool {
         self == Self::Known
     }
+
+    pub(crate) fn written(self) -> bool {
+        matches!(self, Self::Known | Self::UnknownPresent)
+    }
+
+    pub(crate) fn unknown(self) -> bool {
+        matches!(self, Self::UnknownPresent | Self::UnknownAbsent)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub(crate) enum Recovery {
+    #[default]
+    DurableOnReopen,
+    MayVanish,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct Batch<T> {
+    image: Arc<T>,
+    class: Durability,
 }
 
 /// Each image is the result of one atomic batch of typed keys. The suffix
 /// models which batches can disappear, including whole batches with cursors.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct Store<T> {
-    strict: Rc<T>,
-    relaxed: Vec<Rc<T>>,
+    strict: Arc<T>,
+    relaxed: Vec<Batch<T>>,
+    recovery: Recovery,
 }
 
 impl<T> Store<T> {
     pub(crate) fn new(initial: T) -> Self {
         Self {
-            strict: Rc::new(initial),
+            strict: Arc::new(initial),
             relaxed: vec![],
+            recovery: Recovery::default(),
         }
     }
 
     pub(crate) fn current(&self) -> &T {
-        self.relaxed.last().unwrap_or(&self.strict)
+        self.relaxed
+            .last()
+            .map_or(&self.strict, |batch| &batch.image)
     }
 
     pub(crate) fn durable(&self) -> &T {
         &self.strict
     }
 
-    pub(crate) fn commit(&mut self, batch: T, durability: Durability, outcome: Commit) {
-        if outcome == Commit::UnknownAbsent {
-            return;
+    pub(crate) fn with_recovery(mut self, recovery: Recovery) -> Self {
+        self.recovery = recovery;
+        self
+    }
+
+    pub(crate) fn recovered_strict(&self) -> &T {
+        self.relaxed
+            .iter()
+            .rev()
+            .find(|batch| batch.class == Durability::Strict)
+            .map_or(&self.strict, |batch| &batch.image)
+    }
+
+    pub(crate) fn commit(&mut self, batch: T, class: Durability, outcome: Commit) -> Commit {
+        if !outcome.written() {
+            return outcome;
         }
-        match durability {
-            Durability::Relaxed => self.relaxed.push(Rc::new(batch)),
-            Durability::Strict => {
-                self.strict = Rc::new(batch);
-                self.relaxed.clear();
-            }
+        let image = Arc::new(batch);
+        let uncertain_barrier =
+            outcome == Commit::UnknownPresent && self.recovery == Recovery::MayVanish;
+        if class == Durability::Strict && !uncertain_barrier {
+            self.strict = image;
+            self.relaxed.clear();
+        } else {
+            self.relaxed.push(Batch { image, class });
         }
+        outcome
     }
 
     pub(crate) fn relaxed_count(&self) -> usize {

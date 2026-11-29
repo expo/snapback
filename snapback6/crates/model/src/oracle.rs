@@ -1,7 +1,7 @@
-use crate::data::{Action, Decision, Mutation, Part, Rows, WriteId};
+use crate::data::{Action, Decision, Mutation, Number, Part, Rows, WriteId};
 use crate::server::Server;
 use std::collections::{BTreeMap, BTreeSet};
-use std::rc::Rc;
+use std::sync::Arc;
 
 pub(crate) type ReadAt = usize;
 
@@ -16,14 +16,14 @@ pub(crate) struct ServerEvent {
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct History {
-    events: Rc<Vec<ServerEvent>>,
+    events: Arc<Vec<ServerEvent>>,
     pub(crate) saved: BTreeMap<WriteId, Action>,
 }
 
 impl History {
     pub(crate) fn new(server: &Server) -> Self {
         let mut history = Self {
-            events: Rc::default(),
+            events: Arc::default(),
             saved: BTreeMap::new(),
         };
         history.record(server, None);
@@ -38,7 +38,7 @@ impl History {
             rows: server.truth().clone(),
             decision,
         };
-        Rc::make_mut(&mut self.events).push(event);
+        Arc::make_mut(&mut self.events).push(event);
     }
 
     pub(crate) fn last(&self) -> ReadAt {
@@ -57,7 +57,11 @@ impl History {
     }
 
     // @ref LLP 3000.043#6-predictions — each action reads the assembled prefix of the replay.
-    pub(crate) fn view(&self, observation: &Observation) -> ([Rows; 2], bool) {
+    pub(crate) fn view(
+        &self,
+        observation: &Observation,
+        cursor: Option<Number>,
+    ) -> ([Rows; 2], bool) {
         let cuts = observation.images.map(|read| self.at(read));
         let mut rows = Part::BOTH.map(|part| cuts[part.index()].rows[part.index()].clone());
         let mut pending = false;
@@ -70,7 +74,8 @@ impl History {
                 | Mutation::Delete(part, _) => part,
                 Mutation::Dependent => Part::B,
             };
-            if action.number > cuts[target.index()].decided
+            if cursor.is_none_or(|checked| action.number <= checked)
+                && action.number > cuts[target.index()].decided
                 && !observation.refused.contains(&action.id)
             {
                 replay(&mut rows, action);

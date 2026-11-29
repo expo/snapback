@@ -1,6 +1,6 @@
 use crate::data::*;
 use std::collections::BTreeMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum Restore {
@@ -51,8 +51,8 @@ struct State {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct Server {
     pub(crate) incarnation: u32,
-    live: Rc<State>,
-    previous: Option<Rc<State>>,
+    live: Arc<State>,
+    previous: Option<Arc<State>>,
     pub(crate) evaluations: BTreeMap<WriteId, u32>,
 }
 
@@ -62,7 +62,7 @@ impl Server {
     pub(crate) fn new() -> Self {
         Self {
             incarnation: 1,
-            live: Rc::new(State {
+            live: Arc::new(State {
                 rows: Rows::initial(),
                 head: 0,
                 decided: 0,
@@ -95,13 +95,21 @@ impl Server {
             .collect()
     }
 
-    pub(crate) fn submit(&mut self, submission: Submission) -> Reply {
+    pub(crate) fn ack(&self) -> Number {
+        self.live.ack
+    }
+
+    pub(crate) fn submit(&mut self, submission: Submission, defect: Defect) -> Reply {
         let action = submission.action;
         // @ref LLP 3000.043#4-the-wire-a-response-says-what-it-includes — a restored process must fence packets before evaluating them.
         let answer = if submission.incarnation != self.incarnation {
             Answer::Incarnation
         } else if action.number <= self.live.ack {
-            Answer::Decided
+            if defect == Defect::WrongAckRetry {
+                Answer::Gap
+            } else {
+                Answer::Decided
+            }
         } else if let Some(decision) = self.live.outcomes.get(&action.number) {
             if submission.digest == decision.digest {
                 Answer::Outcome(*decision)
@@ -112,7 +120,7 @@ impl Server {
             Answer::Gap
         } else {
             self.previous = Some(self.live.clone());
-            let live = Rc::make_mut(&mut self.live);
+            let live = Arc::make_mut(&mut self.live);
             let outcome = if action.pinned.generation != Self::GENERATION {
                 Outcome::Refused
             } else {
@@ -148,7 +156,7 @@ impl Server {
 
     pub(crate) fn sync(&mut self, scope: Scope, epoch: u32, ack: Number, lag: bool) -> Response {
         if epoch == self.incarnation && ack > self.live.ack && ack <= self.live.decided {
-            let live = Rc::make_mut(&mut self.live);
+            let live = Arc::make_mut(&mut self.live);
             live.ack = ack;
             live.outcomes.retain(|&number, _| number > ack);
         }
@@ -192,7 +200,7 @@ impl Server {
 
     pub(crate) fn remote_increment(&mut self, part: Part) {
         self.previous = Some(self.live.clone());
-        let live = Rc::make_mut(&mut self.live);
+        let live = Arc::make_mut(&mut self.live);
         live.rows[part.index()].counter += 1;
         live.head += 1;
     }
@@ -211,7 +219,7 @@ impl Server {
         if previous.decided == self.live.decided && defect != Defect::RestoreWithoutIncarnation {
             // An acknowledgement can arrive after the checkpoint's data read.
             // A decision-preserving restore keeps the later retention boundary.
-            let state = Rc::make_mut(&mut previous);
+            let state = Arc::make_mut(&mut previous);
             state.ack = self.live.ack;
             state.outcomes.clone_from(&self.live.outcomes);
         }

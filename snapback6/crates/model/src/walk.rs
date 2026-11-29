@@ -72,7 +72,7 @@ fn weight(event: &Event) -> u64 {
         return 1;
     }
     match event {
-        Reopen | Publish(..) => 24,
+        Reopen | Publish(..) | Revalidate(..) => 24,
         Step(..) => 16,
         Act(..) | Offer(_) | DeliverSubmission(..) | DeliverReply(..) => 8,
         SendSync(..) | DeliverSync(..) => 6,
@@ -105,6 +105,8 @@ fn labels(event: Event) -> [Option<&'static str>; 2] {
         LoseReply(..) => "lose reply",
         SendSync(..) => "send sync",
         DeliverSync(..) => "deliver sync",
+        LoseSync(..) => "lose sync",
+        Revalidate(..) => "revalidate intent",
         Other(_) => "another user's write",
         Start(..) | StartPinned(..) => "start replacement",
         Step(..) => "stage row",
@@ -122,6 +124,8 @@ fn labels(event: Event) -> [Option<&'static str>; 2] {
         Commit::Known => None,
         Commit::UnknownPresent => Some("unknown present"),
         Commit::UnknownAbsent => Some("unknown absent"),
+        Commit::Busy => Some("store busy"),
+        Commit::Full => Some("store full"),
     };
     [Some(name), fault]
 }
@@ -185,6 +189,9 @@ fn finish(world: &mut World) -> usize {
     }
     step!(SendSync(Scope::Both, false));
     step!(DeliverSync(0, Scope::Both, _, Commit::Known));
+    while world.disk().next_validation().is_some() {
+        step!(Revalidate(_, Commit::Known));
+    }
     assert!(world.quiet(), "{}", world.summary());
     assert!(world.disk().intents.is_empty());
     steps

@@ -25,7 +25,11 @@ pub(crate) fn seed(defect: Defect) {
         Defect::ReplyOnlyCompletion => (6, "Quiet network: saved id"),
         Defect::LocalWithoutIntent => (1, "Invariant 2"),
         Defect::RowWithoutCount => (1, "Invariant 11"),
-        Defect::None => unreachable!(),
+        Defect::None
+        | Defect::ThirdStale
+        | Defect::SecondStale
+        | Defect::WrongAckRetry
+        | Defect::FourthMessage => unreachable!(),
     };
     let run = search::explore_where(
         World::new(defect, Restore::KeepDecisions),
