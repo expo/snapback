@@ -93,6 +93,7 @@ fn next_random(state: &mut u64) -> u64 {
 fn labels(event: Event) -> [Option<&'static str>; 2] {
     use Event::*;
     let name = match event {
+        Act(Mutation::Edit(..), _) => "edit an existing message",
         Act(Mutation::Increment(_), _) => "admit increment",
         Act(Mutation::Send(..), _) => "admit send",
         Act(Mutation::Delete(..), _) => "admit delete",

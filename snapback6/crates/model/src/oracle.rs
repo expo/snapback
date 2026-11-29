@@ -35,14 +35,21 @@ impl History {
     }
 
     pub(crate) fn record(&mut self, server: &Server, decision: Option<Decision>) {
-        let event = ServerEvent {
+        self.record_event(ServerEvent {
             incarnation: server.incarnation,
             head: server.head(),
             decided: server.decided(),
             rows: server.truth().clone(),
             decision,
-        };
+        });
+    }
+
+    pub(crate) fn record_event(&mut self, event: ServerEvent) {
         Arc::make_mut(&mut self.events).push(event);
+    }
+
+    pub(crate) fn decisions_through(&self, at: ReadAt) -> impl Iterator<Item = Decision> + '_ {
+        self.events[..=at].iter().filter_map(|event| event.decision)
     }
 
     pub(crate) fn last(&self) -> ReadAt {
@@ -100,6 +107,7 @@ impl History {
                 Mutation::Increment(part)
                 | Mutation::Capped { part, .. }
                 | Mutation::Send(part, _)
+                | Mutation::Edit(part, _, _)
                 | Mutation::Delete(part, _) => part,
                 Mutation::Dependent => Part::B,
             };
@@ -121,12 +129,19 @@ pub(crate) struct Observation {
 }
 
 pub(crate) fn replay(rows: &mut [Rows; 2], action: Action) {
+    let _ = replay_outcome(rows, action);
+}
+
+// Keep the reference evaluator independent of data::evaluate and its cached deltas.
+pub(crate) fn replay_outcome(rows: &mut [Rows; 2], action: Action) -> bool {
     match action.mutation {
         Mutation::Increment(part) => rows[part.index()].counter += 1,
         Mutation::Capped { part, cap } => {
             let counter = &mut rows[part.index()].counter;
             if *counter < cap {
                 *counter += 1;
+            } else {
+                return false;
             }
         }
         Mutation::Dependent => rows[1].counter = rows[0].counter + 1,
@@ -136,10 +151,17 @@ pub(crate) fn replay(rows: &mut [Rows; 2], action: Action) {
                 .insert(action.pinned.message_id, action.pinned.body_tag);
             rows.count = i32::try_from(rows.messages.len()).unwrap();
         }
+        Mutation::Edit(part, id, body) => {
+            let Some(existing) = rows[part.index()].messages.get_mut(&id) else {
+                return false;
+            };
+            *existing = body;
+        }
         Mutation::Delete(part, id) => {
             let rows = &mut rows[part.index()];
             rows.messages.remove(&id);
             rows.count = i32::try_from(rows.messages.len()).unwrap();
         }
     }
+    true
 }

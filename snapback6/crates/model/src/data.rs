@@ -71,6 +71,7 @@ impl Rows {
 pub(crate) enum Mutation {
     Increment(Part),
     Send(Part, u8),
+    Edit(Part, WriteId, u8),
     Delete(Part, WriteId),
     Dependent,
     Capped { part: Part, cap: i32 },
@@ -81,6 +82,7 @@ impl Mutation {
         match self {
             Self::Increment(part)
             | Self::Send(part, _)
+            | Self::Edit(part, _, _)
             | Self::Delete(part, _)
             | Self::Capped { part, .. } => part,
             Self::Dependent => Part::B,
@@ -177,21 +179,23 @@ pub(crate) fn evaluate(view: &[Rows; 2], action: Action) -> Evaluation {
                 refused,
             }
         }
-        Mutation::Send(_, _) | Mutation::Delete(_, _) => {
+        Mutation::Send(_, _) | Mutation::Edit(_, _, _) | Mutation::Delete(_, _) => {
             let (id, body) = match action.mutation {
                 Mutation::Send(_, _) => (action.pinned.message_id, Some(action.pinned.body_tag)),
+                Mutation::Edit(_, id, body) => (id, Some(body)),
                 Mutation::Delete(_, id) => (id, None),
                 _ => unreachable!(),
             };
             let previous = rows.messages.get(&id).copied();
+            let refused = matches!(action.mutation, Mutation::Edit(..)) && previous.is_none();
             Evaluation {
                 read: Read::Message(part, id, previous),
-                delta: Some(Delta::Message {
+                delta: (!refused).then_some(Delta::Message {
                     id,
                     body,
                     count_delta: i32::from(body.is_some()) - i32::from(previous.is_some()),
                 }),
-                refused: false,
+                refused,
             }
         }
     }

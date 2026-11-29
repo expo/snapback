@@ -3,6 +3,7 @@ mod bounds;
 mod client;
 mod data;
 mod delta;
+mod forms;
 mod generation;
 mod host_reads;
 mod invariants;
@@ -23,6 +24,10 @@ mod world;
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.as_slice() == ["forms-s"] {
+        forms::sets();
+        return;
+    }
     if let [command, depth, states] = args.as_slice()
         && (command == "full" || command == "full-partitioned")
     {
