@@ -46,7 +46,7 @@ pub(crate) fn run(seed: u64, steps: usize) {
     let drain = finish(&mut world);
     println!(
         "Quiescence after {drain} drain events, {} saved actions, {} durable refusals\nview={:?}\ntruth={:?}",
-        world.app_saved.len(),
+        world.history.saved.len(),
         world.app_refused.len(),
         world.disk().visible(world.defect),
         world.server.truth()

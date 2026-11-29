@@ -20,6 +20,11 @@ pub(crate) fn seed(defect: Defect) {
         Defect::LowerDecided => (10, "Invariant 8"),
         Defect::RestoreWithoutIncarnation => (6, "Invariant 3"),
         Defect::SkipRevalidation => (4, "Invariant 4"),
+        Defect::RetireAny | Defect::TornDecided => (5, "Invariant 4"),
+        Defect::DoubleIncrement => (1, "Invariant 4"),
+        Defect::ReplyOnlyCompletion => (6, "Quiet network: saved id"),
+        Defect::LocalWithoutIntent => (1, "Invariant 2"),
+        Defect::RowWithoutCount => (1, "Invariant 11"),
         Defect::None => unreachable!(),
     };
     let run = search::explore_where(
@@ -83,6 +88,21 @@ pub(crate) fn focused(defect: Defect, event: Event) -> bool {
                 | DeliverSubmission(..)
                 | Restore
         ),
+        Defect::RetireAny | Defect::TornDecided | Defect::ReplyOnlyCompletion => {
+            matches!(
+                event,
+                Act(Mutation::Increment(Part::A), Commit::Known)
+                    | Offer(_)
+                    | DeliverSubmission(..)
+                    | LoseReply(..)
+                    | SendSync(_, false)
+                    | DeliverSync(_, _, _, Commit::Known)
+            ) && match defect {
+                Defect::RetireAny => !matches!(event, SendSync(A, _)),
+                Defect::TornDecided => !matches!(event, SendSync(Scope::One(Part::B), _)),
+                _ => true,
+            }
+        }
         _ => true,
     }
 }
@@ -213,6 +233,13 @@ mod tests {
     #[test]
     fn skipped_read_set_revalidation() {
         seed(Defect::SkipRevalidation);
+    }
+
+    #[test]
+    fn independent_oracle_seeds() {
+        for defect in &Defect::ALL[7..] {
+            seed(*defect);
+        }
     }
 
     #[test]

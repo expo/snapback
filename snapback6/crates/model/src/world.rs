@@ -1,5 +1,6 @@
 use crate::client::{Disk, Segment};
 use crate::data::*;
+use crate::oracle::{History, Observation, ReadAt};
 use crate::search::Model;
 use crate::server::{Answer, Reply, Response, Restore, Server, Submission};
 use crate::store::{Commit, Durability, Store};
@@ -12,6 +13,14 @@ pub(crate) struct Pin {
     pub(crate) version: VersionId,
     pub(crate) base: Segment,
     pub(crate) tail: Option<Segment>,
+    base_read: ReadAt,
+    tail_read: Option<ReadAt>,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct Captured {
+    response: Response,
+    read: ReadAt,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -20,14 +29,15 @@ pub(crate) struct World {
     pub(crate) restore: Restore,
     pub(crate) server: Server,
     pub(crate) store: Store<Disk>,
+    pub(crate) observed: Store<Observation>,
+    pub(crate) history: History,
     pub(crate) open: bool,
     pub(crate) pins: [Option<Rc<Pin>>; 2],
     pub(crate) submissions: Vec<Submission>,
     pub(crate) replies: Vec<Reply>,
-    pub(crate) responses: Vec<Rc<Response>>,
+    pub(crate) responses: Vec<Rc<Captured>>,
     next_action: WriteId,
-    unresolved_action: Option<WriteId>,
-    pub(crate) app_saved: BTreeSet<WriteId>,
+    unresolved_action: Option<Action>,
     pub(crate) app_accepted: BTreeSet<WriteId>,
     pub(crate) app_refused: BTreeSet<WriteId>,
     pub(crate) allocated_through: VersionId,
@@ -83,11 +93,14 @@ impl World {
     pub(crate) fn new(defect: Defect, restore: Restore) -> Self {
         let server = Server::new();
         let store = Store::new(Disk::new(&server));
+        let history = History::new(&server);
         Self {
             defect,
             restore,
             server,
             store,
+            observed: Store::new(Observation::default()),
+            history,
             open: true,
             pins: [None, None],
             submissions: vec![],
@@ -95,7 +108,6 @@ impl World {
             responses: vec![],
             next_action: 1,
             unresolved_action: None,
-            app_saved: BTreeSet::new(),
             app_accepted: BTreeSet::new(),
             app_refused: BTreeSet::new(),
             allocated_through: 2,
@@ -121,25 +133,53 @@ impl World {
     }
 
     fn commit(&mut self, disk: Disk, durability: Durability, result: Commit) {
+        let observation = self.observed.current().clone();
+        self.commit_observed(disk, observation, durability, result);
+    }
+
+    fn commit_observed(
+        &mut self,
+        disk: Disk,
+        observation: Observation,
+        durability: Durability,
+        result: Commit,
+    ) {
         self.store.commit(disk, durability, result);
+        self.observed.commit(observation, durability, result);
         self.open &= result.known();
     }
 
     fn apply_action(&mut self, mutation: Mutation, result: Commit) {
         let id = self.next_action;
         self.next_action += 1;
+        let action = Action {
+            number: self.disk().next_number,
+            id,
+            mutation,
+            pinned: Inputs {
+                message_id: id,
+                body_tag: match mutation {
+                    Mutation::Send(_, tag) => tag,
+                    _ => 1,
+                },
+                generation: Server::GENERATION,
+            },
+        };
         let mut disk = self.disk().clone();
-        disk.admit(id, mutation, self.defect);
+        disk.admit(action, self.defect);
         self.commit(disk, Durability::Strict, result);
         if result.known() {
-            self.app_saved.insert(id);
+            self.history.saved.insert(id, action);
         } else {
-            self.unresolved_action = Some(id);
+            self.unresolved_action = Some(action);
         }
     }
 
     fn apply_sync(&mut self, index: usize, result: Commit) {
-        let response = self.responses.remove(index);
+        let captured = self.responses.remove(index);
+        let read = captured.read;
+        let mut response = captured.response.clone();
+        self.server.finish_read(&mut response, self.defect);
         if response.cut.incarnation < self.disk().epoch {
             return;
         }
@@ -148,19 +188,21 @@ impl World {
             let builds = Part::BOTH
                 .into_iter()
                 .filter(|part| oversized[part.index()])
-                .map(|part| (part, Self::response_segment(&response, part)));
+                .map(|part| (part, Self::response_segment(&response, part), read));
             self.allocate(builds, result);
             return;
         }
         let mut disk = self.disk().clone();
-        disk.install(&response, self.defect);
+        let installed = disk.install(&response, self.defect);
+        let observation = self.observe_install(installed, read, &response.refusals);
         if &disk != self.disk() {
             let durability = self.refusal_durability(!response.refusals.is_empty());
-            self.commit(disk, durability, result);
+            self.commit_observed(disk, observation, durability, result);
         }
         if result.known() {
             self.app_refused
                 .extend(response.refusals.iter().map(|decision| decision.action.id));
+            self.notify_accepted_from_images();
         }
     }
 
@@ -177,7 +219,11 @@ impl World {
         let refusal = decision.outcome == Outcome::Refused;
         if &disk != self.disk() {
             let durability = self.refusal_durability(refusal);
-            self.commit(disk, durability, result);
+            let mut observation = self.observed.current().clone();
+            if refusal {
+                observation.refused.insert(decision.action.id);
+            }
+            self.commit_observed(disk, observation, durability, result);
         }
         if result.known() {
             if refusal {
@@ -186,6 +232,40 @@ impl World {
                 self.app_accepted.insert(decision.action.id);
             }
         }
+    }
+
+    fn observe_install(
+        &self,
+        installed: [bool; 2],
+        read: ReadAt,
+        refusals: &[Decision],
+    ) -> Observation {
+        let mut observation = self.observed.current().clone();
+        for part in Part::BOTH {
+            if installed[part.index()] {
+                observation.images[part.index()] = read;
+            }
+        }
+        observation
+            .refused
+            .extend(refusals.iter().map(|d| d.action.id));
+        observation
+    }
+
+    fn notify_accepted_from_images(&mut self) {
+        if self.defect == Defect::ReplyOnlyCompletion {
+            return;
+        }
+        let disk = self.store.current();
+        let covered = Part::BOTH
+            .iter()
+            .map(|&part| disk.cut(part).decided)
+            .max()
+            .unwrap();
+        self.app_accepted
+            .extend(disk.local.iter().filter_map(|(&id, key)| {
+                (key.number <= covered && !disk.refused.contains_key(&id)).then_some(id)
+            }));
     }
 
     fn refusal_durability(&self, has_refusal: bool) -> Durability {
@@ -205,13 +285,15 @@ impl World {
         if self.disk().shared.is_some() {
             segment.companion = Some(self.server.truth()[part.other().index()].clone());
         }
-        self.allocate([(part, segment)], result);
+        self.allocate([(part, segment, self.history.last())], result);
     }
 
     fn start_pinned(&mut self, index: usize, part: Part, result: Commit) {
-        let response = self.responses.remove(index);
+        let captured = self.responses.remove(index);
+        let mut response = captured.response.clone();
+        self.server.finish_read(&mut response, self.defect);
         let segment = Self::response_segment(&response, part);
-        self.allocate([(part, segment)], result);
+        self.allocate([(part, segment, captured.read)], result);
     }
 
     fn response_segment(response: &Response, part: Part) -> Segment {
@@ -224,18 +306,22 @@ impl World {
         segment
     }
 
-    fn allocate(&mut self, builds: impl IntoIterator<Item = (Part, Segment)>, result: Commit) {
+    fn allocate(
+        &mut self,
+        builds: impl IntoIterator<Item = (Part, Segment, ReadAt)>,
+        result: Commit,
+    ) {
         let mut disk = self.disk().clone();
         let builds: Vec<_> = builds
             .into_iter()
-            .map(|(part, segment)| {
+            .map(|(part, segment, read)| {
                 let version = disk.allocate(part, segment.image.cut, self.defect);
-                (part, version, segment)
+                (part, version, segment, read)
             })
             .collect();
         self.commit(disk, Durability::Strict, result);
         if result != Commit::UnknownAbsent {
-            for (part, version, segment) in builds {
+            for (part, version, segment, read) in builds {
                 if version <= self.allocated_through {
                     self.duplicate_version = Some(version);
                 } else {
@@ -245,6 +331,8 @@ impl World {
                     version,
                     base: segment,
                     tail: None,
+                    base_read: read,
+                    tail_read: None,
                 }));
             }
         }
@@ -267,6 +355,7 @@ impl World {
         let shared = self.disk().shared.is_some();
         let pin = Rc::make_mut(self.pins[part.index()].as_mut().unwrap());
         let tail = pin.tail.get_or_insert_with(|| {
+            pin.tail_read = Some(self.history.last());
             let mut segment = Segment::new(
                 self.server.image(part),
                 self.server.refusal_evidence(),
@@ -287,34 +376,50 @@ impl World {
         let mut disk = self.disk().clone();
         let segment = self.segment(part).unwrap();
         if disk.publish(part, segment, self.defect) {
+            let pin = self.pins[part.index()].as_ref().unwrap();
+            let attempt = self.disk().attempts[part.index()].unwrap();
+            let read = if attempt.tail {
+                pin.tail_read.unwrap()
+            } else {
+                pin.base_read
+            };
+            let installed = Part::BOTH.map(|p| {
+                p == part
+                    || disk
+                        .shared
+                        .is_some_and(|shared| !shared.detached[p.index()])
+            });
+            let observation = self.observe_install(installed, read, &segment.refusals);
             let refusals: Vec<_> = segment
                 .refusals
                 .iter()
                 .map(|decision| decision.action.id)
                 .collect();
-            self.commit(disk, Durability::Strict, result);
+            self.commit_observed(disk, observation, Durability::Strict, result);
             if result != Commit::UnknownAbsent {
                 self.pins[part.index()] = None;
             }
             if result.known() {
                 self.app_refused.extend(refusals);
+                self.notify_accepted_from_images();
             }
         }
     }
 
     fn reopen(&mut self) {
         self.open = true;
-        if let Some(id) = self.unresolved_action.take()
+        if let Some(action) = self.unresolved_action.take()
             && self
                 .disk()
                 .intents
-                .values()
-                .any(|intent| intent.action.id == id)
+                .get(&action.number)
+                .is_some_and(|intent| intent.action.id == action.id)
         {
-            self.app_saved.insert(id);
+            self.history.saved.insert(action.id, action);
         }
         self.app_refused
             .extend(self.store.durable().refused.keys().copied());
+        self.notify_accepted_from_images();
     }
 
     pub(crate) fn quiet(&self) -> bool {
@@ -386,7 +491,8 @@ impl World {
                 }
             }
         }
-        for (index, response) in self.responses.iter().enumerate() {
+        for (index, captured) in self.responses.iter().enumerate() {
+            let response = &captured.response;
             events.extend(
                 Commit::ALL
                     .map(|result| Event::DeliverSync(index, response.scope, response.cut, result)),
@@ -499,7 +605,15 @@ impl Model for World {
             Event::Offer(packet) => self.submissions.push(packet),
             Event::DeliverSubmission(index, _) => {
                 let packet = self.submissions.remove(index);
-                self.replies.push(self.server.submit(packet));
+                let before = self.server.decided();
+                let reply = self.server.submit(packet);
+                if self.server.decided() != before {
+                    let Answer::Outcome(decision) = reply.answer else {
+                        unreachable!("the deciding transaction reports its outcome");
+                    };
+                    self.history.record(&self.server, Some(decision));
+                }
+                self.replies.push(reply);
             }
             Event::LoseSubmission(index, _) => {
                 self.submissions.remove(index);
@@ -510,15 +624,17 @@ impl Model for World {
             }
             Event::SendSync(scope, lag) => {
                 let durable = self.store.durable();
-                self.responses.push(Rc::new(self.server.sync(
-                    scope,
-                    durable.epoch,
-                    durable.ack(),
-                    lag,
-                )));
+                let response = self.server.sync(scope, durable.epoch, durable.ack(), lag);
+                self.responses.push(Rc::new(Captured {
+                    response,
+                    read: self.history.last(),
+                }));
             }
             Event::DeliverSync(index, _, _, result) => self.apply_sync(index, result),
-            Event::Other(part) => self.server.remote_increment(part),
+            Event::Other(part) => {
+                self.server.remote_increment(part);
+                self.history.record(&self.server, None);
+            }
             Event::Start(part, result) => self.start(part, result),
             Event::StartPinned(index, part, _, result) => self.start_pinned(index, part, result),
             Event::Step(part, _, _, result) => {
@@ -544,9 +660,13 @@ impl Model for World {
             Event::Kill => self.open = false,
             Event::PowerCut { keep, .. } => {
                 self.store.cut(keep);
+                self.observed.cut(keep);
                 self.open = false;
             }
-            Event::Restore => self.server.restore(self.defect),
+            Event::Restore => {
+                self.server.restore(self.defect);
+                self.history.record(&self.server, None);
+            }
             Event::Reopen => self.reopen(),
         }
     }
@@ -571,7 +691,7 @@ impl Model for World {
             disk.current,
             Part::BOTH.map(|part| disk.cut(part)),
             disk.intents.keys().collect::<Vec<_>>(),
-            self.app_saved,
+            self.history.saved.keys().collect::<Vec<_>>(),
             self.app_refused,
         )
     }

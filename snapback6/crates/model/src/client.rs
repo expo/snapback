@@ -18,9 +18,6 @@ pub(crate) struct LocalKey {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct Seal {
     pub(crate) cut: Cut,
-    // The authoritative association checked by the oracle. The implementation
-    // reads only cut.decided, which can be wrong in MissingDecided.
-    pub(crate) image_decided: Number,
     pub(crate) count: usize,
     pub(crate) hash: u64,
 }
@@ -29,7 +26,6 @@ impl Seal {
     fn for_image(cut: Cut, rows: &Rows) -> Self {
         Self {
             cut,
-            image_decided: cut.decided,
             count: rows.row_count(),
             hash: digest(rows),
         }
@@ -177,21 +173,6 @@ impl Disk {
         view
     }
 
-    pub(crate) fn replay(&self) -> [Rows; 2] {
-        let mut replay = self.confirmed();
-        for (&number, intent) in &self.intents {
-            let target = intent.action.mutation.target();
-            let image_decided = self.active(target).seal.unwrap().image_decided;
-            if number > image_decided && !self.refused.contains_key(&intent.action.id) {
-                let fresh = evaluate(&replay, intent.action);
-                if let Some(delta) = fresh.delta {
-                    delta.apply(&mut replay[target.index()]);
-                }
-            }
-        }
-        replay
-    }
-
     // @ref LLP 3000.043#6-predictions — read observations are checked against the same ordered, partition-masked prefix the view would see.
     fn revalidate(&mut self, defect: Defect) {
         if defect != Defect::SkipRevalidation {
@@ -205,7 +186,7 @@ impl Disk {
                     continue;
                 }
                 if !intent.cached.read.matches(&view) {
-                    intent.cached = evaluate(&view, intent.action);
+                    intent.cached = Self::evaluate_prediction(&view, intent.action, defect);
                 }
                 if let Some(delta) = intent.cached.delta {
                     delta.apply(&mut view[part.index()]);
@@ -215,34 +196,45 @@ impl Disk {
         self.overlay_stamp = self.stamp();
     }
 
-    pub(crate) fn admit(&mut self, id: WriteId, mutation: Mutation, defect: Defect) {
-        let number = self.next_number;
+    fn evaluate_prediction(view: &[Rows; 2], action: Action, defect: Defect) -> Evaluation {
+        let mut result = evaluate(view, action);
+        match (defect, action.mutation, &mut result.delta) {
+            (Defect::DoubleIncrement, Mutation::Increment(_), Some(Delta::Counter(value))) => {
+                *value += 1;
+            }
+            (
+                Defect::RowWithoutCount,
+                Mutation::Send(_, _),
+                Some(Delta::Message { count_delta, .. }),
+            ) => {
+                *count_delta = 0;
+            }
+            _ => {}
+        }
+        result
+    }
+
+    pub(crate) fn admit(&mut self, action: Action, defect: Defect) {
         self.next_number += 1;
-        let tag = match mutation {
-            Mutation::Send(_, tag) => tag,
-            _ => 1,
-        };
-        let action = Action {
-            number,
-            id,
-            mutation,
-            pinned: Inputs {
-                message_id: id,
-                body_tag: tag,
-                generation: Server::GENERATION,
-            },
-        };
-        let cached = evaluate(&self.visible(defect), action);
+        let cached = Self::evaluate_prediction(&self.visible(defect), action, defect);
         // @ref LLP 3000.043#5-a-user-action — these keys become visible together at the strict commit.
-        self.intents.insert(
-            number,
-            Intent {
-                action,
-                cached,
-                receipt: None,
+        if defect != Defect::LocalWithoutIntent {
+            self.intents.insert(
+                action.number,
+                Intent {
+                    action,
+                    cached,
+                    receipt: None,
+                },
+            );
+        }
+        self.local.insert(
+            action.id,
+            LocalKey {
+                number: action.number,
+                tag: action.pinned.body_tag,
             },
         );
-        self.local.insert(id, LocalKey { number, tag });
         self.overlay_stamp = self.stamp();
     }
 
@@ -262,22 +254,29 @@ impl Disk {
         }
         if self.has_epoch() {
             let cuts = Part::BOTH.map(|part| self.cut(part));
-            self.intents
-                .retain(|_, intent| !cuts.iter().all(|&cut| Self::included(cut, intent, defect)));
+            self.intents.retain(|_, intent| {
+                let mut covered = cuts.iter().map(|&cut| Self::included(cut, intent, defect));
+                if defect == Defect::RetireAny {
+                    !covered.any(|included| included)
+                } else {
+                    !covered.all(|included| included)
+                }
+            });
         }
         self.revalidate(defect);
     }
 
-    pub(crate) fn install(&mut self, response: &Response, defect: Defect) {
+    pub(crate) fn install(&mut self, response: &Response, defect: Defect) -> [bool; 2] {
         if response.cut.incarnation < self.epoch || response.cut.generation != Server::GENERATION {
-            return;
+            return [false; 2];
         }
         self.observe_epoch(response.cut.incarnation);
         if self.shared.is_some() {
-            self.install_shared(response, defect);
+            let installed = self.install_shared(response, defect);
             self.settle(&response.refusals, defect);
-            return;
+            return installed;
         }
+        let mut installed = [false; 2];
         for &part in response.scope.parts() {
             let old = self.cut(part);
             let cut = response.cut;
@@ -295,8 +294,10 @@ impl Disk {
                 seal.cut.decided = old.decided;
             }
             self.write_image(part, rows, seal);
+            installed[part.index()] = true;
         }
         self.settle(&response.refusals, defect);
+        installed
     }
 
     pub(crate) fn install_reply(&mut self, reply: Reply, decision: Decision, defect: Defect) {
@@ -451,10 +452,10 @@ impl Disk {
         Part::BOTH.map(|part| changes > Self::SYNC_KEYS && !shared.detached[part.index()])
     }
 
-    fn install_shared(&mut self, response: &Response, defect: Defect) {
+    fn install_shared(&mut self, response: &Response, defect: Defect) -> [bool; 2] {
         assert_eq!(response.scope, Scope::Both);
         let Some(mut shared) = self.fresh_shared(response.cut) else {
-            return;
+            return [false; 2];
         };
         shared.cut = Cut {
             watermark: shared.cut.watermark.max(response.cut.watermark),
@@ -474,6 +475,7 @@ impl Disk {
             }
         }
         self.shared = Some(shared);
+        shared.detached.map(|behind| !behind)
     }
 
     fn join_shared(&mut self, part: Part, segment: &Segment, seal: &mut Seal) -> bool {

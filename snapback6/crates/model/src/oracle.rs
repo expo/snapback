@@ -1,0 +1,111 @@
+use crate::data::{Action, Decision, Mutation, Part, Rows, WriteId};
+use crate::server::Server;
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+
+pub(crate) type ReadAt = usize;
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct ServerEvent {
+    pub(crate) incarnation: u32,
+    pub(crate) head: u32,
+    pub(crate) decided: u32,
+    pub(crate) rows: [Rows; 2],
+    pub(crate) decision: Option<Decision>,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct History {
+    events: Rc<Vec<ServerEvent>>,
+    pub(crate) saved: BTreeMap<WriteId, Action>,
+}
+
+impl History {
+    pub(crate) fn new(server: &Server) -> Self {
+        let mut history = Self {
+            events: Rc::default(),
+            saved: BTreeMap::new(),
+        };
+        history.record(server, None);
+        history
+    }
+
+    pub(crate) fn record(&mut self, server: &Server, decision: Option<Decision>) {
+        let event = ServerEvent {
+            incarnation: server.incarnation,
+            head: server.head(),
+            decided: server.decided(),
+            rows: server.truth().clone(),
+            decision,
+        };
+        Rc::make_mut(&mut self.events).push(event);
+    }
+
+    pub(crate) fn last(&self) -> ReadAt {
+        self.events.len() - 1
+    }
+
+    pub(crate) fn at(&self, read: ReadAt) -> &ServerEvent {
+        &self.events[read]
+    }
+
+    pub(crate) fn decision(&self, action: Action) -> Option<Decision> {
+        self.events
+            .iter()
+            .rev()
+            .find_map(|event| event.decision.filter(|d| d.action == action))
+    }
+
+    // @ref LLP 3000.043#6-predictions — each action reads the assembled prefix of the replay.
+    pub(crate) fn view(&self, observation: &Observation) -> ([Rows; 2], bool) {
+        let cuts = observation.images.map(|read| self.at(read));
+        let mut rows = Part::BOTH.map(|part| cuts[part.index()].rows[part.index()].clone());
+        let mut pending = false;
+        for action in self.saved.values().copied() {
+            pending |= cuts.iter().any(|cut| cut.decided < action.number);
+            let target = match action.mutation {
+                Mutation::Increment(part)
+                | Mutation::Capped { part, .. }
+                | Mutation::Send(part, _)
+                | Mutation::Delete(part, _) => part,
+                Mutation::Dependent => Part::B,
+            };
+            if action.number > cuts[target.index()].decided
+                && !observation.refused.contains(&action.id)
+            {
+                replay(&mut rows, action);
+            }
+        }
+        (rows, pending)
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
+pub(crate) struct Observation {
+    pub(crate) images: [ReadAt; 2],
+    pub(crate) refused: BTreeSet<WriteId>,
+}
+
+fn replay(rows: &mut [Rows; 2], action: Action) {
+    match action.mutation {
+        Mutation::Increment(part) => rows[part.index()].counter += 1,
+        Mutation::Capped { part, cap } => {
+            let counter = &mut rows[part.index()].counter;
+            if *counter < cap {
+                *counter += 1;
+            }
+        }
+        Mutation::Dependent => rows[1].counter = rows[0].counter + 1,
+        Mutation::Send(part, _) => {
+            let rows = &mut rows[part.index()];
+            rows.messages
+                .insert(action.pinned.message_id, action.pinned.body_tag);
+            rows.count = i32::try_from(rows.messages.len()).unwrap();
+        }
+        Mutation::Delete(part, id) => {
+            let rows = &mut rows[part.index()];
+            rows.messages.remove(&id);
+            rows.count = i32::try_from(rows.messages.len()).unwrap();
+        }
+    }
+}

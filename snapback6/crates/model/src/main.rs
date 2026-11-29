@@ -2,6 +2,7 @@ mod client;
 mod data;
 mod invariants;
 mod one_cut;
+mod oracle;
 mod runs;
 mod search;
 mod server;

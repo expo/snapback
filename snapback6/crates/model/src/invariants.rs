@@ -7,25 +7,6 @@ impl World {
     pub(crate) fn check(&self, prior: Option<(&Self, &Event)>) -> Option<String> {
         let disk = self.disk();
 
-        for &id in &self.app_saved {
-            let Some(local) = disk.local.get(&id) else {
-                return Some(format!("Invariant 1: saved id {id} lost its local key"));
-            };
-            let pending = disk
-                .intents
-                .get(&local.number)
-                .is_some_and(|intent| intent.action.id == id);
-            let decided = self
-                .server
-                .decision(local.number)
-                .is_some_and(|decision| decision.action.id == id);
-            if !pending && !decided {
-                return Some(format!(
-                    "Invariant 1: saved id {id} has neither an intent nor a surviving decision"
-                ));
-            }
-        }
-
         for (&number, intent) in &disk.intents {
             if !disk.local.get(&intent.action.id).is_some_and(|local| {
                 local.number == number
@@ -59,19 +40,6 @@ impl World {
             ));
         }
 
-        let visible = disk.visible(self.defect);
-        let expected = disk.replay();
-        if visible != expected {
-            return Some(format!(
-                "Invariant 4: replay {expected:?} differs from cached view {visible:?}"
-            ));
-        }
-        if disk.intents.is_empty() && visible != disk.confirmed() {
-            return Some(
-                "Invariant 5: view differs from confirmed data with no pending intents".into(),
-            );
-        }
-
         if let Some(reason) = self.check_versions(prior) {
             return Some(reason);
         }
@@ -88,6 +56,7 @@ impl World {
             }
         }
 
+        let visible = disk.visible(self.defect);
         // There are no secondary indexes in this scope. Counts are maintained
         // rows, so check them against the corresponding message collections.
         for rows in visible
@@ -102,25 +71,82 @@ impl World {
             }
         }
 
+        let observed = self.observed.current();
+        let cuts = observed.images.map(|read| self.history.at(read));
+        if self.open {
+            for part in Part::BOTH {
+                if disk.active(part).rows != cuts[part.index()].rows[part.index()] {
+                    return Some(format!(
+                        "Invariant 7: {part:?} confirmed rows differ from the server read at head {} in incarnation {}",
+                        cuts[part.index()].head,
+                        cuts[part.index()].incarnation,
+                    ));
+                }
+            }
+            let (expected, pending) = self.history.view(observed);
+            if !pending && visible != expected {
+                return Some(
+                    "Invariant 5: view differs from the server images with no pending intents"
+                        .into(),
+                );
+            }
+            if visible != expected {
+                return Some(format!(
+                    "Invariant 4: history replay {expected:?} differs from cached view {visible:?}"
+                ));
+            }
+        }
+
+        for (&id, &action) in &self.history.saved {
+            if !disk
+                .local
+                .get(&id)
+                .is_some_and(|key| key.number == action.number && key.tag == action.pinned.body_tag)
+            {
+                return Some(format!("Invariant 1: saved id {id} lost its local key"));
+            }
+            let pending = disk
+                .intents
+                .get(&action.number)
+                .is_some_and(|intent| intent.action == action);
+            let needs_intent = cuts.iter().any(|cut| cut.decided < action.number);
+            let decided =
+                self.history.decision(action).is_some() && self.server.decided() >= action.number;
+            if !pending && (needs_intent || !decided) {
+                return Some(format!(
+                    "Invariant 1: saved id {id} was lost before every partition covered its decision"
+                ));
+            }
+        }
+
         if self.quiet() {
             if &visible != self.server.truth() {
                 return Some("Quiet network: the view differs from server truth".into());
             }
-            for &id in &self.app_saved {
-                let number = disk.local[&id].number;
-                let Some(decision) = self.server.decision(number) else {
+            for (&id, &action) in &self.history.saved {
+                let Some(decision) = self.history.decision(action) else {
                     return Some(format!("Quiet network: saved id {id} has no decision"));
                 };
-                if decision.action.id != id || self.server.evaluations.get(&id) != Some(&1) {
+                if self.server.evaluations.get(&id) != Some(&1) {
                     return Some(format!(
                         "Quiet network: saved id {id} was not decided exactly once"
                     ));
                 }
-                if decision.outcome == Outcome::Refused && !disk.refused.contains_key(&id) {
-                    return Some(format!("Quiet network: refusal of id {id} is missing"));
+                let (accepted, refused) = (
+                    self.app_accepted.contains(&id),
+                    self.app_refused.contains(&id),
+                );
+                if !accepted && !refused {
+                    return Some(format!(
+                        "Quiet network: saved id {id} was never told accepted or refused"
+                    ));
                 }
-                if decision.outcome == Outcome::Accepted && self.app_refused.contains(&id) {
-                    return Some(format!("Quiet network: refused id {id} was later accepted"));
+                if accepted != (decision.outcome == Outcome::Accepted)
+                    || refused != (decision.outcome == Outcome::Refused)
+                {
+                    return Some(format!(
+                        "Quiet network: wrong completion told for saved id {id}"
+                    ));
                 }
             }
         }

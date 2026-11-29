@@ -53,9 +53,6 @@ pub(crate) struct Server {
     pub(crate) incarnation: u32,
     live: Rc<State>,
     previous: Option<Rc<State>>,
-    // These ledgers belong to the assertions. Retries consult only live.decided
-    // and live.outcomes, whose acknowledged prefix is actually discarded.
-    lineage: BTreeMap<Number, Decision>,
     pub(crate) evaluations: BTreeMap<WriteId, u32>,
 }
 
@@ -73,7 +70,6 @@ impl Server {
                 outcomes: BTreeMap::new(),
             }),
             previous: None,
-            lineage: BTreeMap::new(),
             evaluations: BTreeMap::new(),
         }
     }
@@ -88,10 +84,6 @@ impl Server {
 
     pub(crate) fn decided(&self) -> Number {
         self.live.decided
-    }
-
-    pub(crate) fn decision(&self, number: Number) -> Option<Decision> {
-        self.lineage.get(&number).copied()
     }
 
     pub(crate) fn refusal_evidence(&self) -> Vec<Decision> {
@@ -145,7 +137,6 @@ impl Server {
                 sequence: live.head,
             };
             live.outcomes.insert(action.number, decision);
-            self.lineage.insert(action.number, decision);
             Answer::Outcome(decision)
         };
         Reply {
@@ -171,6 +162,13 @@ impl Server {
             cut,
             images,
             refusals: self.refusal_evidence(),
+        }
+    }
+
+    pub(crate) fn finish_read(&self, response: &mut Response, defect: Defect) {
+        if defect == Defect::TornDecided && response.cut.incarnation == self.incarnation {
+            response.cut.decided = self.decided();
+            response.refusals = self.refusal_evidence();
         }
     }
 
@@ -218,8 +216,6 @@ impl Server {
             state.outcomes.clone_from(&self.live.outcomes);
         }
         self.live = previous;
-        self.lineage
-            .retain(|&number, _| number <= self.live.decided);
         if defect != Defect::RestoreWithoutIncarnation {
             self.incarnation += 1;
         }

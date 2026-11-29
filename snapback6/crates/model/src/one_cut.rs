@@ -103,8 +103,8 @@ fn split_view(shared: bool, allow_detached: bool, minimum: Option<usize>) {
 
 fn shared_seeds() {
     for (defect, depth, invariant) in [
-        (Defect::Watermark, 5, Some("Invariant 4")),
-        (Defect::MissingDecided, 5, Some("Invariant 4")),
+        (Defect::Watermark, 5, Some("Invariant 5")),
+        (Defect::MissingDecided, 5, Some("Invariant 5")),
         (Defect::RelaxedRefusal, 6, Some("Invariant 10")),
         (Defect::ReuseVersion, 3, Some("Invariant 6")),
         (Defect::LowerDecided, 10, None),

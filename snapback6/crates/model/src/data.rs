@@ -260,10 +260,16 @@ pub(crate) enum Defect {
     LowerDecided,
     RestoreWithoutIncarnation,
     SkipRevalidation,
+    RetireAny,
+    TornDecided,
+    DoubleIncrement,
+    ReplyOnlyCompletion,
+    LocalWithoutIntent,
+    RowWithoutCount,
 }
 
 impl Defect {
-    pub(crate) const ALL: [Self; 7] = [
+    pub(crate) const ALL: [Self; 13] = [
         Self::Watermark,
         Self::MissingDecided,
         Self::RelaxedRefusal,
@@ -271,5 +277,11 @@ impl Defect {
         Self::LowerDecided,
         Self::RestoreWithoutIncarnation,
         Self::SkipRevalidation,
+        Self::RetireAny,
+        Self::TornDecided,
+        Self::DoubleIncrement,
+        Self::ReplyOnlyCompletion,
+        Self::LocalWithoutIntent,
+        Self::RowWithoutCount,
     ];
 }
