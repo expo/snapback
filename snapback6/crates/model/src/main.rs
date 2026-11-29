@@ -4,6 +4,7 @@ mod client;
 mod data;
 mod delta;
 mod form_checks;
+mod form_costs;
 mod forms;
 mod generation;
 mod host_reads;
@@ -33,6 +34,10 @@ fn main() {
     }
     if args.as_slice() == ["forms"] {
         form_checks::reading();
+        return;
+    }
+    if args.as_slice() == ["forms-costs"] {
+        form_costs::reading();
         return;
     }
     if let [command, depth, states] = args.as_slice()
