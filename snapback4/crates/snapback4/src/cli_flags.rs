@@ -274,7 +274,7 @@ mod projection_tests {
 
 /// One synopsis for top-level help, per-verb help and usage errors. Flags come
 /// directly from the admission table, including value arity and retired forms.
-pub(crate) const VERBS: &[&str] = &["init","new","audit","check","device","types","dev","deploy","promote","rollback","prune","releases","serve","serve-check","day2-check","stop","run","clock","seed","reset","test","why","guide","data","sql","token","doctor","upgrade","witness","web-shell"];
+pub(crate) const VERBS: &[&str] = &["init","new","audit","check","device","schema","sim","types","dev","deploy","promote","rollback","prune","releases","serve","serve-check","day2-check","stop","run","clock","seed","reset","test","why","guide","data","sql","token","doctor","upgrade","witness","web-shell"];
 pub(crate) fn synopsis(verb: &str) -> String {
     let positional = command(verb).map(|command|command.positional.as_str()).filter(|position|!position.is_empty()).map(|position|format!(" {position}")).unwrap_or_default();
     let mut out = format!("snapback4 {verb}{positional}");
@@ -291,7 +291,10 @@ pub(crate) fn top_help() -> String {
         "new"=>"Create a full reference app: --template social, or chat with --web/--expo.",
         "audit"=>"Report security intent, conditional exposure paths and grant writers.",
         "check"=>"Compile the schema, check store adoption, write client types and report readiness.",
-        "device"=>"Run the native device JSON protocol over stdin/stdout.", "types"=>"Compile and write generated client types.",
+        "device"=>"Run the native device JSON protocol over stdin/stdout.",
+        "schema"=>"Compile snapback/*.q and print machine-readable schema JSON (--format snapback|exact).",
+        "sim"=>"Run a headless strictly-frozen-clock JSON-lines simulator over the compiled schema.",
+        "types"=>"Compile and write generated client types.",
         "dev"=>"Serve a development backend; print its URL on stdout, readiness and refusals on stderr.",
         "promote"=>"Create a new production deployment from a stopped staging snapshot; preserves accounts/data/assets/releases and requires sign-in again.",
         "deploy"=>"Capture and activate an immutable release; running serve adopts it.", "rollback"=>"Preview or activate an existing release; selecting the already-live release is an idempotent no-op (no history or migration changes).",
