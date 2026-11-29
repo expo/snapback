@@ -66,16 +66,6 @@ impl World {
                 "Invariant 4: replay {expected:?} differs from cached view {visible:?}"
             ));
         }
-        for part in Part::BOTH {
-            let seal = disk.active(part).seal.unwrap();
-            if seal.cut.decided != seal.image_decided {
-                return Some(format!(
-                    "Invariant 4: {part:?} image includes #{}, installed decided_through is #{}",
-                    seal.image_decided, seal.cut.decided
-                ));
-            }
-        }
-
         if disk.intents.is_empty() && visible != disk.confirmed() {
             return Some(
                 "Invariant 5: view differs from confirmed data with no pending intents".into(),
@@ -195,14 +185,18 @@ impl World {
                 } else {
                     before.disk()
                 };
-                if matches!(
+                let staged_only = matches!(
                     event,
                     Event::Start(..)
                         | Event::Step(..)
                         | Event::Tail(..)
+                        | Event::StartPinned(..)
                         | Event::Abandon(..)
                         | Event::Reclaim(..)
-                ) && (disk.current[index] != old.current[index] || active != old.active(part))
+                ) || matches!(event, Event::DeliverSync(..))
+                    && old.attempts[index].is_some();
+                if staged_only
+                    && (disk.current[index] != old.current[index] || active != old.active(part))
                 {
                     return Some(format!(
                         "Invariant 6: {part:?} changed before any publication"

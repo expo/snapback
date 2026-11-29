@@ -46,6 +46,7 @@ pub(crate) enum Event {
     DeliverSync(usize, Scope, Cut, Commit),
     Other(Part),
     Start(Part, Commit),
+    StartPinned(usize, Part, Cut, Commit),
     Step(Part, VersionId, usize, Commit),
     Tail(Part, Commit),
     Publish(Part, VersionId, Cut, Commit),
@@ -64,6 +65,7 @@ impl Event {
             | Self::DeliverReply(_, _, result)
             | Self::DeliverSync(_, _, _, result)
             | Self::Start(_, result)
+            | Self::StartPinned(_, _, _, result)
             | Self::Step(_, _, _, result)
             | Self::Tail(_, result)
             | Self::Publish(_, _, _, result)
@@ -181,9 +183,27 @@ impl World {
     }
 
     fn start(&mut self, part: Part, result: Commit) {
-        let image = self.server.image(part);
+        let segment = Segment::new(
+            self.server.image(part),
+            self.server.refusal_evidence(),
+            None,
+        );
+        self.allocate(part, segment, result);
+    }
+
+    fn start_pinned(&mut self, index: usize, part: Part, result: Commit) {
+        let response = self.responses.remove(index);
+        let image = Image {
+            cut: response.cut,
+            rows: response.images[part.index()].as_ref().unwrap().clone(),
+        };
+        let segment = Segment::new(image, response.refusals.clone(), None);
+        self.allocate(part, segment, result);
+    }
+
+    fn allocate(&mut self, part: Part, segment: Segment, result: Commit) {
         let mut disk = self.disk().clone();
-        let version = disk.allocate(part, image.cut, self.defect);
+        let version = disk.allocate(part, segment.image.cut, self.defect);
         self.commit(disk, Durability::Strict, result);
         if result != Commit::UnknownAbsent {
             if version <= self.allocated_through {
@@ -193,7 +213,7 @@ impl World {
             }
             self.pins[part.index()] = Some(Rc::new(Pin {
                 version,
-                base: Segment::new(image, self.server.refusal_evidence(), None),
+                base: segment,
                 tail: None,
             }));
         }
@@ -330,6 +350,14 @@ impl World {
                 Commit::ALL
                     .map(|result| Event::DeliverSync(index, response.scope, response.cut, result)),
             );
+            if let Scope::One(part) = response.scope
+                && response.cut.incarnation >= disk.epoch
+                && disk.attempts[part.index()].is_none()
+            {
+                events.extend(
+                    Commit::ALL.map(|result| Event::StartPinned(index, part, response.cut, result)),
+                );
+            }
         }
     }
 
@@ -446,6 +474,7 @@ impl Model for World {
             Event::DeliverSync(index, _, _, result) => self.apply_sync(index, result),
             Event::Other(part) => self.server.remote_increment(part),
             Event::Start(part, result) => self.start(part, result),
+            Event::StartPinned(index, part, _, result) => self.start_pinned(index, part, result),
             Event::Step(part, _, _, result) => {
                 let mut disk = self.disk().clone();
                 disk.stage(part, self.segment(part).unwrap());
@@ -541,6 +570,11 @@ impl Display for Event {
             )?,
             Self::Other(part) => write!(f, "Another user increments {part:?}")?,
             Self::Start(part, _) => write!(f, "Start replacement of {part:?} (strict allocation)")?,
+            Self::StartPinned(slot, part, cut, _) => write!(
+                f,
+                "Start replacement of {part:?} from queued cut {} (slot {slot}, decided_through {})",
+                cut.head, cut.decided
+            )?,
             Self::Step(part, id, cursor, _) => {
                 write!(f, "Stage {part:?} v{id} row step {cursor} (relaxed)")?
             }

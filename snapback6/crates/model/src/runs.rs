@@ -1,0 +1,222 @@
+use crate::data::*;
+use crate::invariants::checked_step;
+use crate::search::{self, Model, Search};
+use crate::server::Restore;
+use crate::store::Commit;
+use crate::world::{Event, World};
+
+pub(crate) const FULL_DEPTH: usize = 6;
+const A: Scope = Scope::One(Part::A);
+
+pub(crate) fn clean() -> Search<Event> {
+    search::explore(World::new(Defect::None, Restore::KeepDecisions), FULL_DEPTH)
+}
+
+pub(crate) fn seed(defect: Defect) {
+    let (depth, invariant) = match defect {
+        Defect::Watermark | Defect::MissingDecided => (5, "Invariant 4"),
+        Defect::RelaxedRefusal => (6, "Invariant 10"),
+        Defect::ReuseVersion => (3, "Invariant 6"),
+        Defect::LowerDecided => (10, "Invariant 8"),
+        Defect::RestoreWithoutIncarnation => (6, "Invariant 3"),
+        Defect::SkipRevalidation => (4, "Invariant 4"),
+        Defect::None => unreachable!(),
+    };
+    let run = search::explore_where(
+        World::new(defect, Restore::KeepDecisions),
+        depth.max(FULL_DEPTH),
+        |event| focused(defect, *event),
+    );
+    let failure = run.failure.expect("seeded defect escaped the explorer");
+    println!(
+        "{defect:?}, depth {}, {} states\n{failure}",
+        run.depth, run.states
+    );
+    assert_eq!(failure.trace.len(), depth);
+    assert!(failure.reason.starts_with(invariant), "{failure}");
+
+    if depth > FULL_DEPTH {
+        let control = search::explore_where(
+            World::new(Defect::None, Restore::KeepDecisions),
+            depth,
+            |event| focused(defect, *event),
+        );
+        println!(
+            "Clean {defect:?} event subset: depth {}, {} states",
+            control.depth, control.states
+        );
+        if let Some(failure) = control.failure {
+            panic!("{failure}");
+        }
+    }
+}
+
+// These are subsets of the ordinary event generator. For the deeper seeds
+// each retains a path attaining the causal lower bound in LANE-REPORT.md.
+fn focused(defect: Defect, event: Event) -> bool {
+    use Event::*;
+    match defect {
+        Defect::RelaxedRefusal => matches!(
+            event,
+            Act(Mutation::Capped { .. }, Commit::Known)
+                | Other(Part::A)
+                | Offer(_)
+                | DeliverSubmission(..)
+                | DeliverReply(_, _, Commit::Known)
+                | PowerCut { .. }
+        ),
+        Defect::LowerDecided => matches!(
+            event,
+            Act(Mutation::Increment(Part::A), Commit::Known)
+                | Offer(_)
+                | DeliverSubmission(..)
+                | SendSync(A | Scope::Both, false)
+                | DeliverSync(_, Scope::Both, _, Commit::Known)
+                | StartPinned(_, Part::A, _, Commit::Known)
+                | Step(Part::A, _, _, Commit::Known)
+                | Publish(Part::A, _, _, Commit::Known)
+        ),
+        Defect::RestoreWithoutIncarnation => matches!(
+            event,
+            Act(Mutation::Increment(Part::A), Commit::Known)
+                | Offer(_)
+                | DeliverSubmission(..)
+                | Restore
+        ),
+        _ => true,
+    }
+}
+
+pub(crate) fn required(
+    world: &World,
+    description: &str,
+    matches: impl Fn(&Event) -> bool,
+) -> Event {
+    world
+        .events()
+        .into_iter()
+        .find(matches)
+        .unwrap_or_else(|| panic!("Expected {description}\n{}", world.summary()))
+}
+
+pub(crate) fn selected(
+    world: &mut World,
+    description: &str,
+    matches: impl Fn(&Event) -> bool,
+) -> Event {
+    let event = required(world, description, matches);
+    if let Err(reason) = checked_step(world, event) {
+        panic!("{event}\n{}\n{reason}", world.summary());
+    }
+    event
+}
+
+pub(crate) fn restore_reading() {
+    use Event::*;
+    let mut world = World::new(Defect::None, crate::server::Restore::Literal);
+    let mut trace = Vec::new();
+    macro_rules! step {
+        ($pattern:pat) => {{
+            trace.push(selected(&mut world, stringify!($pattern), |e| {
+                matches!(e, $pattern)
+            }));
+        }};
+    }
+    step!(Act(Mutation::Increment(Part::A), Commit::Known));
+    step!(Offer(_));
+    step!(DeliverSubmission(..));
+    step!(Restore);
+    for part in Part::BOTH {
+        trace.push(selected(
+            &mut world,
+            "allocate replacement",
+            |event| matches!(event, Start(p, Commit::Known) if *p == part),
+        ));
+        trace.push(selected(
+            &mut world,
+            "stage the counter",
+            |event| matches!(event, Step(p, _, 1, Commit::Known) if *p == part),
+        ));
+        trace.push(selected(
+            &mut world,
+            "stage the count",
+            |event| matches!(event, Step(p, _, 2, Commit::Known) if *p == part),
+        ));
+        trace.push(selected(
+            &mut world,
+            "publish replacement",
+            |event| matches!(event, Publish(p, _, _, Commit::Known) if *p == part),
+        ));
+    }
+    step!(Offer(_));
+    let retry = required(&world, "deliver retry", |e| {
+        matches!(e, DeliverSubmission(..))
+    });
+    let reason = checked_step(&mut world, retry).expect_err("literal rollback executed only once");
+    trace.push(retry);
+    let failure = search::Failure {
+        trace,
+        reason,
+        end: world.summary(),
+    };
+    println!("Literal rollback with the incarnation changed\n{failure}");
+    assert!(failure.reason.starts_with("Invariant 3"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_event_alphabet() {
+        let result = clean();
+        println!(
+            "Clean full alphabet: depth {}, {} states",
+            result.depth, result.states
+        );
+        assert_eq!(result.depth, FULL_DEPTH);
+        if let Some(failure) = result.failure {
+            panic!("{failure}");
+        }
+    }
+
+    #[test]
+    fn watermark() {
+        seed(Defect::Watermark);
+    }
+
+    #[test]
+    fn omitted_decision_prefix() {
+        seed(Defect::MissingDecided);
+    }
+
+    #[test]
+    fn relaxed_refusal() {
+        seed(Defect::RelaxedRefusal);
+    }
+
+    #[test]
+    fn reused_version() {
+        seed(Defect::ReuseVersion);
+    }
+
+    #[test]
+    fn regressing_version() {
+        seed(Defect::LowerDecided);
+    }
+
+    #[test]
+    fn restore_without_incarnation() {
+        seed(Defect::RestoreWithoutIncarnation);
+    }
+
+    #[test]
+    fn skipped_read_set_revalidation() {
+        seed(Defect::SkipRevalidation);
+    }
+
+    #[test]
+    fn incarnation_alone_cannot_prevent_reexecution() {
+        restore_reading();
+    }
+}

@@ -248,7 +248,8 @@ impl Disk {
         for &part in response.scope.parts() {
             let old = self.cut(part);
             let cut = response.cut;
-            if cut.incarnation != old.incarnation
+            if self.attempts[part.index()].is_some()
+                || cut.incarnation != old.incarnation
                 || cut.head < old.head
                 || cut.decided < old.decided
             {
@@ -337,6 +338,8 @@ impl Disk {
             return false;
         };
         let expected = Seal::for_image(cut, &segment.image.rows);
+        let older_prefix = cut.decided < old.decided;
+        let stale_cut = cut.decided == old.decided && cut.head < old.head;
         // @ref LLP 3000.043#7-installing-what-the-server-sends — detached rows do not become current until the strict seal and pointer flip.
         if cut.incarnation != self.epoch
             || cut.generation != Server::GENERATION
@@ -345,8 +348,7 @@ impl Disk {
             || version.rows.row_count() != expected.count
             || digest(&version.rows) != expected.hash
             || (old.incarnation == cut.incarnation
-                && ((defect != Defect::LowerDecided && cut.decided < old.decided)
-                    || (cut.decided == old.decided && cut.head < old.head)))
+                && (stale_cut || (older_prefix && defect != Defect::LowerDecided)))
         {
             return false;
         }

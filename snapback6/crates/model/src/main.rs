@@ -1,23 +1,41 @@
 mod client;
 mod data;
 mod invariants;
+mod runs;
 mod search;
 mod server;
 mod store;
 mod tiny;
+mod walk;
 mod world;
 
 fn main() {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if let [command, seed, steps] = args.as_slice()
+        && command == "walk"
+    {
+        let seed = if let Some(hex) = seed.strip_prefix("0x") {
+            u64::from_str_radix(hex, 16)
+        } else {
+            seed.parse()
+        }
+        .expect("numeric walk seed");
+        walk::run(seed, steps.parse().expect("number of walk events"));
+        return;
+    }
+    assert!(args.is_empty(), "Usage: snapback6-model [walk SEED STEPS]");
     tiny::reading(5);
-    let run = search::explore(
-        world::World::new(data::Defect::None, server::Restore::KeepDecisions),
-        3,
-    );
+    for defect in data::Defect::ALL {
+        runs::seed(defect);
+    }
+    let run = runs::clean();
     println!(
-        "Full model: depth {}, {} distinct states",
+        "Clean full alphabet: depth {}, {} distinct states",
         run.depth, run.states
     );
     if let Some(failure) = run.failure {
         panic!("{failure}");
     }
+    runs::restore_reading();
+    walk::run(walk::SEED, walk::STEPS);
 }

@@ -1,0 +1,201 @@
+use crate::data::*;
+use crate::invariants::checked_step;
+use crate::runs::selected;
+use crate::search::Model;
+use crate::server::{Answer, Restore};
+use crate::store::Commit;
+use crate::world::{Event, World};
+use std::collections::{BTreeMap, VecDeque};
+
+pub(crate) const SEED: u64 = 0x0300_0043;
+pub(crate) const STEPS: usize = 30_000;
+
+pub(crate) fn run(seed: u64, steps: usize) {
+    let mut world = World::new(Defect::None, Restore::KeepDecisions);
+    let mut random = seed;
+    let mut recent = VecDeque::new();
+    let mut coverage = BTreeMap::new();
+    let mut quiet = 0;
+    let mut published = 0;
+    for index in 1..=steps {
+        let events = world.events();
+        let event = choose(&events, &mut random);
+        for label in labels(event).into_iter().flatten() {
+            *coverage.entry(label).or_insert(0) += 1;
+        }
+        recent.push_back((index, event));
+        if recent.len() > 24 {
+            recent.pop_front();
+        }
+        let versions = world.disk().current;
+        if let Err(reason) = checked_step(&mut world, event) {
+            eprintln!("Seed {seed:#x}, event {index} of {steps}");
+            for (number, previous) in recent {
+                eprintln!("{number}. {previous}");
+            }
+            panic!("{}\n{reason}", world.summary());
+        }
+        published +=
+            usize::from(matches!(event, Event::Publish(..)) && world.disk().current != versions);
+        quiet += usize::from(world.quiet());
+    }
+    println!(
+        "Walk seed {seed:#x}, {steps} events, {quiet} naturally quiet cuts, {published} publications\n{coverage:?}"
+    );
+    println!("Draining walk with seed {seed:#x}");
+    let drain = finish(&mut world);
+    println!(
+        "Quiescence after {drain} drain events, {} saved actions, {} durable refusals\nview={:?}\ntruth={:?}",
+        world.app_saved.len(),
+        world.app_refused.len(),
+        world.disk().visible(world.defect),
+        world.server.truth()
+    );
+}
+
+fn choose(events: &[Event], random: &mut u64) -> Event {
+    let total: u64 = events.iter().map(weight).sum();
+    let mut draw = next_random(random) % total;
+    for event in events {
+        let size = weight(event);
+        if draw < size {
+            return *event;
+        }
+        draw -= size;
+    }
+    unreachable!()
+}
+
+fn weight(event: &Event) -> u64 {
+    use Event::*;
+    if !event.outcome().known() {
+        return 1;
+    }
+    match event {
+        Reopen | Publish(..) => 24,
+        Step(..) => 16,
+        Act(..) | Offer(_) | DeliverSubmission(..) | DeliverReply(..) => 8,
+        SendSync(..) | DeliverSync(..) => 6,
+        Start(..) | StartPinned(..) | Tail(..) | Other(_) => 3,
+        _ => 1,
+    }
+}
+
+fn next_random(state: &mut u64) -> u64 {
+    // SplitMix64. The seed is sufficient to replay the walk, including seed 0.
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut value = *state;
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
+}
+
+fn labels(event: Event) -> [Option<&'static str>; 2] {
+    use Event::*;
+    let name = match event {
+        Act(Mutation::Increment(_), _) => "admit increment",
+        Act(Mutation::Send(..), _) => "admit send",
+        Act(Mutation::Delete(..), _) => "admit delete",
+        Act(Mutation::Dependent, _) => "admit dependent",
+        Act(Mutation::Capped { .. }, _) => "admit capped increment",
+        Offer(_) => "offer submission",
+        DeliverSubmission(..) => "deliver submission",
+        LoseSubmission(..) => "lose submission",
+        DeliverReply(..) => "deliver reply",
+        LoseReply(..) => "lose reply",
+        SendSync(..) => "send sync",
+        DeliverSync(..) => "deliver sync",
+        Other(_) => "another user's write",
+        Start(..) | StartPinned(..) => "start replacement",
+        Step(..) => "stage row",
+        Tail(..) => "pin replacement changes",
+        Publish(..) => "attempt publication",
+        Abandon(..) => "abandon replacement",
+        Reclaim(..) => "reclaim old version",
+        Kill => "kill",
+        PowerCut { drop: 0, .. } => "cut with no dropped batches",
+        PowerCut { .. } => "cut dropping batches",
+        Restore => "restore",
+        Reopen => "reopen",
+    };
+    let fault = match event.outcome() {
+        Commit::Known => None,
+        Commit::UnknownPresent => Some("unknown present"),
+        Commit::UnknownAbsent => Some("unknown absent"),
+    };
+    [Some(name), fault]
+}
+
+// Stop admitting traffic, deliver all packets, reconcile the incarnation,
+// retry any missing submission in order and get a final current response.
+fn finish(world: &mut World) -> usize {
+    use Event::*;
+    let mut steps = 0;
+    macro_rules! step {
+        ($pattern:pat $(if $guard:expr)?) => {{
+            selected(world, stringify!($pattern), |e| matches!(e, $pattern $(if $guard)?));
+            steps += 1;
+        }};
+    }
+    if !world.open {
+        step!(Reopen);
+    }
+    while !world.submissions.is_empty() || !world.replies.is_empty() {
+        if world.replies.is_empty() {
+            step!(DeliverSubmission(0, _));
+        }
+        step!(DeliverReply(0, _, Commit::Known));
+    }
+    while !world.responses.is_empty() {
+        step!(DeliverSync(0, _, _, Commit::Known));
+    }
+    for part in Part::BOTH {
+        if world.disk().attempts[part.index()].is_some() {
+            step!(Abandon(p, _, Commit::Known) if *p == part);
+        }
+    }
+    for part in Part::BOTH {
+        if world.disk().cut(part).incarnation != world.server.incarnation {
+            step!(Start(p, Commit::Known) if *p == part);
+            while world.disk().attempts[part.index()].is_some() {
+                steps += 1;
+                if let Some(event) = world
+                    .events()
+                    .into_iter()
+                    .find(|e| matches!(e, Step(p, _, _, Commit::Known) if *p == part))
+                {
+                    checked_step(world, event).unwrap();
+                } else {
+                    selected(
+                        world,
+                        "publish current server image",
+                        |e| matches!(e, Publish(p, _, _, Commit::Known) if *p == part),
+                    );
+                    assert!(world.disk().attempts[part.index()].is_none());
+                }
+            }
+        }
+    }
+    while world.server.decided() + 1 < world.disk().next_number {
+        let next = world.server.decided() + 1;
+        step!(Offer(packet) if packet.action.number == next);
+        step!(DeliverSubmission(0, number) if *number == next);
+        step!(DeliverReply(0, reply, Commit::Known) if matches!(reply.answer, Answer::Outcome(_)));
+        assert_eq!(world.server.decided(), next);
+    }
+    step!(SendSync(Scope::Both, false));
+    step!(DeliverSync(0, Scope::Both, _, Commit::Known));
+    assert!(world.quiet(), "{}", world.summary());
+    assert!(world.disk().intents.is_empty());
+    steps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_walk_drains_to_quiescence() {
+        run(SEED, STEPS);
+    }
+}
