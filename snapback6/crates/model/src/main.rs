@@ -40,6 +40,10 @@ fn main() {
         form_costs::reading();
         return;
     }
+    if args.as_slice() == ["forms-join"] {
+        join::alternatives::reading();
+        return;
+    }
     if let [command, depth, states] = args.as_slice()
         && (command == "full" || command == "full-partitioned")
     {
@@ -121,7 +125,7 @@ fn main() {
     }
     assert!(
         args.is_empty(),
-        "Usage: snapback6-model [full DEPTH STATES | full-partitioned DEPTH STATES | bounds | one-cut | restore | multi-restore | backup | installations | generation | visibility | host-reads | delta | completion | stream-expiry | join-fairness | walk SEED STEPS]"
+        "Usage: snapback6-model [forms-s | forms | forms-costs | forms-join | full DEPTH STATES | full-partitioned DEPTH STATES | bounds | one-cut | restore | multi-restore | backup | installations | generation | visibility | host-reads | delta | completion | stream-expiry | join-fairness | walk SEED STEPS]"
     );
     tiny::reading(5);
     for defect in data::Defect::ALL {

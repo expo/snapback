@@ -1,6 +1,6 @@
 use crate::data::*;
 use crate::protocol::{Form, LocalLedger, Membership, Saved, Token};
-use crate::server::{Reply, Response, Server, Submission};
+use crate::server::{JoinReady, Reply, Response, Server, Submission};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::Arc;
@@ -63,6 +63,14 @@ pub(crate) struct Join {
     pub(crate) peer_cursor: usize,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub(crate) enum JoinRule {
+    #[default]
+    Reserve,
+    ReleaseAtReopen,
+    ServerDecides,
+}
+
 pub(crate) struct ReadView {
     pub(crate) rows: [Rows; 2],
     pub(crate) behind: [bool; 2],
@@ -86,6 +94,9 @@ pub(crate) struct Disk {
     first_stale_head: Option<u32>,
     pub(crate) shared: Option<SharedCut>,
     pub(crate) join: Option<Join>,
+    pub(crate) join_rule: JoinRule,
+    caught_up: [Option<VersionId>; 2],
+    catchup_goal: Option<Cut>,
     pub(crate) membership: [Option<Arc<Membership>>; 2],
     pub(crate) ledger: Option<Arc<LocalLedger>>,
 }
@@ -112,6 +123,9 @@ impl Disk {
             first_stale_head: None,
             shared: None,
             join: None,
+            join_rule: JoinRule::Reserve,
+            caught_up: [None; 2],
+            catchup_goal: None,
             membership: Part::BOTH.map(|part| server.membership(part)),
             ledger: server.form().map(LocalLedger::new).map(Arc::new),
         };
@@ -168,11 +182,32 @@ impl Disk {
         self.join
             .is_none()
             .then(|| {
-                Part::BOTH
-                    .into_iter()
-                    .find(|p| self.behind()[p.index()] && self.attempts[p.index()].is_none())
+                Part::BOTH.into_iter().find(|&part| {
+                    let index = part.index();
+                    self.behind()[index]
+                        && self.attempts[index].is_none()
+                        && (self.join_rule != JoinRule::ServerDecides
+                            || self.join_ready(part).is_none_or(|ready| {
+                                let header = self.catchup_goal.unwrap_or(self.shared.unwrap().cut);
+                                (ready.cut.incarnation, ready.cut.head)
+                                    < (header.incarnation, header.head)
+                            }))
+                })
             })
             .flatten()
+    }
+
+    pub(crate) fn join_ready(&self, part: Part) -> Option<JoinReady> {
+        let index = part.index();
+        let version = self.caught_up[index]?;
+        (self.join_rule == JoinRule::ServerDecides
+            && self.behind()[index]
+            && self.attempts[index].is_none()
+            && self.current[index] == version)
+            .then(|| JoinReady {
+                version,
+                cut: self.cut(part),
+            })
     }
 
     pub(crate) fn read(&self, defect: Defect) -> ReadView {
@@ -466,6 +501,7 @@ impl Disk {
         if let Some(shared) = self.shared
             && !shared.behind[part.index()]
         {
+            self.caught_up[part.index()] = None;
             self.active_mut(part).seal.as_mut().unwrap().cut = Some(shared.cut);
             self.shared.as_mut().unwrap().behind[part.index()] = true;
         }
@@ -476,6 +512,8 @@ impl Disk {
             self.epoch = incarnation;
             self.attempts = [None; 2];
             self.join = None;
+            self.caught_up = [None; 2];
+            self.catchup_goal = None;
             for part in Part::BOTH {
                 self.detach(part);
             }
@@ -778,7 +816,8 @@ impl Disk {
         }
         let before = self.validation_basis();
         let mut seal = expected;
-        if self.shared.is_some() {
+        let keeps_behind = self.join_rule == JoinRule::ServerDecides && self.shared.is_some();
+        if self.shared.is_some() && !keeps_behind {
             if !self.join_shared(part, segment, peer_writes) {
                 return None;
             }
@@ -790,8 +829,13 @@ impl Disk {
             .seal = Some(seal);
         self.current[part.index()] = attempt.version;
         self.attempts[part.index()] = None;
-        let installed = Part::BOTH
-            .map(|p| p == part || self.shared.is_some_and(|shared| !shared.behind[p.index()]));
+        if keeps_behind {
+            self.caught_up[part.index()] = Some(attempt.version);
+        }
+        let installed = Part::BOTH.map(|p| {
+            p == part
+                || !keeps_behind && self.shared.is_some_and(|shared| !shared.behind[p.index()])
+        });
         self.install_membership(installed, &segment.membership, defect);
         self.settle(&segment.refusals, before != self.validation_basis(), defect);
         Some(attempt.version)
@@ -823,12 +867,18 @@ impl Disk {
     fn fresh_shared(&self, response: &Response) -> Option<SharedCut> {
         let shared = self.shared?;
         let cut = response.cut;
+        let attached = self.attached_scope().is_some();
+        let epoch_compatible = if cut.incarnation == shared.cut.incarnation {
+            cut.head >= shared.cut.head && cut.decided >= shared.cut.decided
+        } else {
+            !attached
+                && self.join_rule == JoinRule::ServerDecides
+                && cut.incarnation > shared.cut.incarnation
+        };
         (cut.incarnation == self.epoch
-            && cut.incarnation == shared.cut.incarnation
             && cut.generation == Server::GENERATION
-            && cut.head >= shared.cut.head
-            && cut.decided >= shared.cut.decided
-            && self.attached_scope().is_some()
+            && epoch_compatible
+            && (attached || self.join_rule == JoinRule::ServerDecides)
             && Part::BOTH
                 .into_iter()
                 .all(|p| shared.behind[p.index()] || response.images[p.index()].is_some()))
@@ -855,8 +905,27 @@ impl Disk {
         let Some(mut shared) = self.fresh_shared(response) else {
             return [false; 2];
         };
+        let joins = Part::BOTH.map(|part| {
+            response.joins[part.index()].filter(|&candidate| {
+                self.join_ready(part) == Some(candidate) && candidate.matches(response.cut)
+            })
+        });
+        if shared.behind == [true; 2] && joins == [None; 2] {
+            if self.catchup_goal.is_none_or(|old| {
+                (old.incarnation, old.head) <= (response.cut.incarnation, response.cut.head)
+            }) {
+                self.catchup_goal = Some(response.cut);
+            }
+            return [false; 2];
+        }
+        self.catchup_goal = None;
+        let previous_watermark = if shared.cut.incarnation == response.cut.incarnation {
+            shared.cut.watermark
+        } else {
+            0
+        };
         shared.cut = Cut {
-            watermark: shared.cut.watermark.max(response.cut.watermark),
+            watermark: previous_watermark.max(response.cut.watermark),
             decided: if defect == Defect::MissingDecided {
                 shared.cut.decided
             } else {
@@ -868,6 +937,13 @@ impl Disk {
             if !shared.behind[part.index()] {
                 let rows = response.images[part.index()].as_ref().unwrap();
                 self.write_image(part, rows, Seal::for_image(None, rows));
+            } else if let Some(candidate) = joins[part.index()] {
+                // The caught-up image is already sealed at this exact cut.
+                // Attachment changes only its cut ownership and the common header.
+                self.active_mut(part).seal.as_mut().unwrap().cut = None;
+                self.caught_up[part.index()] = None;
+                shared.behind[part.index()] = false;
+                shared.cut.watermark = shared.cut.watermark.max(candidate.cut.watermark);
             }
         }
         self.shared = Some(shared);

@@ -1,4 +1,4 @@
-use crate::client::{Disk, RowWrite, Segment};
+use crate::client::{Disk, JoinRule, RowWrite, Segment};
 use crate::data::*;
 use crate::oracle::{History, Observation, ReadAt};
 use crate::protocol::Form;
@@ -226,6 +226,14 @@ impl World {
 
     pub(crate) fn with_pending_limit(mut self, limit: usize) -> Self {
         self.pending_limit = limit;
+        self
+    }
+
+    pub(crate) fn with_join_rule(mut self, rule: JoinRule) -> Self {
+        let mut disk = self.disk().clone();
+        assert!(disk.shared.is_some() && disk.join.is_none());
+        disk.join_rule = rule;
+        self.store = Store::new(disk);
         self
     }
 
@@ -581,13 +589,14 @@ impl World {
         segment.membership = Part::BOTH.map(|part| self.server.membership(part));
         let mut disk = self.disk().clone();
         disk.start_tail(part, segment.image.cut);
-        let (durability, peer_writes) = if disk.shared.is_some() {
-            segment.companion = Some(self.server.truth()[part.other().index()].clone());
-            let writes = disk.reserve_join(part, &segment);
-            (Durability::Strict, writes)
-        } else {
-            (Durability::Relaxed, vec![])
-        };
+        let (durability, peer_writes) =
+            if disk.shared.is_some() && disk.join_rule != JoinRule::ServerDecides {
+                segment.companion = Some(self.server.truth()[part.other().index()].clone());
+                let writes = disk.reserve_join(part, &segment);
+                (Durability::Strict, writes)
+            } else {
+                (Durability::Relaxed, vec![])
+            };
         let peer_version = disk.join.and_then(|join| join.peer_version);
         self.commit(disk, durability, result);
         if result.written() {
@@ -627,8 +636,11 @@ impl World {
             pin.peer_writes.len(),
             self.defect,
         )?;
-        let installed = Part::BOTH
-            .map(|p| p == part || disk.shared.is_some_and(|shared| !shared.behind[p.index()]));
+        let installed = Part::BOTH.map(|p| {
+            p == part
+                || disk.join_rule != JoinRule::ServerDecides
+                    && disk.shared.is_some_and(|shared| !shared.behind[p.index()])
+        });
         let refusals: Vec<_> = segment
             .refusals
             .iter()
@@ -650,6 +662,17 @@ impl World {
 
     fn reopen(&mut self) {
         self.open = true;
+        if self.disk().join_rule == JoinRule::ReleaseAtReopen
+            && let Some(join) = self.disk().join
+            && (self.pins[join.part.index()].is_none()
+                || self.join_steps_left().is_some_and(|steps| steps > 1))
+        {
+            // The remaining row step is absent from the recovered prefix.
+            let mut disk = self.disk().clone();
+            disk.abandon(join.part, self.defect);
+            self.commit(disk, Durability::Strict, Commit::Known);
+            self.pins[join.part.index()] = None;
+        }
         self.awaiting_certification = self.store.requires_open_certification()
             && self.defect != Defect::ReportBeforeCertification;
         if !self.awaiting_certification {
@@ -785,7 +808,12 @@ impl World {
             }
         }
         if self.responses.len() < Self::IN_FLIGHT {
-            let attached = disk.attached_scope();
+            let attached = disk.attached_scope().or_else(|| {
+                Part::BOTH
+                    .into_iter()
+                    .any(|part| disk.join_ready(part).is_some())
+                    .then_some(Scope::Both)
+            });
             let scopes = if disk.shared.is_some() {
                 attached.as_slice()
             } else {
@@ -819,7 +847,7 @@ impl World {
                 && (disk.shared.is_some() || matches!(response.scope, Scope::One(_)))
             {
                 for &part in response.scope.parts() {
-                    if disk.attempts[part.index()].is_none() {
+                    if disk.attempts[part.index()].is_none() && disk.join_ready(part).is_none() {
                         events.extend(
                             Commit::ALL.map(|result| {
                                 Event::StartPinned(index, part, response.cut, result)
@@ -919,13 +947,21 @@ impl World {
             }
             return;
         }
-        if let Some(part) = self.scheduled_repair() {
+        let repair = self.scheduled_repair();
+        if let Some(part) = repair
+            && disk.join_rule != JoinRule::ServerDecides
+        {
             events.extend(Commit::ALL.map(|result| Event::Start(part, result)));
             return;
         }
         for part in Part::BOTH {
             let Some(attempt) = disk.attempts[part.index()] else {
-                events.extend(Commit::ALL.map(|result| Event::Start(part, result)));
+                if disk.join_rule != JoinRule::ServerDecides
+                    || !disk.behind()[part.index()]
+                    || repair == Some(part)
+                {
+                    events.extend(Commit::ALL.map(|result| Event::Start(part, result)));
+                }
                 continue;
             };
             if self.pin_available(attempt.version)
@@ -936,14 +972,15 @@ impl World {
                         Event::Step(part, attempt.version, attempt.cursor + 1, result)
                     }));
                 } else {
-                    if disk.shared.is_none() {
+                    if disk.shared.is_none() || disk.join_rule == JoinRule::ServerDecides {
                         events.extend(Commit::ALL.map(|result| {
                             Event::Publish(part, attempt.version, attempt.cut, result)
                         }));
                     }
                     if !attempt.tail
                         && attempt.cut.incarnation == self.server.incarnation
-                        && (disk.shared.is_some() || attempt.cut.head < self.server.head())
+                        && ((disk.shared.is_some() && disk.join_rule != JoinRule::ServerDecides)
+                            || attempt.cut.head < self.server.head())
                     {
                         events.extend(Commit::ALL.map(|result| Event::Tail(part, result)));
                     }
@@ -965,7 +1002,8 @@ impl Model for World {
         let client_work_available = self.open
             && !self.awaiting_certification
             && self.disk().join.is_none()
-            && self.scheduled_repair().is_none();
+            && (self.disk().join_rule == JoinRule::ServerDecides
+                || self.scheduled_repair().is_none());
         if client_work_available {
             self.action_events(&mut events);
         }
@@ -1057,7 +1095,9 @@ impl Model for World {
                 let ack = durable.ack(self.defect);
                 self.server
                     .acknowledge_exact(durable.epoch, &durable.exact_acks(self.defect));
-                let response = self.server.sync(scope, durable.epoch, ack, lag);
+                let ready = Part::BOTH.map(|part| durable.join_ready(part));
+                let mut response = self.server.sync(scope, durable.epoch, ack, lag);
+                self.server.announce_joins(&mut response, ready);
                 if self.restore == Restore::KeepExposed
                     && durable.epoch == response.cut.incarnation
                     && ack <= self.history.at(self.history.last()).decided

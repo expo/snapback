@@ -1,3 +1,5 @@
+pub(crate) mod alternatives;
+
 use crate::data::{Defect, Part, VersionId};
 use crate::runs::selected;
 use crate::search::{self, Model};

@@ -42,6 +42,21 @@ pub(crate) struct Response {
     pub(crate) images: [Option<Rows>; 2],
     pub(crate) refusals: Vec<Decision>,
     pub(crate) membership: [Option<Arc<Membership>>; 2],
+    pub(crate) joins: [Option<JoinReady>; 2],
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct JoinReady {
+    pub(crate) version: VersionId,
+    pub(crate) cut: Cut,
+}
+
+impl JoinReady {
+    pub(crate) fn matches(self, cut: Cut) -> bool {
+        let own = self.cut;
+        (own.incarnation, own.generation, own.head, own.decided)
+            == (cut.incarnation, cut.generation, cut.head, cut.decided)
+    }
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -409,6 +424,19 @@ impl Server {
                     .then(|| self.membership(part))
                     .flatten()
             }),
+            joins: [None; 2],
+        }
+    }
+
+    pub(crate) fn announce_joins(&self, response: &mut Response, ready: [Option<JoinReady>; 2]) {
+        for part in Part::BOTH {
+            let index = part.index();
+            if let Some(candidate) =
+                ready[index].filter(|candidate| candidate.matches(response.cut))
+            {
+                response.joins[index] = Some(candidate);
+                response.membership[index] = self.membership(part);
+            }
         }
     }
 
