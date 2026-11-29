@@ -88,7 +88,8 @@ impl<S: Store> Client<S> {
         incarnation: u64,
         grant: u64,
     ) -> Result<Self, Error> {
-        let engine = Engine::new(&notes::SCHEMA, store).map_err(Error::Descriptor)?;
+        let engine =
+            Engine::new_with_local_collections(&notes::SCHEMA, store).map_err(Error::Descriptor)?;
         let resume = engine.resume(SOURCE)?;
         let fresh = resume.head == 0 && resume.tokens.is_empty();
         let header = if fresh {
@@ -124,7 +125,13 @@ impl<S: Store> Client<S> {
             uncertain: Cell::new(false),
         };
         if fresh {
-            client.apply(header, Durability::Strict, vec![notes::load_span()], vec![])?;
+            client.apply(
+                header,
+                Durability::Strict,
+                vec![notes::load_span()],
+                vec![],
+                &[],
+            )?;
         }
         Ok(client)
     }
@@ -142,58 +149,62 @@ impl<S: Store> Client<S> {
 
     pub fn type_draft(&mut self, note: &str, text: &str) -> Result<(), Error> {
         self.check_authority()?;
-        Edit::Append {
-            id: note.to_owned(),
-            text: String::new(),
-        }
-        .validate_id()?;
-        if text.len() > wire::TEXT_LIMIT {
+        wire::validate_id(note)?;
+        if text.len() > wire::APPEND_LIMIT {
             return Err(Error::InvalidWire);
         }
-        self.apply_draft(
-            Draft {
-                note: note.to_owned(),
-                text: text.to_owned(),
-            }
-            .put(),
+        let delta = Draft {
+            note: note.to_owned(),
+            text: text.to_owned(),
+        }
+        .put();
+        if self.header.certified == self.header.decided {
+            let result = self.engine.apply_local(&[delta]);
+            return self.observe(result.map_err(Error::from));
+        }
+        // This strict barrier also covers the earlier relaxed header.
+        self.apply(
+            self.certified_header(),
+            Durability::Strict,
+            vec![],
+            vec![],
+            &[delta],
         )
     }
 
     pub fn save(&mut self, note: &str) -> Result<Handle, Error> {
         let draft = self.draft(note)?.ok_or(Error::MissingDraft)?;
-        let handle = self.submit(Op::Append {
-            id: draft.note,
-            text: draft.text,
-        })?;
-        self.apply_draft(drafts::remove(note))?;
-        Ok(handle)
+        self.submit_inner(
+            Op::Append {
+                id: draft.note,
+                text: draft.text,
+            },
+            None,
+            &[drafts::remove(note)],
+        )
     }
 
-    fn apply_draft(&mut self, delta: Delta) -> Result<(), Error> {
-        let seq = self
-            .observe(self.engine.resume(drafts::SOURCE).map_err(Error::from))?
-            .head
-            .checked_add(1)
-            .ok_or(Error::Exhausted)?;
-        let reply = self.engine.source_grant(self.grant).apply(&Batch {
-            source: drafts::SOURCE,
-            seq,
-            state: SourceState::Keep,
-            durability: Durability::Strict,
-            deltas: vec![delta],
-        });
-        self.applied(reply)
+    fn certified_header(&self) -> Header {
+        Header {
+            certified: self.header.decided,
+            ..self.header
+        }
     }
 
     pub fn submit(&mut self, op: Op) -> Result<Handle, Error> {
-        self.submit_inner(op, None)
+        self.submit_inner(op, None, &[])
     }
 
     pub fn submit_with_write_id(&mut self, op: Op, id: WriteId) -> Result<Handle, Error> {
-        self.submit_inner(op, Some(id))
+        self.submit_inner(op, Some(id), &[])
     }
 
-    fn submit_inner(&mut self, op: Op, id: Option<WriteId>) -> Result<Handle, Error> {
+    fn submit_inner(
+        &mut self,
+        op: Op,
+        id: Option<WriteId>,
+        local: &[Delta],
+    ) -> Result<Handle, Error> {
         self.check_authority()?;
         if self.pending.len() == RUN_LIMIT {
             return Err(Error::IntentLimit);
@@ -219,16 +230,13 @@ impl<S: Store> Client<S> {
         )?;
         let mut encoded = Vec::new();
         item.encode(&mut encoded)?;
-        let next = Header {
-            certified: self.header.decided,
-            ..self.header
-        };
         // Only expose the new handle and projection after the strict commit returns.
         self.apply(
-            next,
+            self.certified_header(),
             Durability::Strict,
             vec![],
             vec![Operation::Put(journal::intent_name(item.number), encoded)],
+            local,
         )?;
         self.pending.push(edit);
         self.tail = (item.number, item.chain);
@@ -345,7 +353,7 @@ impl<S: Store> Client<S> {
         };
         let deltas = response.images.into_iter().map(notes::delta).collect();
         // A refusal must survive loss of a relaxed suffix once the app can see it.
-        self.apply(next, durability, deltas, records)?;
+        self.apply(next, durability, deltas, records, &[])?;
         self.pending.drain(..retiring);
         Ok(())
     }
@@ -437,6 +445,7 @@ impl<S: Store> Client<S> {
         durability: Durability,
         deltas: Vec<Delta>,
         records: Vec<Operation>,
+        local: &[Delta],
     ) -> Result<(), Error> {
         let seq = self.seq.checked_add(1).ok_or(Error::Exhausted)?;
         let expected = if self.seq == 0 {
@@ -463,17 +472,14 @@ impl<S: Store> Client<S> {
         let reply = self
             .engine
             .source_grant(self.grant)
-            .apply_with_records(&batch, &records);
-        self.applied(reply)?;
-        self.seq = seq;
-        self.header = next;
-        Ok(())
-    }
-    fn applied(&self, reply: ApplyReply) -> Result<(), Error> {
+            .apply_with_local(&batch, &records, local);
         self.observe(match reply {
             ApplyReply::Accepted(_) => Ok(()),
             ApplyReply::Refused(error) => Err(error.into()),
             ApplyReply::Repeated(_) => Err(Error::LostAuthority),
-        })
+        })?;
+        self.seq = seq;
+        self.header = next;
+        Ok(())
     }
 }

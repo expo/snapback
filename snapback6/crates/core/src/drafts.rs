@@ -1,7 +1,6 @@
 use crate::{Error, notes};
 use exact_collection_api::{Collection, Delta, DeltaEdit, Holding, Projection, Row, Value};
 
-pub(crate) const SOURCE: u32 = 2;
 pub(crate) const COLLECTION: u32 = 2;
 
 pub(crate) const DESCRIPTOR: Collection<'static> = Collection {

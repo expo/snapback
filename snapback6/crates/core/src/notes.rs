@@ -10,18 +10,13 @@ use std::collections::BTreeMap;
 
 pub(crate) const SOURCE: u32 = 1;
 const NOTES: u32 = 1;
+const WINDOW_LIMIT: usize = 256;
 
 pub(crate) static SCHEMA: Descriptor<'static> = Descriptor {
-    sources: &[
-        Source {
-            id: SOURCE,
-            collections: &[NOTES],
-        },
-        Source {
-            id: drafts::SOURCE,
-            collections: &[drafts::COLLECTION],
-        },
-    ],
+    sources: &[Source {
+        id: SOURCE,
+        collections: &[NOTES],
+    }],
     collections: &[
         Collection {
             id: NOTES,
@@ -102,7 +97,7 @@ pub(crate) fn project<'a>(
             *changed |= wrote;
         }
     }
-    Ok(rows
+    let visible: Vec<_> = rows
         .into_iter()
         .filter_map(|(id, (row, pending))| {
             row.map(|Content { title, body }| Note {
@@ -112,7 +107,11 @@ pub(crate) fn project<'a>(
                 pending,
             })
         })
-        .collect())
+        .collect();
+    if visible.len() > WINDOW_LIMIT {
+        return Err(Error::WindowLimit);
+    }
+    Ok(visible)
 }
 
 pub(crate) fn key(id: &str) -> Vec<Value> {
@@ -139,7 +138,7 @@ pub(crate) fn demand() -> Demand {
         prefix: vec![],
         anchor: Anchor::Start,
         before: 0,
-        after: 256,
+        after: WINDOW_LIMIT as u32,
         velocity_rows_per_second: 0.0,
     }
 }

@@ -7,9 +7,10 @@ pub const IMAGE_LIMIT: usize = 128;
 pub const EVIDENCE_LIMIT: usize = 3 * RUN_LIMIT;
 const PACKET_LIMIT: usize = 512 * 1024;
 const ID_LIMIT: usize = 128;
-pub(crate) const TEXT_LIMIT: usize = 4096;
+const TITLE_LIMIT: usize = 4096;
+pub(crate) const APPEND_LIMIT: usize = TITLE_LIMIT;
 const BODY_LIMIT: usize = 256;
-const OP_LIMIT: usize = 1 + 2 + ID_LIMIT + 2 + TEXT_LIMIT;
+const OP_LIMIT: usize = 1 + 2 + ID_LIMIT + 2 + TITLE_LIMIT;
 const ACCEPTED_TITLE_LIMIT: usize = 64;
 
 pub type Hash = [u8; 32];
@@ -84,10 +85,7 @@ impl Edit {
     }
 
     pub fn validate_id(&self) -> Result<(), Invalid> {
-        (1..=ID_LIMIT)
-            .contains(&self.id().len())
-            .then_some(())
-            .ok_or(Invalid)
+        validate_id(self.id())
     }
 
     fn encode(&self) -> Result<Vec<u8>, Invalid> {
@@ -102,9 +100,9 @@ impl Edit {
         blob(&mut out, self.id().as_bytes(), ID_LIMIT)?;
         match self {
             Self::Add { title, .. } | Self::Replace { title, .. } => {
-                blob(&mut out, title.as_bytes(), TEXT_LIMIT)?
+                blob(&mut out, title.as_bytes(), TITLE_LIMIT)?
             }
-            Self::Append { text, .. } => blob(&mut out, text.as_bytes(), TEXT_LIMIT)?,
+            Self::Append { text, .. } => blob(&mut out, text.as_bytes(), APPEND_LIMIT)?,
             Self::Remove { .. } => {}
         }
         Ok(out)
@@ -120,22 +118,29 @@ impl Edit {
         let edit = match tag {
             0 => Self::Add {
                 id,
-                title: r.text(TEXT_LIMIT)?,
+                title: r.text(TITLE_LIMIT)?,
             },
             1 => Self::Replace {
                 id,
-                title: r.text(TEXT_LIMIT)?,
+                title: r.text(TITLE_LIMIT)?,
             },
             2 => Self::Remove { id },
             3 => Self::Append {
                 id,
-                text: r.text(TEXT_LIMIT)?,
+                text: r.text(APPEND_LIMIT)?,
             },
             _ => return Err(Invalid),
         };
         r.finish()?;
         Ok(edit)
     }
+}
+
+pub(crate) fn validate_id(id: &str) -> Result<(), Invalid> {
+    (1..=ID_LIMIT)
+        .contains(&id.len())
+        .then_some(())
+        .ok_or(Invalid)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

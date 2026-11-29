@@ -34,6 +34,22 @@ impl Location {
         unreachable!()
     }
 
+    pub(crate) fn copy_store_to(&self, other: &Self) {
+        fn copy_directory(from: &Path, to: &Path) {
+            fs::create_dir(to).unwrap();
+            for entry in fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                let target = to.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy_directory(&entry.path(), &target);
+                } else {
+                    fs::copy(entry.path(), target).unwrap();
+                }
+            }
+        }
+        copy_directory(&self.path(), &other.path());
+    }
+
     fn path(&self) -> PathBuf {
         self.0.join("store")
     }
@@ -120,6 +136,9 @@ impl Meter {
 
 fn family(key: &[u8]) -> &'static str {
     match key {
+        [b'C', 1, 0, 0, 0, 2, 1, ..] => "draft primary",
+        [b'C', 1, 0, 0, 0, 2, 2, ..] => "draft order",
+        [b'C', 1, 0, 0, 0, 2, 3, ..] => "draft coverage",
         [b'C', 1, _, _, _, _, 1, ..] => "primary",
         [b'C', 1, _, _, _, _, 2, ..] => "order",
         [b'C', 1, _, _, _, _, 3, ..] => "coverage",

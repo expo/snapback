@@ -65,6 +65,16 @@ impl Road {
         self.open();
     }
 
+    pub(crate) fn copy_store(&mut self, name: &str) -> Self {
+        drop(self.client.take());
+        drop(self.store.take());
+        let mut copy = Self::new(name, self.kind);
+        self.location.copy_store_to(&copy.location);
+        self.open();
+        copy.open();
+        copy
+    }
+
     pub(crate) fn sync(&mut self) {
         let request = self.client().request().unwrap();
         let response = self.server.respond(&request).unwrap();
@@ -123,7 +133,43 @@ impl Road {
         self.phases.push((name, self.counts.take()));
     }
 
-    fn committed(&mut self, name: &'static str, strict: usize, relaxed: usize) {
+    pub(crate) fn print_relative_counts(&self) {
+        for (phase, c) in &self.phases {
+            if !matches!(
+                *phase,
+                "typing"
+                    | "Save"
+                    | "pending window"
+                    | "H1 install"
+                    | "H3 refusal install"
+                    | "H4 install"
+            ) {
+                continue;
+            }
+            assert_eq!((c.maintenance, c.space), (0, 0));
+            println!(
+                "| {:?} | {phase} | {} / {} / {} / {} / {} | {} ({}) | {} | {} / {} | {} / {} |",
+                self.kind,
+                c.open,
+                c.get,
+                c.gather,
+                c.range,
+                c.commit,
+                c.read,
+                c.misses,
+                c.read_bytes,
+                c.staged,
+                c.staged_bytes,
+                c.strict,
+                c.relaxed,
+            );
+            if std::env::var_os("ROAD1_FAMILIES").is_some() {
+                eprintln!("{phase}: {:?}", c.by_family);
+            }
+        }
+    }
+
+    pub(crate) fn committed(&mut self, name: &'static str, strict: usize, relaxed: usize) {
         self.phase(name);
         let (_, counts) = self.phases.last().unwrap();
         assert_eq!(
