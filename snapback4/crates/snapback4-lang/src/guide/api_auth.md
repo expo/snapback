@@ -21,4 +21,4 @@ export function refreshSession(url: string, token: string, doFetch?: typeof fetc
 export function narrowSession(url: string, session: Session, doFetch?: typeof fetch): Promise<SignIn>;
 ```
 
-Declaration fingerprint: 103aebf33b33b2cb9387924078a528a565f3aa08d33b9a0b14d835628751f97c
+Declaration fingerprint: 368c737908e120ea507d43a5f857833a69a158eb11206bc4084e504cec38f260

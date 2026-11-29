@@ -1806,15 +1806,17 @@ the same principal and id. Different principals may use the same id independentl
 A local device mutation can edit app metadata at the same commit as admission.
 Pass `{ waitSeconds: 0, companionKeys: [["composer:draft", null]] }` as the third
 argument to `mutate` to remove the draft when the device takes custody. Each pair
-contains a key and a text value, or `null` to delete. An id already in the outbox
-keeps the first admission's edits. Read the key through the device's existing
-metadata read. The list is scoped to the admitting store. The device reserves
+contains a key and a text value, or `null` to delete. Read the key through the
+device's existing metadata read. The keys belong to the store that admitted
+the write. When another tab adopts a closed tab's queued writes, the writes
+move and the metadata is discarded with the closed tab's store. The device reserves
 `write-history`, `server-clock-floor`, `server-clock`, `delivery-active`,
 `syncedAt:wall:1`, `media:manifest`, and keys starting with `media:bytes:`.
-The online-only tier and upload
-admission refuse companion keys. The local runtime must support the companion
-field. An older device refuses the write with `E_ADMISSION_KEYS` so you can
-rebuild the device and retry.
+`client.mutate` refuses companion keys for ephemeral operations and in the
+online-only tier. Upload admission also refuses them. An older local runtime
+refuses the write with `E_ADMISSION_KEYS`. Rebuild the device and retry. See
+the `MutateOptions.companionKeys` API comment for server refusals and
+`snapback4 why E_ADMISSION_KEYS` for retries.
 
 `webDevice()` stores wasm bytes by SHA-256 digest in IndexedDB and opens from
 them without a network fetch on reload. It also persists the compiled backend

@@ -201,9 +201,12 @@ export interface MutateOptions {
   // @ref LLP 3000.008.002.000#3-submit-once-then-let-the-user-continue — admission is its own boundary, before settlement.
   readonly waitSeconds?: number;
   /** Device metadata keys to write with this admission, in list order. Null
-   * deletes the key. A repeat of an admitted id keeps the first values.
-   * Local devices only. At most 16 pairs, 256 UTF-8 bytes per key and
-   * 64 KiB of values in total. */
+   * deletes the key. Local devices only. At most 16 pairs, 256 UTF-8 bytes per
+   * key and 64 KiB of values in total. A server refusal after the device takes
+   * custody leaves the edits in place. The device keeps no earlier value. To
+   * restore a draft, save it in the app and write it back on `failed`.
+   * See `snapback4 why E_ADMISSION_KEYS` for retries and
+   * `CLIENT-AND-OPERATIONS.md` under Intent cards through settlement for tab adoption. */
   readonly companionKeys?: ReadonlyArray<readonly [key: string, value: string | null]>;
 }
 

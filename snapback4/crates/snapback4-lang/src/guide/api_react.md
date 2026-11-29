@@ -36,4 +36,4 @@ export function isFailed<W>(outcome: W & OutcomeInput<W>): outcome is FailedOutc
 export function sentResult<R>(write: Write<R> | null | undefined): R | undefined;
 ```
 
-Declaration fingerprint: 606c1b31ec06f751d9b09d37325177d9a39d2a644d2d0b2c7b879de4d762b8c5
+Declaration fingerprint: 255307b64e2e4848b6e2efdd88cc83d46ed17081bdd7f047750232ee32e3b8f4

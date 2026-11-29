@@ -35,4 +35,4 @@ export type SettledRead<T> = Exclude<Read<T>, { readonly loading: true; }>;
 export type MutationPromise<R = unknown> = Promise<Write<R>> & { readonly state?: "failed"; readonly id?: string; readonly why?: Refusal; };
 ```
 
-Declaration fingerprint: 844e04f0f615a1387c402c8350bea3d80b39290044c4df93e87fcabfeac0c002
+Declaration fingerprint: 3dbda09eb7985649bdb2d4b6fb27d2d3454fb84e2da059812bc07a626bf497a7
