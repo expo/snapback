@@ -424,7 +424,7 @@ impl World {
         if let Some(run_reply) = &captured.run_reply {
             disk.hear_run(run_reply, self.defect);
         }
-        let oversized = disk.stage_oversized(&response);
+        let oversized = disk.stage_oversized(&response, captured.budget);
         if oversized.contains(&true) {
             let builds = Part::BOTH
                 .into_iter()

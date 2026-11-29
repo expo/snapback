@@ -29,6 +29,10 @@ mod world;
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.as_slice() == ["forms2-part3"] {
+        form_costs::ordered::reading();
+        return;
+    }
     if args.as_slice() == ["forms2-part2"] {
         o2::settlement::reading();
         form_checks::ordered_repairs();

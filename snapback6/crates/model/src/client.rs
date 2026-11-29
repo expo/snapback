@@ -989,7 +989,7 @@ impl Disk {
         .then_some(shared)
     }
 
-    pub(crate) fn stage_oversized(&self, response: &Response) -> [bool; 2] {
+    pub(crate) fn stage_oversized(&self, response: &Response, budget: usize) -> [bool; 2] {
         let Some(shared) = self.fresh_shared(response) else {
             return [false; 2];
         };
@@ -1002,7 +1002,7 @@ impl Disk {
                     .changed_keys(response.images[part.index()].as_ref().unwrap())
             })
             .sum();
-        Part::BOTH.map(|part| changes > Self::SYNC_KEYS && !shared.behind[part.index()])
+        Part::BOTH.map(|part| changes > budget && !shared.behind[part.index()])
     }
 
     fn install_shared(&mut self, response: &Response, defect: Defect) -> [bool; 2] {
