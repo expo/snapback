@@ -25,7 +25,7 @@ export function settleMutation<A, R>(client: Client, op: Mutation<A, R>, args: A
 export interface Session { readonly principal: string; readonly kind: string; readonly token: string; readonly expiresAt: number; readonly scope?: "full" | "read"; readonly capExpiresAt?: number; }
 // SignIn: import type from snapback4/contract
 export type SignIn = { readonly ok: true; readonly session: Session; } | { readonly ok: false; readonly why: Refusal; };
-export interface MutateOptions { readonly id?: string; readonly waitSeconds?: number; }
+export interface MutateOptions { readonly id?: string; readonly waitSeconds?: number; readonly companionKeys?: ReadonlyArray<readonly [key: string, value: string | null]>; }
 export interface Refusal { readonly code: string; readonly family: string; readonly message: string; readonly detail?: string; readonly site?: string; readonly rewrite?: string; readonly guide?: string; readonly rule?: string; readonly retryable?: boolean; readonly retryAfterMs?: number; }
 export type Query<Args, Result> = Op<Args, Result> & { readonly kind: "query"; readonly ephemeralReads?: readonly string[]; readonly rowKey?: "id"; };
 export type Mutation<Args, Result> = Op<Args, Result> & { readonly kind: "mutation"; readonly ephemeral?: false; };
@@ -35,4 +35,4 @@ export type SettledRead<T> = Exclude<Read<T>, { readonly loading: true; }>;
 export type MutationPromise<R = unknown> = Promise<Write<R>> & { readonly state?: "failed"; readonly id?: string; readonly why?: Refusal; };
 ```
 
-Declaration fingerprint: c22b9b0a6d52e610be14faa18ecaea7b85dbe04a7b7cee6bde953b6cddf0d394
+Declaration fingerprint: 844e04f0f615a1387c402c8350bea3d80b39290044c4df93e87fcabfeac0c002

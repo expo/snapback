@@ -1803,6 +1803,15 @@ record, the server executes or refuses against its current state. Separate live
 web tabs have separate outboxes; the server deduplicates their requests under
 the same principal and id. Different principals may use the same id independently.
 
+A local device mutation can edit app metadata at the same commit as admission.
+Pass `{ waitSeconds: 0, companionKeys: [["composer:draft", null]] }` as the third
+argument to `mutate` to remove the draft when the device takes custody. Each pair
+contains a key and a text value, or `null` to delete. An id already in the outbox
+keeps the first admission's edits. Read the key through the device's existing
+metadata read. The list is scoped to the admitting store. The device reserves
+`write-history` and `server-clock-floor`. The online-only tier and upload
+admission refuse companion keys.
+
 `webDevice()` stores wasm bytes by SHA-256 digest in IndexedDB and opens from
 them without a network fetch on reload. It also persists the compiled backend
 with the device rows, so a device that opened and synced online can reopen

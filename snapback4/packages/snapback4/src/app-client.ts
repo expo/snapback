@@ -9,6 +9,7 @@ import { assetReader, readAsset } from "./asset-progress.ts";
 import { guardPendingIntents, forwardIntentObserver } from "./pending-items.ts";
 import { routeMutations, failedSignal } from "./ephemeral.ts";
 import { browserAdmission, failedAdmission, mintedOptions } from "./admission.ts";
+import { snapshotCompanionKeys } from "./companion-keys.ts";
 // @ref LLP 3000.013#6 — public handle fences are independent of private session custody.
 import type { ObserveOptions, Client, Observed, Query, Read, Refusal, Mutation, MutateOptions, MutationPromise, Write } from "./contract.ts";
 import { forwardInspection } from "./observation-work.ts";
@@ -263,9 +264,13 @@ export function guardClient(raw: Client, check: () => Promise<boolean>, validSco
       return (async (): Promise<Write<R>> => {
       const id = options?.id ?? mintId();
       // Preserve admission-time argument custody before the asynchronous lock.
+      const companion = snapshotCompanionKeys(options?.companionKeys);
+      if (companion.denied) return { state: "failed", id, why: companion.denied };
       let snapshot: typeof args;
       try { snapshot = JSON.parse(JSON.stringify(args)); }
       catch { return { state: "failed", id, why: { code: "E_INPUT", family: "input", message: "mutation arguments must be JSON-serializable", guide: "writes" } }; }
+      const captured = mintedOptions(options, id);
+      if (options?.companionKeys !== undefined) Object.assign(captured, { companionKeys: companion.keys });
       const denied = await refusal();
       if (denied) {
         // A repeated ID can already have durable custody behind this facade.
@@ -276,7 +281,7 @@ export function guardClient(raw: Client, check: () => Promise<boolean>, validSco
         }
         return { state: "failed", id, why: denied };
       }
-      return raw.mutate(op, snapshot, mintedOptions(options, id));
+      return raw.mutate(op, snapshot, captured);
       })();
     })),
     async write(id) {

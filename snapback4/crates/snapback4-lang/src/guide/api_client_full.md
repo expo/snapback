@@ -24,7 +24,7 @@ export type Signal<R = unknown> = { readonly state: "sent"; readonly id: string;
 export type Act<R = unknown> = { readonly state: "done"; readonly id: string; readonly result: R; } | { readonly state: "failed"; readonly id: string; readonly why: Refusal; } | { readonly state: "pending"; readonly id: string; } | { readonly denied: Refusal; readonly id: string; };
 export type Outcome<R = unknown> = Write<R> | Signal<R> | Act<R>;
 export interface ActOptions { readonly id?: string; readonly waitSeconds?: number; }
-export interface MutateOptions { readonly id?: string; readonly waitSeconds?: number; }
+export interface MutateOptions { readonly id?: string; readonly waitSeconds?: number; readonly companionKeys?: ReadonlyArray<readonly [key: string, value: string | null]>; }
 export type MutationPromise<R = unknown> = Promise<Write<R>> & { readonly state?: "failed"; readonly id?: string; readonly why?: Refusal; };
 export interface PendingWrite<A = unknown> { readonly id: string; readonly op: string; readonly args: A; readonly state: "queued" | "sent" | "held"; readonly reason?: string; readonly predicted: readonly string[]; }
 export type Link = "online" | "offline" | "signed-out";

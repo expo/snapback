@@ -35,6 +35,7 @@ import { EphemeralReads, type EphemeralRequest } from "./ephemeral-reads.ts";
 import { ephemeralLane, routeMutations } from "./ephemeral.ts";
 import { admissionRefusal, browserAdmission, failedAdmission, sdkOwning, BROWSER_WRITE_FIX, ONLINE_WRITE_FIX } from "./admission.ts";
 import { serverClock } from "./clock.ts";
+import { companionKeysNeedDevice, hasCompanionKeys } from "./companion-keys.ts";
 import { defaultFetch } from "#fetch";
 import { ClosingResponses, trackClose, type ClosingResponse } from "./closing-responses.ts";
 import { deferStart, trackRotation } from "./client-start.ts";
@@ -1181,6 +1182,7 @@ export function createClient(options: ClientOptions): Client {
       const id = options?.id === undefined ? mintId() : options.id;
       if (op == null || typeof op !== "object" || typeof op.name !== "string") return failedAdmission(id, { code: "E_OP", family: "op", message: "pass a generated handle (api.op), not an operation name", guide: "client" });
       if (readGate) return failedAdmission(id, readOnlyRefusal());
+      if (hasCompanionKeys(options?.companionKeys)) return failedAdmission(id, companionKeysNeedDevice());
       if (closed || !credentials || link === "signed-out" || storeRefusal) {
         const failed = { state: "failed" as const, id, why: storeRefusal ?? (closed ? ended() : auth()) };
         return Object.assign(Promise.resolve(mutationIds?.knows(id) ? failed : emitWrite(failed)), failed);

@@ -17,6 +17,7 @@ import { storeKey, storeLock as locked } from "./app-storage.ts";
 import { bindIntentStore, capturedReceipt, journalReader, keepReceipts, observeJournalStore, retiredReceipt, type Intent, type Journal, type Terminal } from "./app-journal.ts";
 import { dispatchReceipt, dispatchIdentity, identifyDispatch, ownDispatch } from "./online-dispatch.ts";
 import { admissionRefusal, failedAdmission } from "./admission.ts";
+import { companionKeysNeedDevice, hasCompanionKeys } from "./companion-keys.ts";
 import { admissionAuthorityRefusal, type AdmissionAuthorityContext } from "./admission-authority.ts";
 import { StorageWarning } from "./app-storage.ts";
 import { OnlineCapture, markedId, type CaptureRecord } from "./online-capture.ts";
@@ -297,6 +298,7 @@ export async function onlineCustody(raw: Client, url: string, store: SessionStor
       return raw.mutate(op, args);
     }, function<A, R>(op: Mutation<A, R>, args: A, options?: import("./contract.ts").MutateOptions): Promise<Write<R>> {
       const id = options?.id ?? mintId();
+      if (hasCompanionKeys(options?.companionKeys)) return failedAdmission(id, companionKeysNeedDevice());
       if (!dispatchEnabled) return failedAdmission<R>(id, admissionRefusal(
         "the device outbox owns ordinary writes in this document; the online journal cannot admit another write", "app.mutate",
         "submit through app.mutate; reopen the app to evaluate write ownership again"));

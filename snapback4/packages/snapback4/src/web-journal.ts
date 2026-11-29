@@ -5,8 +5,9 @@ import { storeLock } from "./app-storage.ts";
 // Exit dispatch evidence also survives until its ordinary status commit.
 // No transport, result, or server settlement lives here.
 import { identityRefusal } from "./identity-admission.ts";
+import { snapshotCompanionKeys } from "./companion-keys.ts";
 import type { Change } from "./web.ts";
-import type { Refusal } from "./contract.ts";
+import type { MutateOptions, Refusal } from "./contract.ts";
 import { runJournal, runJournalAsync, type JournalPlan, type JournalInvoke, type JournalDevice } from "./web-journal-execution.ts";
 
 interface Entry {
@@ -22,13 +23,20 @@ interface Entry {
   replay_candidate?: boolean;
 }
 
-export interface AdmissionRecord { key: string; storeId: string; entry: Entry; authority?: AdmissionAuthority }
+export interface AdmissionRecord {
+  key: string; storeId: string; entry: Entry; authority?: AdmissionAuthority;
+  companion_keys?: MutateOptions["companionKeys"];
+}
 interface Transfer { key: string; storeId: string; recovered: boolean }
 const PREFIX = "snapback4-admission:";
 const RECORD_BYTES = 64 * 1024;
 const JOURNAL_BYTES = 256 * 1024;
 const JOURNAL_RECORDS = 32;
 const bytes = (text: string) => new TextEncoder().encode(text).byteLength;
+// Keep the original per-intent argument limit. The total journal limit still
+// charges all serialized bytes, including the companion payload.
+const intentBytes = (record: AdmissionRecord, text: string) => bytes(record.companion_keys
+  ? JSON.stringify({ ...record, companion_keys: undefined }) : text);
 const prefix = (name: string) => `${PREFIX}${encodeURIComponent(name)}:`;
 const invoke = (device: JournalDevice, request: Record<string, unknown>) => JSON.parse(device.call(JSON.stringify(request)));
 
@@ -81,10 +89,11 @@ function records(name: string, cleanup = false): AdmissionRecord[] {
     const found: AdmissionRecord[] = [];
     for (const key of keys(store).filter(key => key.startsWith(prefix(name)))) {
       const text = store.getItem(key);
-      if (!text || bytes(text) > RECORD_BYTES) continue;
+      if (!text || bytes(text) > JOURNAL_BYTES) continue;
       try {
         const record = JSON.parse(text) as AdmissionRecord & { cancelled?: boolean };
         if (record.key === key && record.cancelled === true) { if (cleanup) remove(key); continue; }
+        if (snapshotCompanionKeys(record.companion_keys).denied || intentBytes(record, text) > RECORD_BYTES) continue;
         const e = record.entry;
         if (record.key === key && typeof record.storeId === "string" && e && typeof e.id === "string" && Number.isSafeInteger(e.seq)
           && typeof e.op === "string" && Array.isArray(e.new_ids) && e.new_ids.every(id => typeof id === "string")
@@ -194,6 +203,8 @@ export class AdmissionJournal {
   // @ref LLP 3000.007#20.4 — capture before mutate's first await; only ordinary IDB admission may expose the write to transport.
   capture(request: Record<string, unknown>): AdmissionRecord | undefined {
     const refuse = (message: string): never => { throw new AdmissionError(message); };
+    const companion = snapshotCompanionKeys(request.companion_keys);
+    if (companion.denied) throw new AdmissionError(companion.denied);
     if (!this.exclusive) refuse("no exclusive provider claim; open a webDevice before writing");
     if ((request.expected_store !== undefined && request.expected_store !== this.storeId)
       || (request.expected_backend !== undefined && request.expected_backend !== this.backendId)) throw new AdmissionError(identityRefusal(false));
@@ -204,9 +215,9 @@ export class AdmissionJournal {
       const requested = request.entry as Entry;
       const entry = { ...requested, seq: this.sequence = Math.max(this.sequence + 1, requested.seq) };
       const key = `${prefix(this.name)}${encodeURIComponent(this.storeId)}:${entry.id}`;
-      const record = JSON.parse(JSON.stringify({ key, storeId: this.storeId, entry, authority: this.authority?.capture() })) as AdmissionRecord;
+      const record = JSON.parse(JSON.stringify({ key, storeId: this.storeId, entry, authority: this.authority?.capture(), companion_keys: companion.keys })) as AdmissionRecord;
       const text = JSON.stringify(record);
-      if (bytes(text) > RECORD_BYTES) return refuse("mutation admission exceeds 64 KiB; reduce the arguments before retrying");
+      if (intentBytes(record, text) > RECORD_BYTES) return refuse("mutation admission exceeds 64 KiB; reduce the arguments before retrying");
       const held = keys(store).filter(key => key.startsWith(prefix(this.name)));
       const total = held.reduce((n, key) => n + bytes(key) + bytes(store.getItem(key) ?? ""), 0);
       if (held.length >= JOURNAL_RECORDS || total + bytes(key) + bytes(text) > JOURNAL_BYTES) return refuse("the admission journal is full (32 records or 256 KiB); wait for queued writes to commit before retrying");
@@ -305,7 +316,7 @@ export class AdmissionJournal {
       // local authored refusal cannot settle the intent. Replay admission keeps
       // a successful prediction, or rolls refusal back and lets the server decide.
       await this.authorize(record, async () => {
-        const reply = await this.admitWith(call, { ...record.entry, replay_candidate: true }, record.storeId);
+        const reply = await this.admitWith(call, { ...record.entry, replay_candidate: true }, record.storeId, undefined, undefined, record.companion_keys);
         if (reply.denied && !writeRefusal(reply)) throw new Error(JSON.stringify(reply));
         await settle(reply.denied ? this.refused(record) : [this.transfer(record, true)]);
       }, async () => { await settle(this.refused(record)); });
@@ -333,15 +344,15 @@ export class AdmissionJournal {
   }
 
   // @ref LLP 3000.007#20.4 — recovery and live admission allocate from the device's durable counter inside the same serialized chain.
-  admit(device: JournalDevice, entry: unknown, storeId?: string, generation?: number, backend?: string): Record<string, unknown> {
-    return runJournal(this.admission(entry, storeId, generation, backend), request => invoke(device, request));
+  admit(device: JournalDevice, entry: unknown, storeId?: string, generation?: number, backend?: string, companionKeys?: unknown): Record<string, unknown> {
+    return runJournal(this.admission(entry, storeId, generation, backend, companionKeys), request => invoke(device, request));
   }
 
-  admitWith(call: JournalInvoke, entry: unknown, storeId?: string, generation?: number, backend?: string): Promise<Record<string, unknown>> {
-    return runJournalAsync(this.admission(entry, storeId, generation, backend), call);
+  admitWith(call: JournalInvoke, entry: unknown, storeId?: string, generation?: number, backend?: string, companionKeys?: unknown): Promise<Record<string, unknown>> {
+    return runJournalAsync(this.admission(entry, storeId, generation, backend, companionKeys), call);
   }
 
-  private *admission(entry: unknown, storeId?: string, generation?: number, backend?: string): JournalPlan<Record<string, unknown>> {
+  private *admission(entry: unknown, storeId?: string, generation?: number, backend?: string, companionKeys?: unknown): JournalPlan<Record<string, unknown>> {
     const state = yield { op: "sync_state", capture: false };
     if (generation !== undefined && (state.ok?.generation !== generation || state.ok?.restore_refusal || state.ok?.backend_required)) return { denied: identityRefusal(false) };
     if (backend !== undefined && state.ok?.adoption_capture?.["device:backend-identity"] !== backend) return { denied: identityRefusal(false) };
@@ -355,7 +366,7 @@ export class AdmissionJournal {
     // device chain may have advanced time since capture, including after a crash.
     const issued = Number(floor.ok), requested = entry as Entry;
     const now = Number.isSafeInteger(issued) && issued >= 0 ? Math.max(requested.now, issued) : requested.now;
-    return yield { op: "admit", entry: { ...requested, now, seq: next.ok } };
+    return yield { op: "admit", entry: { ...requested, now, seq: next.ok }, ...(companionKeys !== undefined ? { companion_keys: companionKeys } : {}) };
   }
 }
 

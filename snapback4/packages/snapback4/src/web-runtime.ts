@@ -1,3 +1,4 @@
+import { uploadCompanionKeyRefusal } from "./companion-keys.ts";
 // @ref LLP 3000.002#browser-startup-loading — separate initial page code from device opening without changing local execution.
 import { captureUploadAuthority, authorizeUpload, recoverUploadHistory, preflightUpload } from "./web-upload-admission.ts";
 import { drainChanges } from "./web-drain.ts";
@@ -281,6 +282,7 @@ export function openWebDevice(options: WebDeviceOptions, persist: Persistence, w
         },
         call(request, committedReply) {
           if (closing) return Promise.reject(new Error("the device is closed"));
+          if (request.op === "admit_upload" && request.companion_keys !== undefined) return Promise.resolve({ denied: uploadCompanionKeyRefusal() });
           if (request.op === "admit" && !prepared.has(request)) {
             const denied = capture(request);
             if (denied) return Promise.resolve({ denied });
@@ -353,7 +355,7 @@ export function openWebDevice(options: WebDeviceOptions, persist: Persistence, w
                   const known=await recoverUploadHistory(input=>JSON.parse(device!.call(JSON.stringify(input))),persist,name,request.entry as Record<string,unknown>);
                   if(known){await settle([],()=>committedReply?.(known));return known;}
                 }
-                const reply = request.op === "admit" ? journal.admit(device!, request.entry, admission?.storeId, request.expected_generation as number | undefined, request.expected_backend as string | undefined) : JSON.parse(device!.call(JSON.stringify(request))) as Record<string, unknown>;
+                const reply = request.op === "admit" ? journal.admit(device!, request.entry, admission?.storeId, request.expected_generation as number | undefined, request.expected_backend as string | undefined, admission ? admission.companion_keys : request.companion_keys) : JSON.parse(device!.call(JSON.stringify(request))) as Record<string, unknown>;
                 if (request.op === "queued" && Array.isArray(reply.ok)) {
                   reply.ok = reply.ok.map(entry => ({ ...entry, store_id: entry.receipt_store?.id ?? journal.boundStore(entry.id) }));
                 }

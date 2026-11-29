@@ -3,6 +3,7 @@ import { acquisitionProgress } from "./acquisition.ts";
 import { act } from "./actions.ts";
 import { admissionAuthorityKey, attachAdmissionAuthority } from "./admission-authority.ts";
 import { admitNow, failedAdmission, mutationEntry } from "./admission.ts";
+import { snapshotCompanionKeys } from "./companion-keys.ts";
 import { storeLock } from "./app-storage.ts";
 import { assetQueue } from "./asset-download.ts";
 import { assetReader, readAsset } from "./asset-progress.ts";
@@ -993,11 +994,14 @@ export async function createLocalClient(options: LocalOptions): Promise<LocalCli
         if (!mutationIds.knows(id)) emitLocalFailure(failed);
         return failedAdmission<R>(id, unavailableWhy);
       }
+      const companion = snapshotCompanionKeys(options?.companionKeys);
+      if (companion.denied) return failedAdmission<R>(id, companion.denied);
       return followingHistory.track(op.name, () => followingIntents.track(op.name, () => mutationIds.run<R>(id, op.name, args, () => client.write(id), (args, pending) => {
         const waiting = !identified || identification.size > 0;
         const identity = waiting ? localAdmissionIdentity(backend, generation) : undefined;
         const submit = (release = () => {}): Promise<Write<R>> => {
         const request = { op: "admit", ...(waiting ? identity!.fields() : {}),
+          ...(companion.keys ? { companion_keys: companion.keys } : {}),
           entry: mutationEntry(id, ++submissions, op.name, args, principal, clock.issuedDeviceNow(), backend!, options?.id !== undefined) };
         const denied = core ? admitNow(core, request) : localUnavailable();
         if (denied) { diagnose(denied); release(); if (denied.code === "E_ADMISSION_STORE") emitLocalFailure({ state: "failed", id, why: denied }); return failedAdmission<R>(id, denied); }

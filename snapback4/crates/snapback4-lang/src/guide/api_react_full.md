@@ -86,7 +86,7 @@ export type Query<Args, Result> = Op<Args, Result> & { readonly kind: "query"; r
 export type Mutation<Args, Result> = Op<Args, Result> & { readonly kind: "mutation"; readonly ephemeral?: false; };
 export type Ephemeral<Args, Result> = Op<Args, Result> & { readonly kind: "mutation"; readonly ephemeral: true; readonly renews?: true; readonly renewMs: number; };
 export type Action<Args, Result = unknown> = Op<Args, Result> & { readonly kind: "action"; };
-export interface MutateOptions { readonly id?: string; readonly waitSeconds?: number; }
+export interface MutateOptions { readonly id?: string; readonly waitSeconds?: number; readonly companionKeys?: ReadonlyArray<readonly [key: string, value: string | null]>; }
 export interface PendingWrite<A = unknown> { readonly id: string; readonly op: string; readonly args: A; readonly state: "queued" | "sent" | "held"; readonly reason?: string; readonly predicted: readonly string[]; }
 export type Link = "online" | "offline" | "signed-out";
 export type Cursor = string & { readonly __cursor: "Cursor"; };

@@ -1,3 +1,4 @@
+import { uploadCompanionKeyRefusal } from "./companion-keys.ts";
 import { captureUploadAuthority, authorizeUpload, recoverUploadHistory, preflightUpload } from "./web-upload-admission.ts";
 import type { DeviceCore, DeviceOpening } from "./local-device.ts";
 import { deliveryCommit } from "./local-device.ts";
@@ -139,7 +140,7 @@ export async function openWorkerDevice(name: string, backend: DeviceOpening | nu
       const known=await recoverUploadHistory(tx.invoke,persist,name,request.entry as Record<string,unknown>);
       if(known){await settle(tx,[],()=>committed?.(known));return known;}
     }
-    const reply = request.op === "admit" ? await journal.admitWith(tx.invoke, request.entry, admission?.storeId, request.expected_generation as number | undefined, request.expected_backend as string | undefined) : await tx.invoke(wire);
+    const reply = request.op === "admit" ? await journal.admitWith(tx.invoke, request.entry, admission?.storeId, request.expected_generation as number | undefined, request.expected_backend as string | undefined, admission ? admission.companion_keys : request.companion_keys) : await tx.invoke(wire);
     if (request.op === "queued" && Array.isArray(reply.ok)) reply.ok = reply.ok.map((entry: Queued) => ({ ...entry, store_id: entry.receipt_store?.id ?? journal.boundStore(entry.id) }));
     const observes = ["observe_store", "apply", "adopt"].includes(String(request.op));
     if (!reply.denied && observes) await journal.fenceWith(tx.invoke);
@@ -174,6 +175,7 @@ export async function openWorkerDevice(name: string, backend: DeviceOpening | nu
     [deliveryCommit](request, current) { return core.call({ ...request, [deliveryCommit]: current }); },
     call(request, committed) {
       if (closing) return Promise.reject(new Error("the device is closed"));
+      if (request.op === "admit_upload" && request.companion_keys !== undefined) return Promise.resolve({ denied: uploadCompanionKeyRefusal() });
       if (request.op === "admit" && !prepared.has(request)) {
         const denied = capture(request); if (denied) return Promise.resolve({ denied });
       }

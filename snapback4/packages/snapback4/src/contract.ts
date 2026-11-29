@@ -200,6 +200,11 @@ export interface MutateOptions {
    * custody, even at zero. Reload loses that call; timeout is E_ADMISSION_TIMEOUT. */
   // @ref LLP 3000.008.002.000#3-submit-once-then-let-the-user-continue — admission is its own boundary, before settlement.
   readonly waitSeconds?: number;
+  /** Device metadata keys to write with this admission, in list order. Null
+   * deletes the key. A repeat of an admitted id keeps the first values.
+   * Local devices only. At most 16 pairs, 256 UTF-8 bytes per key and
+   * 64 KiB of values in total. */
+  readonly companionKeys?: ReadonlyArray<readonly [key: string, value: string | null]>;
 }
 
 /** The app's relationship to its server. While polling on a running host,

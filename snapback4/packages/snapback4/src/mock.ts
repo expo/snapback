@@ -1,3 +1,4 @@
+import { companionKeysNeedDevice, hasCompanionKeys } from "./companion-keys.ts";
 import { refuseWatchGuess, validateObserveOptions } from "./observe-watch.ts";
 import { QueryChanges, validateDependencies, type Changes, type QueryDependencies } from "./query-dependencies.ts";
 import { registerPendingIntents, pendingIntent } from "./pending-items.ts";
@@ -174,6 +175,7 @@ export function createMockClient(options: MockOptions): MockClient {
     mutate: routeMutations(signals.mutate, async function<A, R>(op: Mutation<A, R>, args: A, mutateOptions?: import("./contract.ts").MutateOptions): Promise<Write<R>> {
       const fn = options.ops.mutations[op.name];
       const id = mutateOptions?.id ?? mockId();
+      if (hasCompanionKeys(mutateOptions?.companionKeys)) return { state: "failed", id, why: companionKeysNeedDevice() };
       const submit = async (snapshot: unknown): Promise<Write<R>> => {
         if (!fn) return emitWrite({ state: "failed", id, why: { code: "E_OP", family: "op", message: `unknown mutation ${op.name}` } });
         if (link === "signed-out") return emitWrite({ state: "failed", id, why: { code: "E_AUTH", family: "auth", message: "sign in to write" } });
