@@ -111,22 +111,35 @@ impl Road {
     }
 
     pub(crate) fn has_intent(&self, handle: Handle) -> bool {
-        let key = [b"I".as_slice(), &handle.number.to_be_bytes()].concat();
+        let key = [
+            b"S\x01\0\0\0\x01record/I".as_slice(),
+            &handle.number.to_be_bytes(),
+        ]
+        .concat();
         self.store.as_ref().unwrap().get(&key).unwrap().is_some()
     }
 
     pub(crate) fn phase(&mut self, name: &'static str) {
         self.phases.push((name, self.counts.take()));
     }
+
+    fn committed(&mut self, name: &'static str, strict: usize, relaxed: usize) {
+        self.phase(name);
+        let (_, counts) = self.phases.last().unwrap();
+        assert_eq!(
+            (counts.commit, counts.strict, counts.relaxed),
+            (strict + relaxed, strict, relaxed)
+        );
+    }
 }
 
 fn first_sync(road: &mut Road) {
     road.open();
     road.assert_window(&[]);
-    road.phase("open & empty view");
+    road.committed("open & empty view", 1, 0);
     road.seed_server();
     road.sync();
-    road.phase("first sync");
+    road.committed("first sync", 0, 1);
     road.assert_window(SEED);
     road.phase("view");
 }
@@ -134,7 +147,7 @@ fn first_sync(road: &mut Road) {
 fn submit(road: &mut Road) {
     road.seed();
     let handle = road.add("new");
-    road.phase("submit");
+    road.committed("submit", 1, 0);
     road.assert_window(&[SEED[0], (&handle.note_id(), "new", true), SEED[1]]);
     road.status(handle, Status::Pending);
     road.phase("view & poll");
@@ -148,7 +161,7 @@ fn confirm(road: &mut Road) {
     road.phase("request");
     let response = road.server.respond(&request).unwrap();
     road.client().install(&response).unwrap();
-    road.phase("install");
+    road.committed("install", 0, 1);
     road.assert_window(&[SEED[0], (&handle.note_id(), "new", false), SEED[1]]);
     road.status(handle, Status::Decided);
     road.phase("view & poll");
@@ -171,7 +184,7 @@ fn other_writer(road: &mut Road) {
     road.phase("request");
     let response = road.server.respond(&request).unwrap();
     road.client().install(&response).unwrap();
-    road.phase("install edit & remove");
+    road.committed("install edit & remove", 0, 1);
     road.assert_window(&[("a", "edited", false), (&handle.note_id(), "new", false)]);
     road.status(handle, Status::Decided);
     road.phase("view & poll");
@@ -181,7 +194,7 @@ fn refuse(road: &mut Road) {
     road.seed();
     let long = "a".repeat(65);
     let handle = road.add(&long);
-    road.phase("submit");
+    road.committed("submit", 1, 0);
     road.assert_window(&[SEED[0], (&handle.note_id(), &long, true), SEED[1]]);
     road.status(handle, Status::Pending);
     road.phase("pending view & poll");
@@ -189,7 +202,7 @@ fn refuse(road: &mut Road) {
     road.phase("request");
     let response = road.server.respond(&request).unwrap();
     road.client().install(&response).unwrap();
-    road.phase("install refusal");
+    road.committed("install refusal", 1, 0);
     road.assert_window(SEED);
     road.status(handle, Status::Refused(Refusal::TitleTooLong));
     road.phase("refused view & poll");
@@ -212,7 +225,7 @@ fn run_of_three(road: &mut Road) {
             id: first.note_id(),
         })
         .unwrap();
-    road.phase("three submits");
+    road.committed("three submits", 3, 0);
     road.assert_window(&[SEED[0], (&second.note_id(), "two", true), SEED[1]]);
     for handle in [first, second, third] {
         road.status(handle, Status::Pending);
@@ -233,7 +246,7 @@ fn run_of_three(road: &mut Road) {
             .collect::<Vec<_>>()
     );
     road.client().install(&response).unwrap();
-    road.phase("install run");
+    road.committed("install run", 0, 1);
     road.assert_window(&[SEED[0], (&second.note_id(), "two", false), SEED[1]]);
     for handle in [first, second, third] {
         road.status(handle, Status::Decided);
@@ -267,7 +280,7 @@ fn lost_response(road: &mut Road) {
     assert_eq!(road.server.evaluations(), 2);
     assert_eq!(road.server.retained(), 2);
     road.client().install(&replay).unwrap();
-    road.phase("install replay");
+    road.committed("install replay", 0, 1);
     road.assert_window(&[
         SEED[0],
         (&a.note_id(), "one", false),
@@ -282,30 +295,24 @@ fn lost_response(road: &mut Road) {
 fn pending_reopen(road: &mut Road) {
     road.seed();
     let id = road.add("saved").note_id();
-    road.phase("submit");
+    road.committed("submit", 1, 0);
     road.reopen();
     road.assert_window(&[SEED[0], (&id, "saved", true), SEED[1]]);
     road.phase("drop, reopen & view");
     let request = road.client().request().unwrap();
-    assert_eq!(
-        Request::decode(&request).unwrap().run[0]
-            .edit()
-            .unwrap()
-            .id(),
-        id
-    );
-    road.phase("request");
+    let request_body = Request::decode(&request).unwrap();
+    let saved = &request_body.run[0];
+    assert_eq!(saved.edit().unwrap().id(), id);
+    let handle = road.client().handle(saved.number);
+    road.status(handle, Status::Pending);
+    road.phase("request & recovered handle");
     let response = road.server.respond(&request).unwrap();
     road.client().install(&response).unwrap();
-    road.phase("install");
+    road.committed("install", 0, 1);
     road.assert_window(&[SEED[0], (&id, "saved", false), SEED[1]]);
-    assert!(
-        Request::decode(&road.client().request().unwrap())
-            .unwrap()
-            .run
-            .is_empty()
-    );
-    road.phase("confirmed view & empty request");
+    road.status(handle, Status::Decided);
+    road.phase("confirmed view & poll");
+    assert!(!road.has_intent(handle));
 }
 
 fn chain_mismatch(road: &mut Road) {
@@ -321,7 +328,7 @@ fn chain_mismatch(road: &mut Road) {
         road.client().install(&response.encode().unwrap()),
         Err(Error::ChainMismatch)
     ));
-    road.phase("reject install");
+    road.committed("reject install", 0, 0);
     road.assert_window(&[SEED[0], (&handle.note_id(), "pending", true), SEED[1]]);
     road.status(handle, Status::Pending);
     road.phase("view & poll");

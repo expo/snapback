@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
 use snapback6_core::wire::{
-    Edit, Hash, IMAGE_LIMIT, Image, Installation, Invalid, Outcome, Refusal, Reply, Request,
-    Response, Submission, WriteId, chain_start,
+    EVIDENCE_LIMIT, Edit, Hash, IMAGE_LIMIT, Image, Installation, Invalid, Outcome, Refusal, Reply,
+    Request, Response, Submission, WriteId, chain_start,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -24,6 +24,7 @@ impl From<Invalid> for Error {
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct Decision {
+    pub write_id: WriteId,
     pub number: u64,
     pub digest: Hash,
     pub chain: Hash,
@@ -35,8 +36,8 @@ pub struct Server {
     cut: u64,
     initial_chain: Hash,
     // A numbered chain proof is retained even if a conflicting write id was refused.
-    history: Vec<(WriteId, Hash, Hash)>,
-    writes: BTreeMap<WriteId, Decision>,
+    history: Vec<Decision>,
+    writes: BTreeMap<WriteId, usize>,
     outcomes: BTreeMap<u64, Outcome>,
     acknowledged: u64,
     rows: BTreeMap<String, (u64, Option<String>)>,
@@ -64,7 +65,9 @@ impl Server {
     }
 
     pub fn decision(&self, write_id: WriteId) -> Option<&Decision> {
-        self.writes.get(&write_id)
+        self.writes
+            .get(&write_id)
+            .map(|&index| &self.history[index])
     }
 
     pub fn evaluations(&self) -> u64 {
@@ -95,7 +98,11 @@ impl Server {
         }
         // Preflight the bounded response before changing the ledger. This counts
         // candidates, so a write that will be refused can still take a slot.
-        let mut candidates: BTreeSet<_> = self.changed(request.base).map(|(id, _)| id).collect();
+        let mut candidates: BTreeSet<_> = self
+            .changed(request.base)
+            .take(IMAGE_LIMIT + 1)
+            .map(|(id, _)| id.to_owned())
+            .collect();
         let mut fresh = 0;
         for item in &request.run {
             if item.number > self.frontier() {
@@ -116,12 +123,14 @@ impl Server {
             .count()
             + fresh as usize
             + request.run.iter().filter(|item| item.number <= ack).count()
-            > wire_evidence_limit()
+            > EVIDENCE_LIMIT
         {
             return Err(Error::TooManyChanges);
         }
-        self.acknowledged = ack;
-        self.outcomes.retain(|number, _| *number > ack);
+        if ack > self.acknowledged {
+            self.acknowledged = ack;
+            self.outcomes.retain(|number, _| *number > ack);
+        }
         for item in &request.run {
             if item.number > self.frontier() {
                 self.decide(item);
@@ -138,7 +147,7 @@ impl Server {
         if number == 0 {
             self.initial_chain
         } else {
-            self.history[(number - 1) as usize].2
+            self.history[(number - 1) as usize].chain
         }
     }
 
@@ -163,8 +172,10 @@ impl Server {
                 return Ok(Reply::ChainMismatch);
             }
             if item.number <= self.frontier() {
-                let proof = self.history[(item.number - 1) as usize];
-                if proof != (item.write_id, item.digest, item.chain) {
+                let proof = &self.history[(item.number - 1) as usize];
+                if (proof.write_id, proof.digest, proof.chain)
+                    != (item.write_id, item.digest, item.chain)
+                {
                     return Ok(Reply::ChainMismatch);
                 }
             }
@@ -187,8 +198,11 @@ impl Server {
                     self.execute(edit, self.cut)
                 })
         };
-        self.history.push((item.write_id, item.digest, item.chain));
-        self.writes.entry(item.write_id).or_insert(Decision {
+        self.writes
+            .entry(item.write_id)
+            .or_insert(self.history.len());
+        self.history.push(Decision {
+            write_id: item.write_id,
             number: item.number,
             digest: item.digest,
             chain: item.chain,
@@ -214,11 +228,11 @@ impl Server {
         Ok(wrote)
     }
 
-    fn changed(&self, base: u64) -> impl Iterator<Item = (String, Option<String>)> + '_ {
+    fn changed(&self, base: u64) -> impl Iterator<Item = (&str, Option<&str>)> + '_ {
         self.rows
             .iter()
             .filter(move |(_, (at, _))| *at > base)
-            .map(|(id, (_, title))| (id.clone(), title.clone()))
+            .map(|(id, (_, title))| (id.as_str(), title.as_deref()))
     }
 
     fn response(&self, request: &Request, reply: Reply) -> Response {
@@ -226,10 +240,10 @@ impl Server {
         let mut images = Vec::new();
         let mut outcomes = Vec::new();
         if reply == Reply::Sync {
-            images.extend(
-                self.changed(request.base)
-                    .map(|(id, title)| Image { id, title }),
-            );
+            images.extend(self.changed(request.base).map(|(id, title)| Image {
+                id: id.to_owned(),
+                title: title.map(str::to_owned),
+            }));
             // The acknowledged retry prefix and retained suffix are disjoint.
             outcomes.extend(
                 request
@@ -254,6 +268,5 @@ impl Server {
     }
 }
 
-fn wire_evidence_limit() -> usize {
-    3 * snapback6_core::wire::RUN_LIMIT
-}
+#[cfg(test)]
+mod tests;

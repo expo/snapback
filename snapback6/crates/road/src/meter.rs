@@ -126,8 +126,40 @@ fn family(key: &[u8]) -> &'static str {
         [b'C', 1, _, _, _, _, 7, ..] => "layout",
         [b'S', 1, _, _, _, _, b'h', ..] => "head",
         [b'S', 1, _, _, _, _, b's', ..] => "state",
-        [b'I', ..] => "intent",
-        [b'R', ..] => "refusal",
+        [
+            b'S',
+            1,
+            _,
+            _,
+            _,
+            _,
+            b'r',
+            b'e',
+            b'c',
+            b'o',
+            b'r',
+            b'd',
+            b'/',
+            b'I',
+            ..,
+        ] => "intent",
+        [
+            b'S',
+            1,
+            _,
+            _,
+            _,
+            _,
+            b'r',
+            b'e',
+            b'c',
+            b'o',
+            b'r',
+            b'd',
+            b'/',
+            b'R',
+            ..,
+        ] => "refusal",
         _ => "other",
     }
 }
@@ -179,7 +211,8 @@ impl Store for Meter {
             Durability::Relaxed => c.relaxed += 1,
         }
         for (key, value) in batch.entries() {
-            let bytes = key.len() + value.map_or(0, <[u8]>::len);
+            let bytes =
+                exact_store_api::ENTRY_HEADER_BYTES + key.len() + value.map_or(0, <[u8]>::len);
             c.staged += 1;
             c.staged_bytes += bytes;
             let family = c.by_family.entry(family(key)).or_default();

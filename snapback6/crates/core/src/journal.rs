@@ -1,7 +1,9 @@
+use crate::notes::SOURCE;
 use crate::{
     Error,
     wire::{Hash, Installation, RUN_LIMIT, Reader, Submission},
 };
+use exact_collection::storage::source_record_key;
 use exact_store_api::{Bound, Range, Store};
 
 const INTENT: u8 = b'I';
@@ -50,16 +52,24 @@ impl Header {
     }
 }
 
-pub(crate) fn intent_key(number: u64) -> Vec<u8> {
+pub(crate) fn intent_name(number: u64) -> Vec<u8> {
     key(INTENT, number)
 }
 
-pub(crate) fn refusal_key(number: u64) -> Vec<u8> {
+pub(crate) fn refusal_name(number: u64) -> Vec<u8> {
     key(REFUSED, number)
 }
 
 fn key(family: u8, number: u64) -> Vec<u8> {
     [&[family][..], number.to_be_bytes().as_slice()].concat()
+}
+
+fn intent_key(number: u64) -> Vec<u8> {
+    source_record_key(SOURCE, &intent_name(number))
+}
+
+pub(crate) fn refusal_key(number: u64) -> Vec<u8> {
+    source_record_key(SOURCE, &refusal_name(number))
 }
 
 pub(crate) fn load(store: &impl Store, header: Header) -> Result<Vec<Submission>, Error> {

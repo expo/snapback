@@ -9,7 +9,7 @@ use crate::{
 use exact_collection::Engine;
 use exact_collection_api::{Advance, ApplyReply, Batch, Delta, Durability, EdgeState, SourceState};
 use exact_store_api::{self as store, Operation, Store};
-use std::collections::BTreeMap;
+use std::{cell::Cell, collections::BTreeMap};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Handle {
@@ -73,10 +73,10 @@ pub struct Client<S> {
     seq: u64,
     tail: (u64, Hash),
     grant: u64,
-    uncertain: bool,
+    uncertain: Cell<bool>,
 }
 
-impl<S: Store + Clone> Client<S> {
+impl<S: Store> Client<S> {
     /// The caller supplies a fresh installation id for a new store and a fresh grant for
     /// each open. Both stores are exclusively owned by the single caller of this client.
     pub fn open(
@@ -117,7 +117,7 @@ impl<S: Store + Clone> Client<S> {
             seq: resume.head,
             tail,
             grant,
-            uncertain: false,
+            uncertain: Cell::new(false),
         };
         if fresh {
             client.apply(header, Durability::Strict, vec![notes::load_span()], vec![])?;
@@ -161,7 +161,7 @@ impl<S: Store + Clone> Client<S> {
             next,
             Durability::Strict,
             vec![row.delta(edit.id().to_owned())],
-            vec![Operation::Put(journal::intent_key(item.number), encoded)],
+            vec![Operation::Put(journal::intent_name(item.number), encoded)],
         )?;
         self.tail = (item.number, item.chain);
         Ok(handle)
@@ -174,7 +174,7 @@ impl<S: Store + Clone> Client<S> {
             installation: self.header.installation,
             base: self.header.cut,
             ack: self.header.certified,
-            run: journal::load(self.engine.store(), self.header)?,
+            run: self.load_intents()?,
         }
         .encode()?)
     }
@@ -193,7 +193,7 @@ impl<S: Store + Clone> Client<S> {
         if response.reply == Reply::ChainMismatch {
             return Err(Error::ChainMismatch);
         }
-        let log = journal::load(self.engine.store(), self.header)?;
+        let log = self.load_intents()?;
         // @ref LLP 3000.043#4-the-wire-a-response-says-what-it-includes — no image or retirement crosses an unmatched frontier.
         let Some(retiring) = response
             .decided_through
@@ -256,11 +256,11 @@ impl<S: Store + Clone> Client<S> {
                 }
                 entry.insert(Record::confirmed(self.record(id)?.confirmed));
             }
-            records.push(Operation::Delete(journal::intent_key(item.number)));
+            records.push(Operation::Delete(journal::intent_name(item.number)));
             if let Outcome::Refused(reason) = outcome {
                 strict = true;
                 records.push(Operation::Put(
-                    journal::refusal_key(item.number),
+                    journal::refusal_name(item.number),
                     vec![reason as u8],
                 ));
             }
@@ -292,6 +292,14 @@ impl<S: Store + Clone> Client<S> {
         self.apply(next, durability, deltas, records)
     }
 
+    /// Reconstruct a handle by its number within the reopened installation.
+    pub fn handle(&self, number: u64) -> Handle {
+        Handle {
+            installation: self.header.installation,
+            number,
+        }
+    }
+
     pub fn poll(&self, handle: Handle) -> Result<Status, Error> {
         self.check_authority()?;
         if handle.installation != self.header.installation
@@ -303,12 +311,13 @@ impl<S: Store + Clone> Client<S> {
         if handle.number > self.header.decided {
             return Ok(Status::Pending);
         }
-        let status = match self
-            .engine
-            .store()
-            .get(&journal::refusal_key(handle.number))?
-            .as_deref()
-        {
+        let receipt = self.observe(
+            self.engine
+                .store()
+                .get(&journal::refusal_key(handle.number))
+                .map_err(Error::from),
+        )?;
+        let status = match receipt.as_deref() {
             None => Status::Decided,
             Some([reason]) => Status::Refused(wire::Refusal::from_byte(*reason)?),
             Some(_) => return Err(Error::DamagedJournal),
@@ -318,7 +327,11 @@ impl<S: Store + Clone> Client<S> {
 
     pub fn window(&mut self) -> Result<Vec<Note>, Error> {
         self.check_authority()?;
-        let receipt = self.engine.open_for(self.grant, notes::demand())?;
+        let receipt = self
+            .engine
+            .open_for(self.grant, notes::demand())
+            .map_err(Error::from);
+        let receipt = self.observe(receipt)?;
         let result = if receipt.high.state == EdgeState::End {
             self.engine
                 .current(receipt.lease)?
@@ -334,16 +347,40 @@ impl<S: Store + Clone> Client<S> {
     }
 
     fn record(&self, id: &str) -> Result<Record, Error> {
-        self.engine
-            .lookup(notes::collection(), &notes::key(id))?
-            .as_ref()
-            .map(Record::decode)
-            .transpose()
-            .map(Option::unwrap_or_default)
+        self.observe(
+            self.engine
+                .lookup(notes::collection(), &notes::key(id))
+                .map_err(Error::from),
+        )?
+        .as_ref()
+        .map(Record::decode)
+        .transpose()
+        .map(Option::unwrap_or_default)
+    }
+
+    fn load_intents(&self) -> Result<Vec<Submission>, Error> {
+        self.observe(journal::load(self.engine.store(), self.header))
+    }
+
+    fn observe<T>(&self, result: Result<T, Error>) -> Result<T, Error> {
+        use exact_collection_api::Refusal as CollectionError;
+        if matches!(
+            result,
+            Err(
+                Error::Store(store::Refusal::HostFailure(_) | store::Refusal::Superseded { .. })
+                    | Error::Collection(
+                        CollectionError::HostFailure | CollectionError::LostAuthority
+                    )
+                    | Error::LostAuthority
+            )
+        ) {
+            self.uncertain.set(true);
+        }
+        result
     }
 
     fn check_authority(&self) -> Result<(), Error> {
-        if self.uncertain {
+        if self.uncertain.get() {
             Err(Error::LostAuthority)
         } else {
             Ok(())
@@ -376,26 +413,18 @@ impl<S: Store + Clone> Client<S> {
             source: SOURCE,
             seq,
             state,
-            durability: durability.clone(),
+            durability,
             deltas,
         };
-        match self.engine.source_grant(self.grant).apply(&batch) {
-            ApplyReply::Accepted(_) => {}
-            ApplyReply::Refused(error) => return Err(error.into()),
-            ApplyReply::Repeated(_) => return Err(Error::LostAuthority),
-        }
-        if !records.is_empty() {
-            let staged = store::Batch::new(records)?;
-            let mut store = self.engine.store().clone();
-            let class = match durability {
-                Durability::Strict => store::Durability::Strict,
-                Durability::Relaxed => store::Durability::Relaxed,
-            };
-            if let Err(error) = store.commit(&staged, class) {
-                self.uncertain = true;
-                return Err(error.into());
-            }
-        }
+        let reply = self
+            .engine
+            .source_grant(self.grant)
+            .apply_with_records(&batch, &records);
+        self.observe(match reply {
+            ApplyReply::Accepted(_) => Ok(()),
+            ApplyReply::Refused(error) => Err(error.into()),
+            ApplyReply::Repeated(_) => Err(Error::LostAuthority),
+        })?;
         self.seq = seq;
         self.header = next;
         Ok(())

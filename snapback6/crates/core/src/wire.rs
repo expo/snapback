@@ -4,7 +4,7 @@ use sha2::{Digest as _, Sha256};
 
 pub const RUN_LIMIT: usize = 64;
 pub const IMAGE_LIMIT: usize = 128;
-const EVIDENCE_LIMIT: usize = 3 * RUN_LIMIT;
+pub const EVIDENCE_LIMIT: usize = 3 * RUN_LIMIT;
 const PACKET_LIMIT: usize = 512 * 1024;
 const ID_LIMIT: usize = 128;
 const TITLE_LIMIT: usize = 4096;
@@ -333,6 +333,9 @@ impl Response {
         let cut = r.number()?;
         let decided_through = r.number()?;
         let chain = r.array()?;
+        if base > cut || decided_through > cut {
+            return Err(Invalid);
+        }
         let mut images = Vec::new();
         for _ in 0..r.count(IMAGE_LIMIT)? {
             let id = r.text(ID_LIMIT)?;
@@ -367,6 +370,9 @@ impl Response {
             outcomes.push((number, outcome));
         }
         r.finish()?;
+        if reply != Reply::Sync && (!images.is_empty() || !outcomes.is_empty()) {
+            return Err(Invalid);
+        }
         Ok(Self {
             incarnation,
             installation,
