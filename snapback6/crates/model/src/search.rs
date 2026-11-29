@@ -17,6 +17,11 @@ pub(crate) struct Search<E> {
     pub(crate) failure: Option<Failure<E>>,
 }
 
+pub(crate) struct Bounded<E> {
+    pub(crate) search: Search<E>,
+    pub(crate) complete: bool,
+}
+
 pub(crate) struct Failure<E> {
     pub(crate) trace: Vec<E>,
     pub(crate) reason: String,
@@ -44,29 +49,69 @@ pub(crate) fn explore_where<M: Model>(
     max_depth: usize,
     enabled: impl Fn(&M::Event) -> bool,
 ) -> Search<M::Event> {
+    bounded_where(initial, max_depth, usize::MAX, enabled).search
+}
+
+pub(crate) fn bounded<M: Model>(initial: M, depth: usize, states: usize) -> Bounded<M::Event> {
+    bounded_where(initial, depth, states, |_| true)
+}
+
+pub(crate) fn bounded_where<M: Model>(
+    initial: M,
+    max_depth: usize,
+    max_states: usize,
+    enabled: impl Fn(&M::Event) -> bool,
+) -> Bounded<M::Event> {
+    assert!(max_states > 0);
     let mut visited = HashMap::new();
     if let Some(reason) = initial.violation(None) {
-        return Search {
-            depth: 0,
-            states: 1,
-            failure: Some(Failure {
-                trace: vec![],
-                reason,
-                end: initial.summary(),
-            }),
+        return Bounded {
+            complete: true,
+            search: Search {
+                depth: 0,
+                states: 1,
+                failure: Some(Failure {
+                    trace: vec![],
+                    reason,
+                    end: initial.summary(),
+                }),
+            },
         };
     }
     for depth in 0..=max_depth {
-        let failure = dfs(&initial, depth, &mut visited, &mut vec![], &enabled);
-        if failure.is_some() || depth == max_depth {
-            return Search {
-                depth,
-                states: visited.len(),
-                failure,
+        let visit = dfs(
+            &initial,
+            depth,
+            &mut visited,
+            &mut vec![],
+            &enabled,
+            max_states,
+        );
+        if !matches!(visit, Visit::Finished) || depth == max_depth {
+            return Bounded {
+                complete: !matches!(visit, Visit::Capped),
+                search: Search {
+                    depth: if matches!(visit, Visit::Capped) {
+                        depth - 1
+                    } else {
+                        depth
+                    },
+                    states: visited.len(),
+                    failure: match visit {
+                        Visit::Failed(failure) => Some(failure),
+                        _ => None,
+                    },
+                },
             };
         }
     }
     unreachable!()
+}
+
+enum Visit<E> {
+    Finished,
+    Failed(Failure<E>),
+    Capped,
 }
 
 fn dfs<M: Model>(
@@ -75,32 +120,38 @@ fn dfs<M: Model>(
     visited: &mut HashMap<M, usize>,
     trace: &mut Vec<M::Event>,
     enabled: &impl Fn(&M::Event) -> bool,
-) -> Option<Failure<M::Event>> {
+    max_states: usize,
+) -> Visit<M::Event> {
     if visited.get(state).is_some_and(|&prior| prior >= remaining) {
-        return None;
+        return Visit::Finished;
+    }
+    if visited.len() == max_states && !visited.contains_key(state) {
+        return Visit::Capped;
     }
     visited.insert(state.clone(), remaining);
     if remaining == 0 {
-        return None;
+        return Visit::Finished;
     }
     for event in state.events().into_iter().filter(enabled) {
         let mut next = state.clone();
         next.apply(&event);
         if let Some(reason) = next.violation(Some((state, &event))) {
             trace.push(event);
-            visited.entry(next.clone()).or_insert(remaining - 1);
-            return Some(Failure {
+            if visited.len() < max_states {
+                visited.entry(next.clone()).or_insert(remaining - 1);
+            }
+            return Visit::Failed(Failure {
                 trace: trace.clone(),
                 reason,
                 end: next.summary(),
             });
         }
         trace.push(event);
-        let result = dfs(&next, remaining - 1, visited, trace, enabled);
-        if result.is_some() {
+        let result = dfs(&next, remaining - 1, visited, trace, enabled, max_states);
+        if !matches!(result, Visit::Finished) {
             return result;
         }
         trace.pop();
     }
-    None
+    Visit::Finished
 }
