@@ -3,7 +3,7 @@ use snapback6_core::{
     Draft, Handle, Note, Op, Refusal, Status,
     wire::{Edit, Outcome, Request, Response},
 };
-use snapback6_stub::{Fault, Server};
+use snapback6_stub::Server;
 
 const ID: &str = "a";
 
@@ -84,15 +84,13 @@ fn expect(
     }
 }
 
-fn drain(road: &mut Road, send: bool) {
-    if send {
-        for _ in 0..=snapback6_core::wire::RUN_LIMIT {
-            let packet = request(road);
-            let empty = Request::decode(&packet).unwrap().run.is_empty();
-            install(road, &packet);
-            if empty {
-                break;
-            }
+fn drain(road: &mut Road) {
+    for _ in 0..=snapback6_core::wire::RUN_LIMIT {
+        let packet = request(road);
+        let empty = Request::decode(&packet).unwrap().run.is_empty();
+        install(road, &packet);
+        if empty {
+            break;
         }
     }
     let confirmed: Vec<_> = road
@@ -131,16 +129,12 @@ fn h1(road: &mut Road) {
     road.phase("pending window");
     let packet = request(road);
     road.phase("request");
-    if std::env::var_os("ROAD1_BAD_CUT").is_some() {
-        road.server
-            .set_fault(Some(Fault::ReadFrontierBeforeDeciding));
-    }
     let reply = install(road, &packet);
     road.committed("H1 install", 0, 1);
     expect(road, "ab", false, None, &[(handle, Status::Decided)]);
     assert_eq!(reply.decided_through, handle.number);
     assert_eq!(reply.images[0].row.as_ref().unwrap().body, "ab");
-    drain(road, true);
+    drain(road);
 }
 
 #[test]
@@ -176,7 +170,7 @@ fn h2_lost_reply_replays_the_run_without_applying_it_again() {
         assert_eq!(road.server.evaluations(), 1);
         assert_eq!(road.server.retained(), 1);
         expect(road, "abc", false, None, &[(handle, Status::Decided)]);
-        drain(road, true);
+        drain(road);
     });
 }
 
@@ -199,7 +193,7 @@ fn h3(road: &mut Road) {
         &[(handle, Status::Refused(Refusal::BodyTooLong))],
     );
     assert!(!road.has_intent(handle));
-    drain(road, true);
+    drain(road);
 }
 
 #[test]
@@ -225,7 +219,7 @@ fn rebase_pending(road: &mut Road) -> Handle {
 
 fn h4(road: &mut Road) {
     let handle = rebase_pending(road);
-    drain(road, true);
+    drain(road);
     expect(road, "axb", false, None, &[(handle, Status::Decided)]);
 }
 
@@ -266,7 +260,7 @@ fn h5_refusing_the_first_leaves_only_the_pending_suffix() {
             None,
             &[(first, refused), (second, Status::Pending)],
         );
-        drain(road, true);
+        drain(road);
         expect(
             road,
             &refined,
@@ -284,7 +278,7 @@ fn h6_reopen_rebuilds_the_pending_projection() {
         road.reopen();
         let handle = road.client().handle(number);
         expect(road, "axb", true, None, &[(handle, Status::Pending)]);
-        drain(road, true);
+        drain(road);
         expect(road, "axb", false, None, &[(handle, Status::Decided)]);
     });
 }
@@ -304,7 +298,7 @@ fn h7_save_reopens_at_either_side_of_one_commit() {
             Some("b"),
             &[(candidate, Status::Unknown)],
         );
-        drain(&mut before, true);
+        drain(&mut before);
 
         road.fault.set(Some(0));
         assert!(road.client().save(ID).is_err());
@@ -315,7 +309,7 @@ fn h7_save_reopens_at_either_side_of_one_commit() {
         road.committed("Save", 1, 0);
         road.reopen();
         expect(road, "ab", true, None, &[(handle, Status::Pending)]);
-        drain(road, std::env::var_os("ROAD1_DISABLE_SEND").is_none());
+        drain(road);
         expect(road, "ab", false, None, &[(handle, Status::Decided)]);
     });
 }
@@ -358,7 +352,7 @@ fn copied_save_recovers_a_collected_refusal() {
             None,
             &[(handle, Status::Refused(Refusal::BodyTooLong))],
         );
-        drain(&mut copy, true);
+        drain(&mut copy);
     });
 }
 
@@ -407,7 +401,7 @@ fn write_ids_do_not_order_projection_or_decisions() {
             None,
             &[(first, Status::Decided), (second, Status::Pending)],
         );
-        drain(road, true);
+        drain(road);
         expect(
             road,
             "abc",
@@ -437,16 +431,13 @@ fn strict_typing_certifies_the_previous_relaxed_frontier() {
         expect(road, "ab", false, Some("c"), &[(handle, Status::Decided)]);
         let after = request(road);
         assert_eq!(Request::decode(&after).unwrap().ack, handle.number);
-        if std::env::var_os("ROAD1_KEEP_OUTCOMES").is_some() {
-            road.server.set_fault(Some(Fault::SkipOutcomeCollection));
-        }
         install(road, &after);
         assert_eq!(
             road.server.retained(),
             0,
             "acknowledged outcomes must be collected"
         );
-        drain(road, true);
+        drain(road);
     });
 }
 

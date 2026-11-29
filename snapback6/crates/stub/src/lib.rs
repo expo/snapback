@@ -14,6 +14,8 @@ pub enum Error {
     TooManyChanges,
     Exhausted,
     OtherWriterRefused(Refusal),
+    #[cfg(test)]
+    InterruptedTurn,
 }
 
 impl From<Invalid> for Error {
@@ -43,15 +45,33 @@ pub struct Server {
     acknowledged: u64,
     rows: BTreeMap<String, (u64, Option<Content>)>,
     evaluations: u64,
-    #[cfg(any(test, feature = "test-faults"))]
-    fault: Option<Fault>,
+    #[cfg(test)]
+    faults: Faults,
 }
 
-#[cfg(any(test, feature = "test-faults"))]
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Fault {
-    ReadFrontierBeforeDeciding,
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[allow(dead_code)]
+pub(crate) enum Faults {
+    #[default]
+    None,
+    DecideGap,
+    ExecuteTwice,
     SkipOutcomeCollection,
+    ForgetCollectedVerdict,
+    ReadFrontierBeforeDeciding,
+    SkipRetainedChain,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Turn {
+    Complete,
+    BeforeAcknowledgement,
+    AfterAcknowledgement,
+    AfterDecision,
+    AfterSnapshot,
+    BeforeExposure,
 }
 
 impl Server {
@@ -67,14 +87,22 @@ impl Server {
             acknowledged: 0,
             rows: BTreeMap::new(),
             evaluations: 0,
-            #[cfg(any(test, feature = "test-faults"))]
-            fault: None,
+            #[cfg(test)]
+            faults: Faults::default(),
         }
     }
 
-    #[cfg(any(test, feature = "test-faults"))]
-    pub fn set_fault(&mut self, fault: Option<Fault>) {
-        self.fault = fault;
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn with_faults(
+        incarnation: u64,
+        installation: Installation,
+        faults: Faults,
+    ) -> Self {
+        Self {
+            faults,
+            ..Self::new(incarnation, installation)
+        }
     }
 
     pub fn rows(&self) -> impl Iterator<Item = (&str, &Content)> {
@@ -107,6 +135,21 @@ impl Server {
     }
 
     pub fn respond(&mut self, bytes: &[u8]) -> Result<Vec<u8>, Error> {
+        #[cfg(test)]
+        return self.respond_at(bytes, Turn::Complete);
+        #[cfg(not(test))]
+        self.respond_at(bytes)
+    }
+
+    pub(crate) fn respond_at(
+        &mut self,
+        bytes: &[u8],
+        #[cfg(test)] turn: Turn,
+    ) -> Result<Vec<u8>, Error> {
+        #[cfg(test)]
+        if turn == Turn::BeforeAcknowledgement {
+            return Err(Error::InterruptedTurn);
+        }
         let request = Request::decode(bytes)?;
         if request.incarnation != self.incarnation || request.installation != self.installation {
             return Err(Error::WrongPeer);
@@ -117,6 +160,10 @@ impl Server {
 
         let reply = self.validate_run(&request.run)?;
         if reply != Reply::Sync {
+            #[cfg(test)]
+            if turn != Turn::Complete {
+                return Err(Error::InterruptedTurn);
+            }
             return Ok(self.response(&request, reply, self.frontier()).encode()?);
         }
         // Preflight the bounded response before changing the ledger. This counts
@@ -152,29 +199,58 @@ impl Server {
         }
         if ack > self.acknowledged {
             self.acknowledged = ack;
-            #[cfg(any(test, feature = "test-faults"))]
-            let collect = self.fault != Some(Fault::SkipOutcomeCollection);
-            #[cfg(not(any(test, feature = "test-faults")))]
-            let collect = true;
-            if collect {
-                self.outcomes.retain(|number, _| *number > ack);
-            }
+            self.collect_outcomes(ack);
         }
-        #[cfg(any(test, feature = "test-faults"))]
+        #[cfg(test)]
+        if turn == Turn::AfterAcknowledgement {
+            return Err(Error::InterruptedTurn);
+        }
+        #[cfg(test)]
         let prior = self.frontier();
         for item in &request.run {
             if item.number > self.frontier() {
                 self.decide(item);
+            } else {
+                #[cfg(test)]
+                if self.faults == Faults::ExecuteTwice
+                    && let Ok(edit) = item.edit()
+                    && edit.validate_title().is_ok()
+                    && self.execute(edit, self.cut + 1).is_ok()
+                {
+                    self.cut += 1;
+                }
             }
         }
         let frontier = self.frontier();
-        #[cfg(any(test, feature = "test-faults"))]
-        let frontier = if self.fault == Some(Fault::ReadFrontierBeforeDeciding) {
+        #[cfg(test)]
+        let frontier = if self.faults == Faults::ReadFrontierBeforeDeciding {
             prior
         } else {
             frontier
         };
-        Ok(self.response(&request, reply, frontier).encode()?)
+        #[cfg(test)]
+        if turn == Turn::AfterDecision {
+            return Err(Error::InterruptedTurn);
+        }
+        let snapshot = self.response(&request, reply, frontier);
+        #[cfg(test)]
+        if turn == Turn::AfterSnapshot {
+            return Err(Error::InterruptedTurn);
+        }
+        let packet = snapshot.encode()?;
+        #[cfg(test)]
+        if turn == Turn::BeforeExposure {
+            return Err(Error::InterruptedTurn);
+        }
+        Ok(packet)
+    }
+
+    fn collect_outcomes(&mut self, ack: u64) {
+        #[cfg(test)]
+        if self.faults == Faults::SkipOutcomeCollection {
+            return;
+        }
+        self.outcomes.retain(|number, _| *number > ack);
     }
 
     fn frontier(&self) -> u64 {
@@ -198,6 +274,10 @@ impl Server {
             return Err(Error::InvalidPacket);
         }
         if first.number - 1 > self.frontier() {
+            #[cfg(test)]
+            if self.faults == Faults::DecideGap {
+                return Ok(Reply::Sync);
+            }
             return Ok(Reply::Gap);
         }
         let mut previous = first.number - 1;
@@ -206,19 +286,27 @@ impl Server {
             if previous.checked_add(1) != Some(item.number) {
                 return Ok(Reply::Gap);
             }
-            if !item.follows(chain) {
+            let check_chain = true;
+            #[cfg(test)]
+            let check_chain = check_chain
+                && !(self.faults == Faults::SkipRetainedChain && item.number <= self.acknowledged);
+            if check_chain && !item.follows(chain) {
                 return Ok(Reply::ChainMismatch);
             }
             if item.number <= self.frontier() {
                 let proof = &self.history[(item.number - 1) as usize];
-                if (proof.write_id, proof.digest, proof.chain)
-                    != (item.write_id, item.digest, item.chain)
+                if (proof.write_id, proof.digest) != (item.write_id, item.digest)
+                    || (check_chain && proof.chain != item.chain)
                 {
                     return Ok(Reply::ChainMismatch);
                 }
             }
             previous = item.number;
-            chain = item.chain;
+            chain = if check_chain {
+                item.chain
+            } else {
+                self.chain_at(item.number)
+            };
         }
         Ok(Reply::Sync)
     }
@@ -278,22 +366,22 @@ impl Server {
                 row: row.cloned(),
             }));
             // Run validation proves the requested prefix matches this history.
-            outcomes.extend(
-                request
-                    .run
-                    .iter()
-                    .take_while(|item| item.number <= self.acknowledged.min(frontier))
-                    .map(|item| {
-                        (
-                            item.number,
-                            self.history[(item.number - 1) as usize].verdict,
-                        )
-                    }),
-            );
+            let replayed = request
+                .run
+                .iter()
+                .take_while(|item| item.number <= self.acknowledged.min(frontier));
+            #[cfg(test)]
+            let replayed = replayed.filter(|_| self.faults != Faults::ForgetCollectedVerdict);
+            outcomes.extend(replayed.map(|item| {
+                (
+                    item.number,
+                    self.history[(item.number - 1) as usize].verdict,
+                )
+            }));
             outcomes.extend(
                 self.outcomes
                     .iter()
-                    .filter(|&(&n, _)| n > self.acknowledged && n <= frontier)
+                    .filter(|&(&n, _)| n <= frontier)
                     .map(|(&n, &outcome)| (n, outcome)),
             );
         }

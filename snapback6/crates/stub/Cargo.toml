@@ -6,6 +6,3 @@ publish = false
 
 [dependencies]
 snapback6-core = { path = "../core" }
-
-[features]
-test-faults = []

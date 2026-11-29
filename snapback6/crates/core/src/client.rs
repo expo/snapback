@@ -1,16 +1,34 @@
 use crate::{
-    Draft, Op, drafts,
+    Draft, drafts,
     journal::{self, Header},
     notes::{self, Note, SOURCE},
-    wire::{
-        self, Edit, Hash, Installation, Outcome, RUN_LIMIT, Reply, Request, Response, Submission,
-        WriteId,
-    },
+    wire::{self, Edit, Hash, Installation, RUN_LIMIT, Request, Submission, WriteId},
 };
 use exact_collection::Engine;
 use exact_collection_api::{Advance, ApplyReply, Batch, Delta, Durability, EdgeState, SourceState};
 use exact_store_api::{self as store, Operation, Store};
 use std::cell::Cell;
+
+#[path = "client/install.rs"]
+mod install;
+#[path = "client/recovery.rs"]
+mod recovery;
+use recovery::Recovery;
+pub use recovery::{Admission, Candidate};
+
+#[cfg(test)]
+#[path = "client/faults.rs"]
+mod faults;
+#[cfg(test)]
+pub(crate) use faults::Faults;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Op {
+    Add { title: String },
+    Replace { id: String, title: String },
+    Remove { id: String },
+    Append { id: String, text: String },
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Handle {
@@ -49,6 +67,7 @@ pub enum Error {
     Exhausted,
     WindowLimit,
     MissingDraft,
+    AwaitingCertification,
 }
 
 impl From<wire::Invalid> for Error {
@@ -77,6 +96,11 @@ pub struct Client<S> {
     pending: Vec<Edit>,
     grant: u64,
     uncertain: Cell<bool>,
+    recovery: Option<Recovery>,
+    #[cfg(test)]
+    faults: Faults,
+    #[cfg(test)]
+    unreplayed: Vec<usize>,
 }
 
 impl<S: Store> Client<S> {
@@ -87,6 +111,16 @@ impl<S: Store> Client<S> {
         new_installation: Installation,
         incarnation: u64,
         grant: u64,
+    ) -> Result<Self, Error> {
+        Self::open_inner(store, new_installation, incarnation, grant, None)
+    }
+
+    fn open_inner(
+        store: S,
+        new_installation: Installation,
+        incarnation: u64,
+        grant: u64,
+        candidate: Option<Candidate>,
     ) -> Result<Self, Error> {
         let engine =
             Engine::new_with_local_collections(&notes::SCHEMA, store).map_err(Error::Descriptor)?;
@@ -123,6 +157,12 @@ impl<S: Store> Client<S> {
             pending: log.iter().map(Submission::edit).collect::<Result<_, _>>()?,
             grant,
             uncertain: Cell::new(false),
+            recovery: candidate
+                .map(|candidate| Recovery::inspect(candidate, header.installation, &log)),
+            #[cfg(test)]
+            faults: Faults::default(),
+            #[cfg(test)]
+            unreplayed: vec![],
         };
         if fresh {
             client.apply(
@@ -148,7 +188,7 @@ impl<S: Store> Client<S> {
     }
 
     pub fn type_draft(&mut self, note: &str, text: &str) -> Result<(), Error> {
-        self.check_authority()?;
+        self.check_writable()?;
         wire::validate_id(note)?;
         if text.len() > wire::APPEND_LIMIT {
             return Err(Error::InvalidWire);
@@ -173,13 +213,22 @@ impl<S: Store> Client<S> {
     }
 
     pub fn save(&mut self, note: &str) -> Result<Handle, Error> {
+        self.save_inner(note, None)
+    }
+
+    pub fn save_with_write_id(&mut self, note: &str, id: WriteId) -> Result<Handle, Error> {
+        self.save_inner(note, Some(id))
+    }
+
+    fn save_inner(&mut self, note: &str, id: Option<WriteId>) -> Result<Handle, Error> {
+        self.check_writable()?;
         let draft = self.draft(note)?.ok_or(Error::MissingDraft)?;
         self.submit_inner(
             Op::Append {
                 id: draft.note,
                 text: draft.text,
             },
-            None,
+            id,
             &[drafts::remove(note)],
         )
     }
@@ -205,7 +254,7 @@ impl<S: Store> Client<S> {
         id: Option<WriteId>,
         local: &[Delta],
     ) -> Result<Handle, Error> {
-        self.check_authority()?;
+        self.check_writable()?;
         if self.pending.len() == RUN_LIMIT {
             return Err(Error::IntentLimit);
         }
@@ -231,131 +280,54 @@ impl<S: Store> Client<S> {
         let mut encoded = Vec::new();
         item.encode(&mut encoded)?;
         // Only expose the new handle and projection after the strict commit returns.
-        self.apply(
-            self.certified_header(),
-            Durability::Strict,
-            vec![],
-            vec![Operation::Put(journal::intent_name(item.number), encoded)],
-            local,
-        )?;
+        let admission = self.admit(item.number, encoded, local);
+        #[cfg(test)]
+        if self.faults == Faults::SavedBeforeReturn && admission.is_err() {
+            return Ok(handle);
+        }
+        admission?;
         self.pending.push(edit);
         self.tail = (item.number, item.chain);
         Ok(handle)
     }
 
+    fn admit(&mut self, number: u64, encoded: Vec<u8>, local: &[Delta]) -> Result<(), Error> {
+        let records = vec![Operation::Put(journal::intent_name(number), encoded)];
+        #[cfg(test)]
+        if self.faults == Faults::SplitSave && !local.is_empty() {
+            self.apply(
+                self.certified_header(),
+                Durability::Strict,
+                vec![],
+                records,
+                &[],
+            )?;
+            let result = self.engine.apply_local(local).map_err(Error::from);
+            return self.observe(result);
+        }
+        self.apply(
+            self.certified_header(),
+            Durability::Strict,
+            vec![],
+            records,
+            local,
+        )
+    }
+
     pub fn request(&self) -> Result<Vec<u8>, Error> {
-        self.check_authority()?;
+        self.check_writable()?;
+        let run = self.load_intents()?;
+        let ack = self.header.certified;
+        #[cfg(test)]
+        let (ack, run) = self.request_parts(ack, run)?;
         Ok(Request {
             incarnation: self.header.incarnation,
             installation: self.header.installation,
             base: self.header.cut,
-            ack: self.header.certified,
-            run: self.load_intents()?,
+            ack,
+            run,
         }
         .encode()?)
-    }
-
-    pub fn install(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        self.check_authority()?;
-        let response = Response::decode(bytes)?;
-        if response.incarnation != self.header.incarnation
-            || response.installation != self.header.installation
-        {
-            return Err(Error::WrongPeer);
-        }
-        if response.cut < self.header.cut {
-            return Ok(());
-        }
-        if response.reply == Reply::ChainMismatch {
-            return Err(Error::ChainMismatch);
-        }
-        let log = self.load_intents()?;
-        // The rows and retirements must agree with the local chain at the stated frontier.
-        let Some(retiring) = response
-            .decided_through
-            .checked_sub(self.header.decided)
-            .and_then(|n| usize::try_from(n).ok())
-            .filter(|&n| n <= log.len())
-        else {
-            return Err(Error::ChainMismatch);
-        };
-        let chain = if retiring == 0 {
-            self.header.chain
-        } else {
-            log[retiring - 1].chain
-        };
-        if response.chain != chain {
-            return Err(Error::ChainMismatch);
-        }
-        if response.reply == Reply::Gap {
-            return Err(Error::Gap);
-        }
-        if response.base > self.header.cut {
-            return Err(Error::InvalidResponse);
-        }
-        if response.cut == self.header.cut {
-            return if retiring == 0 {
-                Ok(())
-            } else {
-                Err(Error::InvalidResponse)
-            };
-        }
-
-        let mut records = Vec::new();
-        let mut strict = false;
-        let mut outcomes = response.outcomes.into_iter().peekable();
-        for item in &log[..retiring] {
-            let edit = item.edit()?;
-            while outcomes
-                .peek()
-                .is_some_and(|(number, _)| *number < item.number)
-            {
-                outcomes.next();
-            }
-            let Some((number, outcome)) = outcomes.next() else {
-                return Err(Error::InvalidResponse);
-            };
-            if number != item.number {
-                return Err(Error::InvalidResponse);
-            }
-            if outcome == (Outcome::Accepted { wrote: true })
-                && response
-                    .images
-                    .binary_search_by(|image| image.id.as_str().cmp(edit.id()))
-                    .is_err()
-            {
-                return Err(Error::InvalidResponse);
-            }
-            records.push(Operation::Delete(journal::intent_name(item.number)));
-            if let Outcome::Refused(reason) = outcome {
-                strict = true;
-                records.push(Operation::Put(
-                    journal::refusal_name(item.number),
-                    vec![reason as u8],
-                ));
-            }
-        }
-        let next = Header {
-            cut: response.cut,
-            decided: response.decided_through,
-            chain,
-            certified: if strict {
-                response.decided_through
-            } else {
-                self.header.certified
-            },
-            ..self.header
-        };
-        let durability = if strict {
-            Durability::Strict
-        } else {
-            Durability::Relaxed
-        };
-        let deltas = response.images.into_iter().map(notes::delta).collect();
-        // A refusal must survive loss of a relaxed suffix once the app can see it.
-        self.apply(next, durability, deltas, records, &[])?;
-        self.pending.drain(..retiring);
-        Ok(())
     }
 
     /// Reconstruct a handle by its number within the reopened installation.
@@ -368,6 +340,9 @@ impl<S: Store> Client<S> {
 
     pub fn poll(&self, handle: Handle) -> Result<Status, Error> {
         self.check_authority()?;
+        if self.hides_candidate(handle) {
+            return Ok(Status::Unknown);
+        }
         if handle.installation != self.header.installation
             || handle.number == 0
             || handle.number > self.tail.0
@@ -398,16 +373,26 @@ impl<S: Store> Client<S> {
             .open_for(self.grant, notes::demand())
             .map_err(Error::from);
         let receipt = self.observe(receipt)?;
+        let pending = &self.pending;
+        #[cfg(test)]
+        let projection = self.faulty_projection();
+        #[cfg(test)]
+        let pending = match &projection {
+            Ok(Some(edits)) => edits,
+            _ => pending,
+        };
         let result = if receipt.high.state == EdgeState::End {
             self.engine
                 .current(receipt.lease)
                 .map_err(Error::from)
-                .and_then(|view| notes::project(view.rows().map(|row| &row.row), &self.pending))
+                .and_then(|view| notes::project(view.rows().map(|row| &row.row), pending))
         } else {
             Err(Error::WindowLimit)
         };
         self.engine.close(receipt.lease)?;
-        result
+        #[cfg(test)]
+        projection?;
+        self.observe(result)
     }
 
     fn load_intents(&self) -> Result<Vec<Submission>, Error> {
