@@ -41,6 +41,8 @@ mod dev_clock_store;
 mod lifecycle;
 mod thread_priority;
 mod verbs;
+mod schema_export;
+mod sim_cli;
 mod port_flag;
 mod timeline_cost;
 mod column_cost;
@@ -151,6 +153,8 @@ fn main() -> ExitCode {
         "doctor" => verbs::doctor(&options),
         "witness" => verbs::witness::run(&args[1..]),
         "device" => verbs::device(&options),
+        "schema" => schema_export::command(&options),
+        "sim" => sim_cli::command(&options),
         "guide" => {
             if options.flags.contains_key("list") { println!("{}", guide::listing()); return ExitCode::SUCCESS; }
             // The longest leading words that name a card; with --find or
