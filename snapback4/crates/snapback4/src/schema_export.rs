@@ -116,13 +116,17 @@ pub(crate) fn export_snapback(bound: &Bound) -> Json {
 }
 
 pub(crate) fn export_exact(project: &Project, bound: &Bound) -> Json {
-    let public = bound.schema.public_projection();
-    let compat = snapback4_core::device_protocol::compatibility(&public);
     let raw_name = project
         .root
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("snapback");
+    export_exact_from_bound(raw_name, bound)
+}
+
+pub(crate) fn export_exact_from_bound(raw_name: &str, bound: &Bound) -> Json {
+    let public = bound.schema.public_projection();
+    let compat = snapback4_core::device_protocol::compatibility(&public);
     let schema_name = sanitize_schema_name(raw_name);
 
     let mut shapes = Map::new();

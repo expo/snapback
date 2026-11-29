@@ -242,3 +242,147 @@ fn sim_runs_frozen_clock_mutations_revocation_crash_and_snapshot_restore() {
     let status = child.wait().unwrap();
     assert!(status.success());
 }
+
+#[test]
+fn init_and_new_exact_scaffold_valid_project_and_sim_runs_cleanly() {
+    let base = std::env::temp_dir().join(format!(
+        "snapback4-init-exact-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let init_dir = base.join("my-todos");
+    let new_dir = base.join("new-todos");
+
+    // 1. `snapback4 init <dir> --exact --no-install`
+    let init_out = Command::new(bin())
+        .args(["init", init_dir.to_str().unwrap(), "--exact", "--no-install"])
+        .output()
+        .expect("run snapback4 init --exact");
+    assert!(
+        init_out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&init_out.stdout),
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+
+    for rel in [
+        "snapback/schema.q",
+        "snapback/generated/schema.exact.json",
+        "snapback/generated/package.json",
+        "app.json",
+        "package.json",
+        "app.contract",
+        "app.test.contract",
+        "README.md",
+        ".gitignore",
+    ] {
+        assert!(
+            init_dir.join(rel).is_file(),
+            "expected scaffolded file {}",
+            rel
+        );
+    }
+
+    // 2. Verify generated Exact3 schema descriptor is valid and matches starter schema.
+    let schema_text = std::fs::read_to_string(init_dir.join("snapback/generated/schema.exact.json"))
+        .expect("read schema.exact.json");
+    let schema_json: Json = serde_json::from_str(&schema_text).expect("valid schema.exact.json");
+    assert_eq!(schema_json["kind"], "schema");
+    assert_eq!(schema_json["name"], "my-todos");
+    assert_eq!(
+        schema_json["compatibility"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
+    assert_eq!(schema_json["shapes"]["Todos"]["title"], "string");
+    assert_eq!(schema_json["shapes"]["Todos"]["done"], "bool");
+    assert_eq!(schema_json["shapes"]["Todos"]["pending"], "option<bool>");
+    assert!(schema_json["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["name"] == "list"));
+    assert!(schema_json["mutations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["name"] == "add"));
+
+    // 3. Verify package.json and app.json wiring.
+    let pkg: Json = serde_json::from_str(
+        &std::fs::read_to_string(init_dir.join("package.json")).expect("read package.json"),
+    )
+    .expect("valid package.json");
+    assert!(pkg["dependencies"]["snapback4-exact"].is_string());
+    assert!(pkg["scripts"]["schema"]
+        .as_str()
+        .unwrap()
+        .contains("--format exact"));
+    assert!(pkg["scripts"]["verify"]
+        .as_str()
+        .unwrap()
+        .contains("exact verify"));
+
+    let app_json: Json = serde_json::from_str(
+        &std::fs::read_to_string(init_dir.join("app.json")).expect("read app.json"),
+    )
+    .expect("valid app.json");
+    assert_eq!(app_json["id"], "dev.snapback.my-todos");
+
+    let contract_src =
+        std::fs::read_to_string(init_dir.join("app.contract")).expect("read app.contract");
+    assert!(contract_src.contains("./snapback/generated/schema.exact.json"));
+    assert!(contract_src.contains(".slice(0, 50)"));
+
+    // 4. Verify `snapback4 sim <tmp>` responds to provenance + reset cleanly.
+    let mut sim = Command::new(bin())
+        .args([
+            "sim",
+            init_dir.to_str().unwrap(),
+            "--clock",
+            "1700000000000",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn snapback4 sim on scaffolded project");
+    let mut stdin = sim.stdin.take().unwrap();
+    let mut stdout = BufReader::new(sim.stdout.take().unwrap());
+
+    let mut rpc = |req: Json| -> Json {
+        writeln!(stdin, "{}", req).unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        let n = stdout.read_line(&mut line).unwrap();
+        assert!(n > 0, "sim closed stdout unexpectedly");
+        serde_json::from_str(line.trim()).expect("valid reply json")
+    };
+
+    let prov = rpc(json!({ "op": "provenance" }));
+    assert_eq!(prov["kind"], "provenance");
+    assert_eq!(prov["provenance"]["name"], "snapback4-sim");
+    assert_eq!(prov["provenance"]["frozen_clock"], true);
+
+    let reset = rpc(json!({ "op": "reset", "seed": 1, "clock_ms": 1700000000000u64 }));
+    assert_eq!(reset["kind"], "ok", "{reset}");
+
+    drop(stdin);
+    let sim_status = sim.wait().unwrap();
+    assert!(sim_status.success());
+
+    // 5. `snapback4 new <dir> --exact --no-install` also succeeds and writes the starter.
+    let new_out = Command::new(bin())
+        .args(["new", new_dir.to_str().unwrap(), "--exact", "--no-install"])
+        .output()
+        .expect("run snapback4 new --exact");
+    assert!(
+        new_out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&new_out.stdout),
+        String::from_utf8_lossy(&new_out.stderr)
+    );
+    assert!(new_dir.join("snapback/generated/schema.exact.json").is_file());
+    assert!(new_dir.join("app.contract").is_file());
+
+    let _ = std::fs::remove_dir_all(&base);
+}

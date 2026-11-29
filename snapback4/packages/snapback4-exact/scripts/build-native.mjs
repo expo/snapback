@@ -50,6 +50,19 @@ function sha256Hex(filePath) {
   return hash.digest("hex");
 }
 
+function cargoEnvForTarget(target) {
+  const env = { ...process.env };
+  if (target.includes("apple-ios")) {
+    if (!env.IPHONEOS_DEPLOYMENT_TARGET) {
+      env.IPHONEOS_DEPLOYMENT_TARGET = "16.4";
+    }
+    // Let rustc/cc pick each target's SDK (host build scripts need macOS SDK;
+    // target crates need iPhoneOS / iPhoneSimulator SDK).
+    delete env.SDKROOT;
+  }
+  return env;
+}
+
 const explicitTarget = flagValue("--target");
 const targetTriple = explicitTarget ?? hostTargetTriple();
 const urlBase = flagValue("--url-base");
@@ -65,7 +78,10 @@ const cargoArgs = [
   ...(explicitTarget ? ["--target", explicitTarget] : []),
 ];
 
-execFileSync("cargo", cargoArgs, { stdio: emitJson ? "pipe" : "inherit" });
+execFileSync("cargo", cargoArgs, {
+  stdio: emitJson ? "pipe" : "inherit",
+  env: cargoEnvForTarget(targetTriple),
+});
 
 const libName = libraryFilename(targetTriple);
 const builtPath = explicitTarget
@@ -80,6 +96,15 @@ const prebuiltDir = join(pkgRoot, "native", "prebuilt", targetTriple);
 mkdirSync(prebuiltDir, { recursive: true });
 const stagedPath = join(prebuiltDir, libName);
 copyFileSync(builtPath, stagedPath);
+
+if (process.platform === "darwin" && targetTriple.includes("apple-")) {
+  execFileSync("install_name_tool", ["-id", `@rpath/${libName}`, stagedPath], {
+    stdio: "pipe",
+  });
+  execFileSync("codesign", ["--force", "--sign", "-", stagedPath], {
+    stdio: "pipe",
+  });
+}
 
 const sha256 = sha256Hex(stagedPath);
 const bytes = statSync(stagedPath).size;

@@ -13,7 +13,9 @@ conflicting value refuses before any file is written.
   --web --online   Vite + React without a device: server reads and journaled
                    writes; the new schema has no sync (your schema is kept)
   --expo           an Expo todos app
-  --template chat  with --web or --expo: the full reference chat app
+  --exact          an Exact3 Contract app (app.contract, app.json,
+                   snapback/generated/schema.exact.json)
+  --template chat  with --web, --expo or --exact: the full reference chat app
   --port N         the backend port: the client's URL, the README's
                    `snapback4 dev --port N`, and with --web the page on N+1
                    (dev and preview), so one flag moves all of them
