@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) enum Form {
     O,
     OPlus,
+    O2,
     S,
     H,
 }
@@ -276,7 +277,7 @@ impl Ledger {
         self.owed.insert(action.id, decision);
     }
 
-    fn chain_at(&self, incarnation: u32, through: Number) -> u64 {
+    pub(crate) fn chain_at(&self, incarnation: u32, through: Number) -> u64 {
         self.numbers
             .range(..=through)
             .fold(root(incarnation), |chain, (_, id)| {

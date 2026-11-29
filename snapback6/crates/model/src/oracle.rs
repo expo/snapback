@@ -1,4 +1,4 @@
-use crate::data::{Action, Decision, Mutation, Number, Part, Rows, WriteId};
+use crate::data::{Action, Decision, Mutation, Number, Part, Rows, VersionId, WriteId};
 use crate::protocol::Form;
 use crate::server::Server;
 use std::collections::{BTreeMap, BTreeSet};
@@ -173,10 +173,21 @@ impl History {
     }
 }
 
-#[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct Observation {
     pub(crate) images: [ReadAt; 2],
+    pub(crate) versions: [VersionId; 2],
     pub(crate) refused: BTreeSet<WriteId>,
+}
+
+impl Default for Observation {
+    fn default() -> Self {
+        Self {
+            images: [0; 2],
+            versions: [1, 2],
+            refused: BTreeSet::new(),
+        }
+    }
 }
 
 pub(crate) fn replay(rows: &mut [Rows; 2], action: Action) {

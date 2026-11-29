@@ -130,7 +130,16 @@ impl Model for Probe {
                 events.retain(|event| {
                     matches!(
                         event,
-                        Offer(_) | DeliverSubmission(..) | LoseSubmission(..) | LoseReply(..)
+                        Offer(_)
+                            | DeliverSubmission(..)
+                            | LoseSubmission(..)
+                            | LoseReply(..)
+                            | OfferRun(_)
+                            | DeliverRun(_)
+                            | LoseRun(_)
+                            | DuplicateRun(_)
+                            | DeliverRunReply(..)
+                            | LoseRunReply(_)
                     )
                 });
                 if let Some(mutation) = self.next_save(self.world.disk().next_number) {
@@ -268,11 +277,11 @@ pub(crate) fn core(form: Form) {
     stream::forms(form);
 }
 
-fn own_order(form: Form) {
+pub(crate) fn own_order(form: Form) {
     for (alphabet, depth) in [(Alphabet::Pair, 10), (Alphabet::FanIn, 11)] {
         probe(form, alphabet, Defect::None, depth, 220_000);
     }
-    if form != Form::S {
+    if !matches!(form, Form::S | Form::O2) {
         probe(form, Alphabet::Pair, Defect::IgnoreDependencies, 8, 220_000);
     }
 }

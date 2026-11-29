@@ -20,7 +20,7 @@ struct Replica {
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum Packet {
-    Submit(usize, Submission),
+    Submit(usize, Vec<Submission>),
     Reply(usize, Reply),
     Sync(usize, Arc<Response>, ReadAt),
 }
@@ -70,9 +70,15 @@ impl Collision {
     }
 
     fn capture(&mut self, slot: usize) -> Packet {
-        let disk = self.replicas[slot].as_ref().unwrap().store.durable();
+        let replica = self.replicas[slot].as_ref().unwrap();
+        let disk = replica.store.durable();
         self.server
             .acknowledge_exact(disk.epoch, &disk.exact_acks(self.defect));
+        if self.form == Form::O2 {
+            let run = replica.store.current().run(PACKETS, self.defect);
+            self.submit_all(&run);
+        }
+        let disk = self.replicas[slot].as_ref().unwrap().store.durable();
         let response = self
             .server
             .sync(Scope::Both, disk.epoch, disk.ack(self.defect), false);
@@ -152,19 +158,42 @@ impl Collision {
         self.admissions += 1;
     }
 
-    fn submit(&mut self, index: usize) {
-        let Packet::Submit(slot, submission) = self.packets.remove(index) else {
-            unreachable!()
-        };
+    fn request(&self, disk: &Disk, number: u32) -> Vec<Submission> {
+        if self.form == Form::O2 {
+            disk.run(number as usize, self.defect)
+        } else {
+            vec![disk.packet(disk.intents[&number].action)]
+        }
+    }
+
+    fn submit_all(&mut self, submissions: &[Submission]) -> Vec<Reply> {
+        if self.form == Form::O2 {
+            return self
+                .server
+                .submit_run(submissions, self.defect, |server, decision| {
+                    self.history.record(server, Some(decision));
+                })
+                .replies;
+        }
         let head = self.server.head();
-        let reply = self.server.submit(submission, self.defect);
+        let reply = self.server.submit(submissions[0], self.defect);
         if self.server.head() != head {
             let Answer::Outcome(decision) = reply.answer else {
                 unreachable!()
             };
             self.history.record(&self.server, Some(decision));
         }
-        self.packets.push(Packet::Reply(slot, reply));
+        vec![reply]
+    }
+
+    fn submit(&mut self, index: usize) {
+        let Packet::Submit(slot, submissions) = self.packets.remove(index) else {
+            unreachable!()
+        };
+        let replies = self.submit_all(&submissions);
+        for reply in replies {
+            self.packets.push(Packet::Reply(slot, reply));
+        }
     }
 }
 
@@ -196,7 +225,11 @@ impl Model for Collision {
                     if self.exception && intent.action.id != REUSED {
                         continue;
                     }
-                    let packet = Packet::Submit(slot, disk.packet(intent.action));
+                    let request = self.request(disk, number);
+                    if request.is_empty() {
+                        continue;
+                    }
+                    let packet = Packet::Submit(slot, request);
                     if !self.packets.contains(&packet) {
                         events.push(Event::Offer(slot, number));
                     }
@@ -241,10 +274,8 @@ impl Model for Collision {
             Event::Admit(slot, part) => self.admit(slot, part),
             Event::Offer(slot, number) => {
                 let disk = self.replicas[slot].as_ref().unwrap().store.current();
-                self.packets.push(Packet::Submit(
-                    slot,
-                    disk.packet(disk.intents[&number].action),
-                ));
+                self.packets
+                    .push(Packet::Submit(slot, self.request(disk, number)));
             }
             Event::Submit(index) => self.submit(index),
             Event::Receive(index) => {

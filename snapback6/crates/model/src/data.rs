@@ -395,6 +395,9 @@ pub(crate) enum Defect {
     IgnoreDependencies,
     BlockEligible,
     LateMembership,
+    LaterRun,
+    RestoreReservation,
+    ApplyWrongJoinBase,
 }
 
 impl Defect {

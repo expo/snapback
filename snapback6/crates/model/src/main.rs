@@ -10,6 +10,7 @@ mod generation;
 mod host_reads;
 mod invariants;
 mod join;
+mod o2;
 mod one_cut;
 mod oracle;
 mod parallel;
@@ -28,6 +29,10 @@ mod world;
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.as_slice() == ["forms2-part1"] {
+        o2::part1();
+        return;
+    }
     if args.as_slice() == ["forms-s"] {
         forms::sets();
         return;

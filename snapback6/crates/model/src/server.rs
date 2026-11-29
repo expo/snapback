@@ -1,3 +1,4 @@
+use crate::client::{RowWrite, Segment};
 use crate::data::*;
 use crate::protocol::{Form, Ledger, Membership, Numbering, Token, submission_digest};
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,6 +37,20 @@ pub(crate) struct Reply {
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct RunReply {
+    pub(crate) cut: Cut,
+    pub(crate) proof: Arc<Membership>,
+    pub(crate) gap: bool,
+    pub(crate) replies: Vec<Reply>,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct JoinTail {
+    pub(crate) base: JoinReady,
+    pub(crate) writes: Vec<RowWrite>,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct Response {
     pub(crate) scope: Scope,
     pub(crate) cut: Cut,
@@ -43,6 +58,8 @@ pub(crate) struct Response {
     pub(crate) refusals: Vec<Decision>,
     pub(crate) membership: [Option<Arc<Membership>>; 2],
     pub(crate) joins: [Option<JoinReady>; 2],
+    pub(crate) tails: [Option<JoinTail>; 2],
+    pub(crate) segments: [Option<(JoinReady, Segment)>; 2],
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -81,6 +98,7 @@ pub(crate) struct Server {
     checkpoint_limit: usize,
     pub(crate) evaluations: BTreeMap<WriteId, u32>,
     exposed: Number,
+    join_history: Arc<Vec<(u32, [Rows; 2])>>,
 }
 
 impl Server {
@@ -105,6 +123,7 @@ impl Server {
             checkpoint_limit: 1,
             evaluations: BTreeMap::new(),
             exposed: 0,
+            join_history: Arc::default(),
         }
     }
 
@@ -190,6 +209,15 @@ impl Server {
     }
 
     fn checkpoint(&mut self) {
+        if self.form() == Some(Form::O2) {
+            let history = Arc::make_mut(&mut self.join_history);
+            if history
+                .last()
+                .is_none_or(|(head, _)| *head != self.live.head)
+            {
+                history.push((self.live.head, self.live.rows.clone()));
+            }
+        }
         let checkpoints = Arc::make_mut(&mut self.checkpoints);
         if checkpoints.len() == self.checkpoint_limit {
             checkpoints.remove(0);
@@ -273,6 +301,42 @@ impl Server {
         }
     }
 
+    // @ref LLP 3000.043#4-the-wire-a-response-says-what-it-includes — each member executes only at the next number.
+    pub(crate) fn submit_run(
+        &mut self,
+        run: &[Submission],
+        defect: Defect,
+        mut observed: impl FnMut(&Self, Decision),
+    ) -> RunReply {
+        debug_assert_eq!(self.form(), Some(Form::O2));
+        let gap = run.first().is_some_and(|s| {
+            s.incarnation == self.incarnation && s.action.number > self.decided() + 1
+        });
+        let mut replies = vec![];
+        if !gap {
+            for &submission in run {
+                let before = self.head();
+                let reply = self.submit(submission, defect);
+                if self.head() != before {
+                    let Answer::Outcome(decision) = reply.answer else {
+                        unreachable!("a new decision must have an outcome");
+                    };
+                    observed(self, decision);
+                }
+                replies.push(reply);
+                if !matches!(reply.answer, Answer::Outcome(_) | Answer::Decided) {
+                    break;
+                }
+            }
+        }
+        RunReply {
+            cut: self.cut(false),
+            proof: self.membership(Part::A).unwrap(),
+            gap,
+            replies,
+        }
+    }
+
     fn submit_form(&mut self, submission: Submission, defect: Defect) -> Reply {
         let number = submission.numbering.map_or(0, |wire| wire.number);
         let answer = self.answer_form(submission, defect);
@@ -297,7 +361,11 @@ impl Server {
             return Answer::Mismatch;
         }
         if let Some(matches) = ledger.matches(action.id, action.number, submission.digest) {
-            if !matches && defect != Defect::IgnoreSettlementDigest {
+            let same_chain = form != Form::O2
+                || submission.numbering.is_some_and(|wire| {
+                    wire.chain == ledger.chain_at(self.incarnation, wire.number)
+                });
+            if (!matches || !same_chain) && defect != Defect::IgnoreSettlementDigest {
                 return Answer::Mismatch;
             }
             return match ledger.retained(action.id) {
@@ -323,7 +391,7 @@ impl Server {
             Arc::make_mut(&mut self.live)
                 .uploads
                 .insert(action.id, part);
-            if form != Form::OPlus && !self.live.ready.contains(&action.id) {
+            if !matches!(form, Form::OPlus | Form::O2) && !self.live.ready.contains(&action.id) {
                 return Answer::Gap;
             }
         } else if defect == Defect::BlockEligible
@@ -425,6 +493,8 @@ impl Server {
                     .flatten()
             }),
             joins: [None; 2],
+            tails: [None, None],
+            segments: [None, None],
         }
     }
 
@@ -436,6 +506,54 @@ impl Server {
             {
                 response.joins[index] = Some(candidate);
                 response.membership[index] = self.membership(part);
+            }
+        }
+    }
+
+    // The base rows come from the server's own retained cuts. The wire delta
+    // carries only writes, so applying it to a different base can lose rows.
+    pub(crate) fn carry_join_tails(
+        &self,
+        response: &mut Response,
+        bases: [Option<JoinReady>; 2],
+        mut budget: usize,
+    ) {
+        for part in Part::BOTH {
+            let index = part.index();
+            let Some(base) = bases[index] else { continue };
+            let image = Image {
+                cut: response.cut,
+                rows: self.live.rows[index].clone(),
+            };
+            let old = (base.cut.incarnation == response.cut.incarnation
+                && base.cut.generation == response.cut.generation)
+                .then(|| {
+                    if base.cut.head == self.head() {
+                        return Some(&self.live.rows[index]);
+                    }
+                    self.join_history
+                        .iter()
+                        .find(|(head, _)| *head == base.cut.head)
+                        .map(|(_, rows)| &rows[index])
+                })
+                .flatten();
+            let mut segment = Segment::new(image, response.refusals.clone(), old);
+            segment.membership[index] = self.membership(part);
+            if old.is_some() && segment.writes.len() <= budget {
+                budget -= segment.writes.len();
+                response.tails[index] = Some(JoinTail {
+                    base,
+                    writes: segment.writes,
+                });
+                response.membership[index] = segment.membership[index].take();
+            } else if base.cut.incarnation != response.cut.incarnation
+                || base.cut.head < response.cut.head
+            {
+                // A large segment pins the whole target, then the replacement
+                // path stages its rows in bounded steps before publishing behind.
+                let mut pinned = Segment::new(segment.image, segment.refusals, None);
+                pinned.membership = segment.membership;
+                response.segments[index] = Some((base, pinned));
             }
         }
     }
@@ -469,6 +587,14 @@ impl Server {
         self.checkpoint();
         let live = Arc::make_mut(&mut self.live);
         live.rows[part.index()].counter += 1;
+        live.head += 1;
+    }
+
+    pub(crate) fn remote_message(&mut self, part: Part, id: WriteId, body: u8) {
+        self.checkpoint();
+        let live = Arc::make_mut(&mut self.live);
+        let rows = &mut live.rows[part.index()];
+        rows.count += i32::from(rows.messages.insert(id, body).is_none());
         live.head += 1;
     }
 
@@ -521,6 +647,7 @@ impl Server {
             };
         }
         self.live = previous;
+        self.join_history = Arc::default();
         if defect != Defect::RestoreWithoutIncarnation {
             self.incarnation += 1;
         }

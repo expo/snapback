@@ -454,18 +454,36 @@ impl World {
                 } else {
                     before.disk()
                 };
-                let staged_only =
-                    matches!(
-                        event,
-                        Event::Start(..)
-                            | Event::Step(..)
-                            | Event::Tail(..)
-                            | Event::StagePeer(..)
-                            | Event::StartPinned(..)
-                            | Event::Abandon(..)
-                            | Event::Reclaim(..)
-                    ) || matches!(event, Event::DeliverSync(..) | Event::DeliverHeld(..))
-                        && old.attempts[index].is_some();
+                let joined_in_response = before.arrived_response(event).is_some_and(|packet| {
+                    packet.response.tails[index].is_some()
+                        && old.behind()[index]
+                        && !disk.behind()[index]
+                });
+                if joined_in_response {
+                    let base =
+                        before.arrived_response(event).unwrap().request_bases[index].unwrap();
+                    let observation = before.observed.current();
+                    let at = before.history.at(observation.images[index]);
+                    if observation.versions[index] != base.version
+                        || (at.incarnation, at.head, at.decided)
+                            != (base.cut.incarnation, base.cut.head, base.cut.decided)
+                    {
+                        return Some("Invariant 6: attaching delta used a version or cut other than its stated base".into());
+                    }
+                }
+                let staged_only = matches!(
+                    event,
+                    Event::Start(..)
+                        | Event::Step(..)
+                        | Event::Tail(..)
+                        | Event::StagePeer(..)
+                        | Event::StartPinned(..)
+                        | Event::Abandon(..)
+                        | Event::Reclaim(..)
+                ) || before.arrived_response(event).is_some()
+                    && old.attempts[index].is_some()
+                    && !joined_in_response
+                    && old.behind()[index];
                 if staged_only
                     && (disk.current[index] != old.current[index]
                         || active.rows != old.active(part).rows

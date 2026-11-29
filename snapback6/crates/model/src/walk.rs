@@ -130,6 +130,12 @@ fn labels(event: Event) -> [Option<&'static str>; 2] {
         DeliverCompletion(..) => "deliver stream completion",
         ExpirePin(..) => "expire stream pin",
         FinishUpload(..) => "finish external upload",
+        OfferRun(_) => "offer run",
+        DeliverRun(_) => "deliver run",
+        LoseRun(_) => "lose run",
+        DuplicateRun(_) => "duplicate run",
+        DeliverRunReply(..) => "install run response",
+        LoseRunReply(_) => "lose run response",
         FinishMembership => "install membership separately",
     };
     let fault = match event.outcome() {

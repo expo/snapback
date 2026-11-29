@@ -1,9 +1,9 @@
 use crate::client::{Disk, JoinRule, RowWrite, Segment};
 use crate::data::*;
 use crate::oracle::{History, Observation, ReadAt};
-use crate::protocol::Form;
+use crate::protocol::{Form, Token};
 use crate::search::Model;
-use crate::server::{Answer, Reply, Response, Restore, Server, Submission};
+use crate::server::{Answer, JoinReady, Reply, Response, Restore, RunReply, Server, Submission};
 use crate::store::{Commit, Durability, Recovery, Store};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Display};
@@ -21,8 +21,27 @@ pub(crate) struct Pin {
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct Captured {
-    response: Response,
-    read: ReadAt,
+    pub(crate) response: Response,
+    pub(crate) read: ReadAt,
+    pub(crate) run_reply: Option<RunReply>,
+    pub(crate) request_bases: [Option<JoinReady>; 2],
+    pub(crate) peer_reads: [Option<ReadAt>; 2],
+    pub(crate) budget: usize,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct Request {
+    pub(crate) run: Vec<Submission>,
+    scope: Scope,
+    lag: bool,
+    epoch: u32,
+    ack: Number,
+    exact: BTreeSet<Token>,
+    ready: [Option<JoinReady>; 2],
+    bases: [Option<JoinReady>; 2],
+    peer_rows: [Option<Rows>; 2],
+    peer_reads: [Option<ReadAt>; 2],
+    budget: usize,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -46,6 +65,8 @@ pub(crate) struct World {
     pub(crate) pins: [Option<Arc<Pin>>; 2],
     pub(crate) submissions: Vec<Submission>,
     pub(crate) replies: Vec<Reply>,
+    pub(crate) runs: Vec<Request>,
+    pub(crate) run_replies: Vec<Arc<Captured>>,
     pub(crate) responses: Vec<Arc<Captured>>,
     pub(crate) held_sync: Option<Arc<Captured>>,
     pending_limit: usize,
@@ -71,6 +92,12 @@ pub(crate) struct World {
 pub(crate) enum Event {
     Act(Mutation, Commit),
     Offer(Submission),
+    OfferRun(usize),
+    DeliverRun(usize),
+    LoseRun(usize),
+    DuplicateRun(usize),
+    DeliverRunReply(usize, Commit),
+    LoseRunReply(usize),
     DeliverSubmission(usize, Number),
     DecideWithoutReply(usize, Number),
     LoseSubmission(usize, Number),
@@ -115,6 +142,7 @@ impl Event {
         match self {
             Self::Act(_, result)
             | Self::DeliverReply(_, _, result)
+            | Self::DeliverRunReply(_, result)
             | Self::DeliverSync(_, _, _, result)
             | Self::DeliverHeld(_, _, result)
             | Self::Start(_, result)
@@ -157,6 +185,9 @@ impl World {
         if form.shared() {
             world.store = Store::new(world.disk().clone().use_shared_cut());
         }
+        if form == Form::O2 && defect != Defect::RestoreReservation {
+            world = world.with_join_rule(JoinRule::AttachTail);
+        }
         world
     }
 
@@ -176,6 +207,8 @@ impl World {
             pins: [None, None],
             submissions: vec![],
             replies: vec![],
+            runs: vec![],
+            run_replies: vec![],
             responses: vec![],
             held_sync: None,
             pending_limit: Self::PENDING,
@@ -329,7 +362,7 @@ impl World {
         }
     }
 
-    fn apply_sync(&mut self, captured: Arc<Captured>, result: Commit) {
+    pub(crate) fn apply_sync(&mut self, captured: Arc<Captured>, result: Commit) {
         if self.disk().join.is_some() && self.defect != Defect::OutrunJoin {
             let cut = captured.response.cut;
             let order = (cut.incarnation, cut.head, cut.watermark);
@@ -360,6 +393,9 @@ impl World {
             return;
         }
         let mut disk = self.disk().clone();
+        if let Some(run_reply) = &captured.run_reply {
+            disk.hear_run(run_reply, self.defect);
+        }
         let installed = disk.install(&response, self.defect);
         if self.defect == Defect::LateMembership
             && result.written()
@@ -371,9 +407,25 @@ impl World {
             self.deferred_membership = Some(captured);
         }
         let observation = self.observe_install(installed, read, &response.refusals);
+        let mut pinned = vec![];
+        for part in Part::BOTH {
+            let index = part.index();
+            if let Some((base, segment)) = response.segments[index].take()
+                && disk.join_base(part) == Some(base)
+                && disk.attempts[index].is_none()
+            {
+                let version = disk.allocate(part, segment.image.cut, self.defect);
+                pinned.push((part, version, segment, read));
+            }
+        }
         if &disk != self.disk() {
-            let durability = self.refusal_durability(!response.refusals.is_empty());
+            let durability = if pinned.is_empty() {
+                self.refusal_durability(!response.refusals.is_empty())
+            } else {
+                Durability::Strict
+            };
             self.commit_observed(disk, observation, durability, result);
+            self.keep_allocated_pins(pinned, result);
         }
         if result.known() {
             self.app_refused
@@ -550,6 +602,14 @@ impl World {
             })
             .collect();
         self.commit(disk, Durability::Strict, result);
+        self.keep_allocated_pins(builds, result);
+    }
+
+    fn keep_allocated_pins(
+        &mut self,
+        builds: Vec<(Part, VersionId, Segment, ReadAt)>,
+        result: Commit,
+    ) {
         if result.written() {
             for (part, version, segment, read) in builds {
                 self.expose_allocation(part, version, result);
@@ -589,14 +649,13 @@ impl World {
         segment.membership = Part::BOTH.map(|part| self.server.membership(part));
         let mut disk = self.disk().clone();
         disk.start_tail(part, segment.image.cut);
-        let (durability, peer_writes) =
-            if disk.shared.is_some() && disk.join_rule != JoinRule::ServerDecides {
-                segment.companion = Some(self.server.truth()[part.other().index()].clone());
-                let writes = disk.reserve_join(part, &segment);
-                (Durability::Strict, writes)
-            } else {
-                (Durability::Relaxed, vec![])
-            };
+        let (durability, peer_writes) = if disk.shared.is_some() && disk.join_rule.reserves() {
+            segment.companion = Some(self.server.truth()[part.other().index()].clone());
+            let writes = disk.reserve_join(part, &segment);
+            (Durability::Strict, writes)
+        } else {
+            (Durability::Relaxed, vec![])
+        };
         let peer_version = disk.join.and_then(|join| join.peer_version);
         self.commit(disk, durability, result);
         if result.written() {
@@ -638,7 +697,7 @@ impl World {
         )?;
         let installed = Part::BOTH.map(|p| {
             p == part
-                || disk.join_rule != JoinRule::ServerDecides
+                || disk.join_rule.reserves()
                     && disk.shared.is_some_and(|shared| !shared.behind[p.index()])
         });
         let refusals: Vec<_> = segment
@@ -647,7 +706,8 @@ impl World {
             .copied()
             .filter(|decision| self.disk().same_submission(*decision, self.defect))
             .collect();
-        let observation = self.observe_install(installed, read, &refusals);
+        let mut observation = self.observe_install(installed, read, &refusals);
+        observation.versions[part.index()] = published;
         self.commit_observed(disk, observation, Durability::Strict, result);
         if result.written() {
             self.pins[part.index()] = None;
@@ -717,6 +777,8 @@ impl World {
             && !self.awaiting_certification
             && self.submissions.is_empty()
             && self.replies.is_empty()
+            && self.runs.is_empty()
+            && self.run_replies.is_empty()
             && self.responses.is_empty()
             && self.held_sync.is_none()
             && disk.attempts.iter().all(Option::is_none)
@@ -762,7 +824,142 @@ impl World {
         }
     }
 
+    pub(crate) fn arrived_response(&self, event: &Event) -> Option<&Captured> {
+        match *event {
+            Event::DeliverSync(index, ..) => Some(&self.responses[index]),
+            Event::DeliverRunReply(index, ..) => Some(&self.run_replies[index]),
+            Event::DeliverHeld(..) => self.held_sync.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn run_now(&mut self, run: &[Submission]) -> RunReply {
+        self.server
+            .submit_run(run, self.defect, |server, decision| {
+                self.history.record(server, Some(decision));
+            })
+    }
+
+    fn run_events(&self, events: &mut Vec<Event>) {
+        for index in 0..self.runs.len() {
+            if self.run_replies.len() < Self::IN_FLIGHT {
+                events.push(Event::DeliverRun(index));
+            }
+            events.push(Event::LoseRun(index));
+            if self.runs.len() < Self::IN_FLIGHT {
+                events.push(Event::DuplicateRun(index));
+            }
+        }
+        for (index, reply) in self.run_replies.iter().enumerate() {
+            if self.open && !self.awaiting_certification && self.disk().join.is_none() {
+                if !reply.response.refusals.is_empty()
+                    || reply.response.segments.iter().any(Option::is_some)
+                {
+                    events.extend(Commit::ALL.map(|result| Event::DeliverRunReply(index, result)));
+                } else {
+                    events.push(Event::DeliverRunReply(index, Commit::Known));
+                }
+            }
+            events.push(Event::LoseRunReply(index));
+        }
+        if self.open
+            && !self.awaiting_certification
+            && self.disk().has_epoch()
+            && self.runs.len() < Self::IN_FLIGHT
+        {
+            for limit in 1..=Self::PENDING {
+                let request = self.make_request(self.run_scope(), false, Disk::SYNC_KEYS, limit);
+                if request.run.len() == limit && !self.runs.contains(&request) {
+                    events.push(Event::OfferRun(limit));
+                }
+            }
+        }
+    }
+
+    fn run_scope(&self) -> Scope {
+        self.disk().attached_scope().unwrap_or(Scope::Both)
+    }
+
+    fn make_request(&self, scope: Scope, lag: bool, budget: usize, limit: usize) -> Request {
+        let durable = self.store.durable();
+        let run = if self.server.form() == Some(Form::O2) && self.disk().has_epoch() {
+            self.disk().run(limit, self.defect)
+        } else {
+            vec![]
+        };
+        Request {
+            run,
+            scope,
+            lag,
+            epoch: durable.epoch,
+            ack: durable.ack(self.defect),
+            exact: durable.exact_acks(self.defect),
+            ready: Part::BOTH.map(|part| durable.join_ready(part)),
+            bases: Part::BOTH.map(|part| durable.join_base(part)),
+            peer_rows: Part::BOTH.map(|part| {
+                (self.disk().join_rule == JoinRule::AttachTail
+                    && scope.parts().contains(&part)
+                    && !durable.behind()[part.index()])
+                .then(|| durable.active(part).rows.clone())
+            }),
+            peer_reads: Part::BOTH.map(|part| {
+                (self.disk().join_rule == JoinRule::AttachTail
+                    && scope.parts().contains(&part)
+                    && !durable.behind()[part.index()])
+                .then(|| self.observed.durable().images[part.index()])
+            }),
+            budget,
+        }
+    }
+
+    fn receive_request(&mut self, request: &Request) -> Captured {
+        let run_reply = (self.server.form() == Some(Form::O2)).then(|| self.run_now(&request.run));
+        self.expose_current_cut();
+        self.server.acknowledge_exact(request.epoch, &request.exact);
+        let mut response = self
+            .server
+            .sync(request.scope, request.epoch, request.ack, request.lag);
+        self.server.announce_joins(&mut response, request.ready);
+        if self.disk().join_rule == JoinRule::AttachTail {
+            let peer_keys: usize = Part::BOTH
+                .into_iter()
+                .filter_map(|p| {
+                    request.peer_rows[p.index()]
+                        .as_ref()
+                        .map(|base| base.changed_keys(&self.server.truth()[p.index()]))
+                })
+                .sum();
+            self.server.carry_join_tails(
+                &mut response,
+                request.bases,
+                request.budget.saturating_sub(peer_keys),
+            );
+        }
+        if self.restore == Restore::KeepExposed
+            && request.epoch == response.cut.incarnation
+            && request.ack <= self.history.at(self.history.last()).decided
+        {
+            self.history.acknowledged = self.history.acknowledged.max(request.ack);
+        }
+        Captured {
+            response,
+            read: self.history.last(),
+            run_reply,
+            request_bases: request.bases,
+            peer_reads: request.peer_reads,
+            budget: request.budget,
+        }
+    }
+
+    pub(crate) fn capture_sync(&mut self, scope: Scope, lag: bool, budget: usize) -> Captured {
+        let request = self.make_request(scope, lag, budget, Self::PENDING);
+        self.receive_request(&request)
+    }
+
     fn network_events(&self, events: &mut Vec<Event>) {
+        if self.server.form() == Some(Form::O2) {
+            self.run_events(events);
+        }
         for (index, packet) in self.submissions.iter().enumerate() {
             if self.replies.len() < Self::IN_FLIGHT {
                 events.push(Event::DeliverSubmission(index, packet.action.number));
@@ -796,7 +993,10 @@ impl World {
             return;
         }
         let disk = self.disk();
-        if disk.has_epoch() && self.submissions.len() < Self::IN_FLIGHT {
+        if self.server.form() != Some(Form::O2)
+            && disk.has_epoch()
+            && self.submissions.len() < Self::IN_FLIGHT
+        {
             for intent in disk.intents.values() {
                 if self.server.form().is_none() && intent.action.number <= disk.ack(self.defect) {
                     continue;
@@ -809,10 +1009,11 @@ impl World {
         }
         if self.responses.len() < Self::IN_FLIGHT {
             let attached = disk.attached_scope().or_else(|| {
-                Part::BOTH
-                    .into_iter()
-                    .any(|part| disk.join_ready(part).is_some())
-                    .then_some(Scope::Both)
+                (disk.join_rule == JoinRule::AttachTail
+                    || Part::BOTH
+                        .into_iter()
+                        .any(|part| disk.join_ready(part).is_some()))
+                .then_some(Scope::Both)
             });
             let scopes = if disk.shared.is_some() {
                 attached.as_slice()
@@ -949,16 +1150,14 @@ impl World {
         }
         let repair = self.scheduled_repair();
         if let Some(part) = repair
-            && disk.join_rule != JoinRule::ServerDecides
+            && disk.join_rule.reserves()
         {
             events.extend(Commit::ALL.map(|result| Event::Start(part, result)));
             return;
         }
         for part in Part::BOTH {
             let Some(attempt) = disk.attempts[part.index()] else {
-                if disk.join_rule != JoinRule::ServerDecides
-                    || !disk.behind()[part.index()]
-                    || repair == Some(part)
+                if disk.join_rule.reserves() || !disk.behind()[part.index()] || repair == Some(part)
                 {
                     events.extend(Commit::ALL.map(|result| Event::Start(part, result)));
                 }
@@ -972,14 +1171,14 @@ impl World {
                         Event::Step(part, attempt.version, attempt.cursor + 1, result)
                     }));
                 } else {
-                    if disk.shared.is_none() || disk.join_rule == JoinRule::ServerDecides {
+                    if disk.shared.is_none() || !disk.join_rule.reserves() {
                         events.extend(Commit::ALL.map(|result| {
                             Event::Publish(part, attempt.version, attempt.cut, result)
                         }));
                     }
                     if !attempt.tail
                         && attempt.cut.incarnation == self.server.incarnation
-                        && ((disk.shared.is_some() && disk.join_rule != JoinRule::ServerDecides)
+                        && ((disk.shared.is_some() && disk.join_rule.reserves())
                             || attempt.cut.head < self.server.head())
                     {
                         events.extend(Commit::ALL.map(|result| Event::Tail(part, result)));
@@ -1002,8 +1201,7 @@ impl Model for World {
         let client_work_available = self.open
             && !self.awaiting_certification
             && self.disk().join.is_none()
-            && (self.disk().join_rule == JoinRule::ServerDecides
-                || self.scheduled_repair().is_none());
+            && (!self.disk().join_rule.reserves() || self.scheduled_repair().is_none());
         if client_work_available {
             self.action_events(&mut events);
         }
@@ -1080,6 +1278,26 @@ impl Model for World {
         match *event {
             Event::Act(mutation, result) => self.apply_action(mutation, result),
             Event::Offer(packet) => self.submissions.push(packet),
+            Event::OfferRun(limit) => {
+                let request = self.make_request(self.run_scope(), false, Disk::SYNC_KEYS, limit);
+                self.runs.push(request);
+            }
+            Event::DeliverRun(index) => {
+                let request = self.runs.remove(index);
+                let reply = self.receive_request(&request);
+                self.run_replies.push(Arc::new(reply));
+            }
+            Event::LoseRun(index) => {
+                self.runs.remove(index);
+            }
+            Event::DuplicateRun(index) => self.runs.push(self.runs[index].clone()),
+            Event::DeliverRunReply(index, result) => {
+                let captured = self.run_replies.remove(index);
+                self.apply_sync(captured, result);
+            }
+            Event::LoseRunReply(index) => {
+                self.run_replies.remove(index);
+            }
             Event::DeliverSubmission(index, _) => self.deliver_submission(index, true),
             Event::DecideWithoutReply(index, _) => self.deliver_submission(index, false),
             Event::LoseSubmission(index, _) => {
@@ -1090,30 +1308,15 @@ impl Model for World {
                 self.replies.remove(index);
             }
             Event::SendSync(scope, lag) => {
-                self.expose_current_cut();
-                let durable = self.store.durable();
-                let ack = durable.ack(self.defect);
-                self.server
-                    .acknowledge_exact(durable.epoch, &durable.exact_acks(self.defect));
-                let ready = Part::BOTH.map(|part| durable.join_ready(part));
-                let mut response = self.server.sync(scope, durable.epoch, ack, lag);
-                self.server.announce_joins(&mut response, ready);
-                if self.restore == Restore::KeepExposed
-                    && durable.epoch == response.cut.incarnation
-                    && ack <= self.history.at(self.history.last()).decided
-                {
-                    self.history.acknowledged = self.history.acknowledged.max(ack);
-                }
-                self.responses.push(Arc::new(Captured {
-                    response,
-                    read: self.history.last(),
-                }));
+                let captured = self.capture_sync(scope, lag, Disk::SYNC_KEYS);
+                self.responses.push(Arc::new(captured));
             }
             Event::DeliverSync(index, _, _, result) => {
                 let captured = self.responses.remove(index);
                 self.apply_sync(captured, result);
             }
-            Event::DeliverHeld(_, _, result) => {
+            Event::DeliverHeld(scope, cut, result) => {
+                let _ = (scope, cut);
                 let captured = self.held_sync.take().unwrap();
                 self.apply_sync(captured, result);
             }
@@ -1241,6 +1444,14 @@ impl Display for Event {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Self::Act(mutation, _) => write!(f, "Admit {mutation:?} (strict)")?,
+            Self::OfferRun(limit) => write!(f, "Offer a submission prefix of length {limit}")?,
+            Self::DeliverRun(index) => write!(f, "Deliver submission run {}", index + 1)?,
+            Self::LoseRun(index) => write!(f, "Lose submission run {}", index + 1)?,
+            Self::DuplicateRun(index) => write!(f, "Duplicate submission run {}", index + 1)?,
+            Self::DeliverRunReply(index, _) => {
+                write!(f, "Install reply to submission run {}", index + 1)?
+            }
+            Self::LoseRunReply(index) => write!(f, "Lose reply to submission run {}", index + 1)?,
             Self::Offer(packet) => write!(
                 f,
                 "Offer #{} id={} at incarnation {}",
