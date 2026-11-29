@@ -74,6 +74,7 @@ pub(super) fn detail(code: &str) -> Option<&'static str> {
         "N_REQUIRE_REFUSED" => include_str!("why/N_REQUIRE_REFUSED.md"),
         "E_READ_THROUGH" => include_str!("why/E_READ_THROUGH.md"),
         "E_ADMISSION" | "E_ADMISSION_STORE" | "E_ADMISSION_TIMEOUT" => include_str!("why/E_ADMISSION.md"),
+        "E_ADMISSION_KEYS" => include_str!("why/E_ADMISSION_KEYS.md"),
         "E_ADOPT" => include_str!("why/E_ADOPT.md"),
         "E_CONFLICT" => include_str!("why/E_CONFLICT.md"),
         "E_CONSTRAINT" => include_str!("why/E_CONSTRAINT.md"),

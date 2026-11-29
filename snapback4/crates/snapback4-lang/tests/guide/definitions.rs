@@ -572,6 +572,7 @@ const DEFINITIONS: &[(&str, &str)] = &[
     ("E_WITNESS_STEP", "E_WITNESS_STEP means an application assertion failed, milestones arrived out of order, or steps overlapped."),
     ("E_WITNESS_TIMEOUT", "E_WITNESS_TIMEOUT means a step, child command or signal did not arrive within its timeout, 120 seconds by default per driver step."),
     ("E_ADMISSION_STORE", "`E_ADMISSION_STORE` means the backend changed or revalidation failed."),
+    ("E_ADMISSION_KEYS", "`E_ADMISSION_KEYS` means the list is invalid or the write cannot carry it."),
     ("E_ADMISSION_TIMEOUT", "`E_ADMISSION_TIMEOUT` means identity I/O exceeded 15 seconds."),
     ("E_ADMISSION", "A browser call that cannot synchronously keep its intent refuses `E_ADMISSION` with a site and rewrite: no new intent is accepted."),
     ("E_WRITE_ID", "The id must have the `mintId()` form: 26 uppercase Crockford base32 digits (0123456789ABCDEFGHJKMNPQRSTVWXYZ), with the first digit 0–7; malformed ids return local `failed` with `E_WRITE_ID`."),

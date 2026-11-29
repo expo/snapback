@@ -159,7 +159,7 @@ Recovered records stay bound to their original backend store identity; a
 replacement retires them without sending them to the new backend.
 
 The journal allows at most 32 records and 256 KiB of UTF-8 keys and values per
-device store, and 64 KiB per record. A browser call that cannot synchronously
+device store, and 64 KiB per intent. A browser call that cannot synchronously
 keep its intent refuses `E_ADMISSION` with a site and rewrite: no new intent
 is accepted. Its promise is already fulfilled with `failed`, and exposes
 `state`, `id` and `why` in the calling stack. Missing restored identity,
