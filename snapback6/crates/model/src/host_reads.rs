@@ -1,5 +1,6 @@
 use crate::client::Disk;
 use crate::data::{Defect, Mutation, Part, Rows, Scope, VersionId, WriteId};
+use crate::protocol::Form;
 use crate::runs::selected;
 use crate::search::{self, Model};
 use crate::server::Restore as Policy;
@@ -134,7 +135,11 @@ impl Model for ReadWorld {
             ReadEvent::Begin => {
                 let observation = self.core.observed.current();
                 let old = self.core.history.at(observation.images[A]).rows[A].clone();
-                let (projected, _) = self.core.history.view(observation, None);
+                let (projected, _) = if let Some(form) = self.core.server.form() {
+                    self.core.history.view_form(form, observation, None)
+                } else {
+                    self.core.history.view(observation, None)
+                };
                 self.expected = Some(Returned {
                     summary: Some((old.counter, old.count)),
                     messages: Some(old.messages),
@@ -192,10 +197,9 @@ impl fmt::Display for ReadEvent {
     }
 }
 
-fn with_one_confirmed_message() -> World {
+fn with_one_confirmed_message(mut core: World) -> World {
     use Commit::Known;
     use Event::*;
-    let mut core = World::new(Defect::None, Policy::KeepDecisions);
     selected(&mut core, "save the message", |e| {
         matches!(e, Act(Mutation::Send(Part::A, _), Known))
     });
@@ -217,7 +221,7 @@ fn with_one_confirmed_message() -> World {
 }
 
 pub(crate) fn reading() {
-    let core = with_one_confirmed_message();
+    let core = with_one_confirmed_message(World::new(Defect::None, Policy::KeepDecisions));
     search::check_clean(
         "host view pinned across lookups",
         ReadWorld::new(core.clone(), true),
@@ -236,6 +240,15 @@ pub(crate) fn reading() {
         reclaim_only,
         14,
         "Invariant 6: split read",
+    );
+}
+
+pub(crate) fn forms(form: Form) {
+    let core = with_one_confirmed_message(World::new_form(form, Defect::None));
+    search::check_clean(
+        &format!("{form:?} host view pinned across lookups"),
+        ReadWorld::new(core, true),
+        14,
     );
 }
 

@@ -1,4 +1,5 @@
 use crate::data::{Defect, Mutation, Part, Scope};
+use crate::protocol::Form;
 use crate::runs::selected;
 use crate::search::{self, Model};
 use crate::server::Restore as RestorePolicy;
@@ -7,6 +8,7 @@ use crate::world::{Certify, Event, World};
 
 const A: Scope = Scope::One(Part::A);
 type EventFilter = fn(&Event) -> bool;
+type RecoveryCase = (usize, usize, &'static str, EventFilter);
 
 const CASES: [(Defect, usize, &str); 4] = [
     (Defect::ThirdStale, 8, "Invariant 4"),
@@ -112,10 +114,10 @@ fn revalidation_across_reopen() {
     println!("Revalidation cursor and cached prefix agree after a cut and after a kill.");
 }
 
-fn weak_recovery() {
+fn weak_cases() -> [RecoveryCase; 3] {
     use Commit::{Known, UnknownAbsent, UnknownPresent};
     use Event::*;
-    let witnesses: [(usize, usize, &str, EventFilter); 3] = [
+    [
         (8, 3, "Invariant 1", |event| {
             matches!(
                 event,
@@ -149,8 +151,26 @@ fn weak_recovery() {
                     | PowerCut { .. }
             )
         }),
-    ];
-    for (depth, first_failure, invariant, allow) in witnesses {
+    ]
+}
+
+pub(crate) fn form_recovery(form: Form) {
+    for (depth, _, invariant, allow) in weak_cases() {
+        let world = World::new_form(form, Defect::None).with_recovery(Recovery::MayVanish);
+        let result = search::bounded_where(world, depth, 220_000, allow);
+        assert!(result.complete);
+        if let Some(failure) = result.search.failure {
+            panic!("{form:?} weak host {invariant}\n{failure}");
+        }
+        println!(
+            "{form:?} weak host {invariant}: depth {}, {} states",
+            result.search.depth, result.search.states
+        );
+    }
+}
+
+fn weak_recovery() {
+    for (depth, first_failure, invariant, allow) in weak_cases() {
         let initial = |defect| {
             World::new_partitioned(defect, RestorePolicy::KeepDecisions)
                 .with_recovery(Recovery::MayVanish)
@@ -180,7 +200,7 @@ fn weak_recovery() {
         selected(
             &mut world,
             "known admission failure",
-            |e| matches!(e, Act(_, outcome) if *outcome == failure),
+            |e| matches!(e, Event::Act(_, outcome) if *outcome == failure),
         );
         assert_eq!(world.disk(), &before);
         assert_eq!(world.app_not_saved.unwrap().1, failure);

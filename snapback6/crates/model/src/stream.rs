@@ -1,9 +1,58 @@
 use crate::data::{Defect, Part};
+use crate::protocol::Form;
 use crate::runs::selected;
 use crate::search;
 use crate::server::Restore as Policy;
 use crate::store::Commit;
 use crate::world::{Event, World};
+
+pub(crate) fn forms(form: Form) {
+    use Commit::Known;
+    use Event::*;
+    for (label, world, allow) in [
+        (
+            "delayed completion",
+            World::new_form(form, Defect::None).with_delayed_completion(),
+            (|event: &Event| {
+                matches!(
+                    event,
+                    Start(Part::A, Known)
+                        | Step(Part::A, _, _, Known)
+                        | Tail(Part::A, Known)
+                        | QueueCompletion(Part::A, _)
+                        | DeliverCompletion(Part::A, _)
+                        | Abandon(Part::A, _, Known)
+                        | Reclaim(Part::A, _, Known)
+                )
+            }) as fn(&Event) -> bool,
+        ),
+        (
+            "pin expiry",
+            World::new_form(form, Defect::None).with_expiring_pins(),
+            |event: &Event| {
+                matches!(
+                    event,
+                    Start(Part::A, Known)
+                        | Step(Part::A, _, _, Known)
+                        | Tail(Part::A, Known)
+                        | ExpirePin(Part::A, _)
+                        | Abandon(Part::A, _, Known)
+                        | Publish(Part::A, _, _, Known)
+                )
+            },
+        ),
+    ] {
+        let result = search::bounded_where(world, 12, 220_000, allow);
+        assert!(result.complete);
+        if let Some(failure) = result.search.failure {
+            panic!("{form:?} {label}\n{failure}");
+        }
+        println!(
+            "{form:?} {label}: depth {}, {} states",
+            result.search.depth, result.search.states
+        );
+    }
+}
 
 pub(crate) fn completion() {
     use Commit::Known;

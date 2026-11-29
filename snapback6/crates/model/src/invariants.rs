@@ -1,4 +1,5 @@
 use crate::data::*;
+use crate::protocol::{Form, Membership};
 use crate::search::Model;
 use crate::server::{Answer, Restore};
 use crate::store::Commit;
@@ -83,6 +84,7 @@ impl World {
         }
 
         if let Some((before, Event::DeliverSubmission(index, number))) = prior
+            && before.server.form().is_none()
             && before.submissions[*index].incarnation == before.server.incarnation
             && *number <= before.server.ack()
             && self.replies.last().unwrap().answer != Answer::Decided
@@ -96,6 +98,16 @@ impl World {
             return Some(format!(
                 "Invariant 3: write id {id} has {count} effects in surviving history"
             ));
+        }
+        if self.server.form().is_some() {
+            let mut ids = std::collections::BTreeSet::new();
+            if self
+                .history
+                .decisions_through(self.history.last())
+                .any(|d| !ids.insert(d.action.id))
+            {
+                return Some("Invariant 3: server decided a write id twice".into());
+            }
         }
         if self.restore == Restore::KeepExposed
             && let Some((_, Event::Restore | Event::RestoreOlder(_))) = prior
@@ -168,7 +180,13 @@ impl World {
             }
         }
         if self.open && !self.awaiting_certification {
-            let (expected, pending) = self.history.view(observed, disk.validation_cursor);
+            let form = disk.form();
+            let (expected, pending) = if let Some(form) = form {
+                self.history
+                    .view_form(form, observed, disk.validation_cursor)
+            } else {
+                self.history.view(observed, disk.validation_cursor)
+            };
             if !pending && visible != expected {
                 return Some(
                     "Invariant 5: view differs from the server images with no pending intents"
@@ -179,6 +197,18 @@ impl World {
                 return Some(format!(
                     "Invariant 4: history replay {expected:?} differs from cached view {visible:?}"
                 ));
+            }
+            if form == Some(Form::S) && read.mixed != (observed.images[0] != observed.images[1]) {
+                return Some("Mixed marker disagrees with the physical server captures".into());
+            }
+            let settled_scope = form == Some(Form::S) || !read.behind.contains(&true);
+            if form.is_some()
+                && settled_scope
+                && !pending
+                && !self.history.contains_rows(&visible)
+                && !read.mixed
+            {
+                return Some("Settled read: server never held these rows together".into());
             }
         }
 
@@ -263,9 +293,25 @@ impl World {
                 .intents
                 .get(&action.number)
                 .is_some_and(|intent| intent.action == action);
-            let needs_intent = cuts.iter().any(|cut| cut.decided < action.number);
-            let decided =
-                self.history.decision(action).is_some() && self.server.decided() >= action.number;
+            let (needs_intent, decided) = if let Some(form) = disk.form() {
+                let writes = action.mutation.writes();
+                let needs = observed.images.into_iter().enumerate().any(|(index, at)| {
+                    (form != Form::S || writes[index])
+                        && self.history.decision_at(action, at, form).is_none()
+                });
+                (
+                    needs,
+                    self.history
+                        .decision_at(action, self.history.last(), form)
+                        .is_some(),
+                )
+            } else {
+                (
+                    cuts.iter().any(|cut| cut.decided < action.number),
+                    self.history.decision(action).is_some()
+                        && self.server.decided() >= action.number,
+                )
+            };
             if !pending && (needs_intent || !decided) {
                 return Some(format!(
                     "Invariant 1: saved id {id} was lost before every partition covered its decision"
@@ -278,7 +324,12 @@ impl World {
                 return Some("Quiet network: the view differs from server truth".into());
             }
             for (&id, &action) in &self.history.saved {
-                let Some(decision) = self.history.decision(action) else {
+                let found = if let Some(form) = disk.form() {
+                    self.history.decision_at(action, self.history.last(), form)
+                } else {
+                    self.history.decision(action)
+                };
+                let Some(decision) = found else {
                     return Some(format!("Quiet network: saved id {id} has no decision"));
                 };
                 let effects = self.server.effects().get(&id).copied().unwrap_or_default();
@@ -306,6 +357,43 @@ impl World {
             }
         }
 
+        None
+    }
+
+    pub(crate) fn atomic_membership(&self) -> Option<String> {
+        let disk = self.disk();
+        let observed = self.observed.current();
+        for part in Part::BOTH {
+            let index = part.index();
+            let at = observed.images[index];
+            let decisions = self.history.decisions_through(at);
+            let matches = match disk.membership[index].as_deref() {
+                Some(Membership::Set(members)) => {
+                    let expected: std::collections::BTreeMap<_, _> = decisions
+                        .filter(|d| d.action.mutation.writes()[index])
+                        .map(|d| (d.action.id, d.digest))
+                        .collect();
+                    *members == expected
+                }
+                Some(Membership::Shared { exceptions, .. }) => {
+                    let all: std::collections::BTreeMap<_, _> =
+                        decisions.map(|d| (d.action.number, d.digest)).collect();
+                    let through = (1..).find(|n| !all.contains_key(n)).unwrap() - 1;
+                    let expected = all
+                        .range((through + 1)..)
+                        .map(|(&n, &hash)| (n, hash))
+                        .collect();
+                    disk.cut(part).decided == through && *exceptions == expected
+                }
+                None => true,
+            };
+            if !matches {
+                return Some(format!(
+                    "Set and image: {part:?} at cut {} has different membership from the server capture",
+                    self.history.at(at).head
+                ));
+            }
+        }
         None
     }
 

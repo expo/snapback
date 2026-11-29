@@ -1,3 +1,5 @@
+pub(crate) mod collision;
+
 use crate::data::{
     Action, Decision, Inputs, Mutation, Number, Outcome, Part, Rows, WriteId, digest, evaluate,
 };
@@ -877,11 +879,10 @@ impl fmt::Display for Event {
             Self::Boot { keep_original } => {
                 write!(f, "Open backup (original continues: {keep_original})")
             }
-            Self::Admit(slot, part) => write!(f, "Replica {slot} saves increment of {part:?}"),
-            Self::Offer(slot, number) => write!(
-                f,
-                "Replica {slot} sends #{number} with its chain and strict ACK"
-            ),
+            Self::Admit(slot, part) => write!(f, "Replica {slot} saves an action on {part:?}"),
+            Self::Offer(slot, number) => {
+                write!(f, "Replica {slot} offers its saved action {number}")
+            }
             Self::Submit(index) => write!(
                 f,
                 "Server receives submission at queue slot {index} and sends reply"

@@ -1,5 +1,6 @@
 use crate::data::*;
-use std::collections::BTreeMap;
+use crate::protocol::{Form, Ledger, Membership, Numbering, Token, submission_digest};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -14,6 +15,7 @@ pub(crate) struct Submission {
     pub(crate) incarnation: u32,
     pub(crate) action: Action,
     pub(crate) digest: u64,
+    pub(crate) numbering: Option<Numbering>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -39,6 +41,7 @@ pub(crate) struct Response {
     pub(crate) cut: Cut,
     pub(crate) images: [Option<Rows>; 2],
     pub(crate) refusals: Vec<Decision>,
+    pub(crate) membership: [Option<Arc<Membership>>; 2],
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -49,6 +52,9 @@ struct State {
     ack: Number,
     outcomes: BTreeMap<Number, Decision>,
     effects: BTreeMap<WriteId, u32>,
+    ledger: Option<Ledger>,
+    uploads: BTreeMap<WriteId, Part>,
+    ready: BTreeSet<WriteId>,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -76,11 +82,46 @@ impl Server {
                 ack: 0,
                 outcomes: BTreeMap::new(),
                 effects: BTreeMap::new(),
+                ledger: None,
+                uploads: BTreeMap::new(),
+                ready: BTreeSet::new(),
             }),
             checkpoints: Arc::default(),
             checkpoint_limit: 1,
             evaluations: BTreeMap::new(),
             exposed: 0,
+        }
+    }
+
+    pub(crate) fn with_form(mut self, form: Form) -> Self {
+        Arc::make_mut(&mut self.live).ledger = Some(Ledger::new(form));
+        self
+    }
+
+    pub(crate) fn form(&self) -> Option<Form> {
+        self.live.ledger.as_ref().map(|ledger| ledger.form)
+    }
+
+    pub(crate) fn decisions(&self) -> usize {
+        self.live
+            .ledger
+            .as_ref()
+            .map_or(self.decided() as usize, Ledger::count)
+    }
+
+    pub(crate) fn membership(&self, part: Part) -> Option<Arc<Membership>> {
+        self.live
+            .ledger
+            .as_ref()
+            .map(|ledger| Arc::new(ledger.image(self.incarnation, part)))
+    }
+
+    pub(crate) fn acknowledge_exact(&mut self, epoch: u32, exact: &BTreeSet<Token>) {
+        if epoch == self.incarnation
+            && !exact.is_empty()
+            && let Some(ledger) = &mut Arc::make_mut(&mut self.live).ledger
+        {
+            ledger.acknowledge(0, exact);
         }
     }
 
@@ -97,6 +138,9 @@ impl Server {
     }
 
     pub(crate) fn refusal_evidence(&self) -> Vec<Decision> {
+        if let Some(ledger) = &self.live.ledger {
+            return ledger.refused();
+        }
         self.live
             .outcomes
             .values()
@@ -110,7 +154,10 @@ impl Server {
     }
 
     pub(crate) fn retained(&self) -> usize {
-        self.live.outcomes.len()
+        self.live
+            .ledger
+            .as_ref()
+            .map_or(self.live.outcomes.len(), Ledger::retain_count)
     }
 
     pub(crate) fn retained_decision(&self, number: Number) -> Option<Decision> {
@@ -149,6 +196,9 @@ impl Server {
     }
 
     pub(crate) fn submit(&mut self, submission: Submission, defect: Defect) -> Reply {
+        if self.live.ledger.is_some() {
+            return self.submit_form(submission, defect);
+        }
         let action = submission.action;
         // @ref LLP 3000.043#4-the-wire-a-response-says-what-it-includes — a restored process must fence packets before evaluating them.
         let answer = if submission.incarnation != self.incarnation {
@@ -179,9 +229,7 @@ impl Server {
             } else {
                 let evaluation = evaluate(&live.rows, action);
                 *self.evaluations.entry(action.id).or_default() += 1;
-                if let Some(delta) = evaluation.delta {
-                    delta.apply(&mut live.rows[action.mutation.target().index()]);
-                }
+                evaluation.apply(&mut live.rows, action.mutation.target(), [true; 2]);
                 if evaluation.refused {
                     Outcome::Refused
                 } else {
@@ -210,11 +258,139 @@ impl Server {
         }
     }
 
+    fn submit_form(&mut self, submission: Submission, defect: Defect) -> Reply {
+        let number = submission.numbering.map_or(0, |wire| wire.number);
+        let answer = self.answer_form(submission, defect);
+        Reply {
+            incarnation: self.incarnation,
+            number,
+            answer,
+        }
+    }
+
+    fn answer_form(&mut self, submission: Submission, defect: Defect) -> Answer {
+        let action = submission.action;
+        let ledger = self.live.ledger.as_ref().unwrap();
+        let form = ledger.form;
+        if submission.incarnation != self.incarnation {
+            return Answer::Incarnation;
+        }
+        if submission.digest
+            != submission_digest(action, submission.numbering.and_then(|n| n.dependency))
+            || submission.numbering.map_or(0, |n| n.number) != action.number
+        {
+            return Answer::Mismatch;
+        }
+        if let Some(matches) = ledger.matches(action.id, action.number, submission.digest) {
+            if !matches && defect != Defect::IgnoreSettlementDigest {
+                return Answer::Mismatch;
+            }
+            return match ledger.retained(action.id) {
+                Some(decision)
+                    if decision.action.pinned.generation != self.generation
+                        && defect != Defect::HideGenerationMismatch =>
+                {
+                    Answer::GenerationMismatch(decision)
+                }
+                Some(decision) => Answer::Outcome(decision),
+                None => Answer::Decided,
+            };
+        }
+        if let Err(answer) = ledger.can_decide(
+            self.incarnation,
+            submission.numbering,
+            submission.digest,
+            defect == Defect::IgnoreDependencies,
+        ) {
+            return answer;
+        }
+        if let Mutation::Upload(part, _) = action.mutation {
+            Arc::make_mut(&mut self.live)
+                .uploads
+                .insert(action.id, part);
+            if form != Form::OPlus && !self.live.ready.contains(&action.id) {
+                return Answer::Gap;
+            }
+        } else if defect == Defect::BlockEligible
+            && self
+                .live
+                .uploads
+                .keys()
+                .any(|id| !self.live.ready.contains(id))
+        {
+            return Answer::Gap;
+        }
+        self.checkpoint();
+        let live = Arc::make_mut(&mut self.live);
+        let outcome = if action.pinned.generation != self.generation {
+            Outcome::Refused
+        } else {
+            *self.evaluations.entry(action.id).or_default() += 1;
+            let evaluated = evaluate(&live.rows, action);
+            evaluated.apply(&mut live.rows, action.mutation.target(), [true; 2]);
+            if evaluated.refused {
+                Outcome::Refused
+            } else {
+                Outcome::Accepted
+            }
+        };
+        if outcome == Outcome::Accepted {
+            *live.effects.entry(action.id).or_default() += 1;
+            if let Mutation::Upload(part, _) = action.mutation
+                && live.ready.contains(&action.id)
+            {
+                Self::ready_body(live, part, action.id);
+            }
+        }
+        live.head += 1;
+        let decision = Decision {
+            action,
+            digest: submission.digest,
+            outcome,
+            sequence: live.head,
+        };
+        let ledger = live.ledger.as_mut().unwrap();
+        ledger.decide(decision);
+        live.decided = ledger.through();
+        Answer::Outcome(decision)
+    }
+
+    fn ready_body(live: &mut State, part: Part, id: WriteId) -> bool {
+        if let Some(body) = live.rows[part.index()].messages.get_mut(&id)
+            && *body & ASSET_PENDING != 0
+        {
+            *body = (*body & !ASSET_PENDING) | ASSET_READY;
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn pending_uploads(&self) -> impl Iterator<Item = WriteId> + '_ {
+        self.live
+            .uploads
+            .keys()
+            .copied()
+            .filter(|id| !self.live.ready.contains(id))
+    }
+
+    pub(crate) fn finish_upload(&mut self, id: WriteId) {
+        let part = self.live.uploads[&id];
+        self.checkpoint();
+        let live = Arc::make_mut(&mut self.live);
+        live.ready.insert(id);
+        if Self::ready_body(live, part, id) {
+            live.head += 1;
+        }
+    }
+
     pub(crate) fn sync(&mut self, scope: Scope, epoch: u32, ack: Number, lag: bool) -> Response {
         if epoch == self.incarnation && ack > self.live.ack && ack <= self.live.decided {
             let live = Arc::make_mut(&mut self.live);
             live.ack = ack;
             live.outcomes.retain(|&number, _| number > ack);
+            if let Some(ledger) = &mut live.ledger {
+                ledger.acknowledge(ack, &BTreeSet::new());
+            }
         }
         let cut = self.cut(lag);
         let mut images = [None, None];
@@ -226,6 +402,13 @@ impl Server {
             cut,
             images,
             refusals: self.refusal_evidence(),
+            membership: Part::BOTH.map(|part| {
+                scope
+                    .parts()
+                    .contains(&part)
+                    .then(|| self.membership(part))
+                    .flatten()
+            }),
         }
     }
 
@@ -274,7 +457,13 @@ impl Server {
             (_, Defect::RestoreWithoutIncarnation) | (Restore::Literal, _) => true,
             (Restore::KeepExposed, Defect::ForgetExposure) => true,
             (Restore::KeepExposed, _) => previous.decided >= self.exposed,
-            (Restore::KeepDecisions, _) => previous.decided == self.live.decided,
+            (Restore::KeepDecisions, _) => {
+                if let (Some(before), Some(now)) = (&previous.ledger, &self.live.ledger) {
+                    before.count() == now.count()
+                } else {
+                    previous.decided == self.live.decided
+                }
+            }
         }
     }
 
@@ -289,6 +478,10 @@ impl Server {
             // The exposed prefix, its effects and its owed outcomes survive together.
             let state = Arc::make_mut(&mut previous);
             state.ack = self.live.ack;
+            if matches!((&state.ledger, &self.live.ledger), (Some(a), Some(b)) if a.count() == b.count())
+            {
+                state.ledger.clone_from(&self.live.ledger);
+            }
             state.outcomes = if defect == Defect::ForgetRestoredOutcomes {
                 BTreeMap::new()
             } else {

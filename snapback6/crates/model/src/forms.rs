@@ -1,5 +1,6 @@
 use crate::data::*;
-use crate::oracle::{History, Observation, ReadAt, ServerEvent, replay, replay_outcome};
+use crate::oracle::{History, Observation, ReadAt, ServerEvent, replay_outcome};
+use crate::protocol::Form;
 use crate::search::{Model, bounded};
 use crate::store::{Commit, Durability, Store};
 use std::collections::{BTreeMap, BTreeSet};
@@ -386,27 +387,12 @@ impl World {
     }
 
     fn actual_decision(&self, write: Write, at: ReadAt) -> Option<Decision> {
-        self.history
-            .decisions_through(at)
-            .find(|decision| Write::from_action(decision.action) == write)
+        self.history.decision_at(write.action(0), at, Form::S)
     }
 
     fn expected_view(&self) -> ([Rows; 2], bool) {
-        let cuts = self.observed.current().images;
-        let mut rows =
-            Part::BOTH.map(|part| self.history.at(cuts[part.index()]).rows[part.index()].clone());
-        let mut pending = false;
-        for &action in self.history.saved.values() {
-            let write = Write::from_action(action);
-            if self
-                .actual_decision(write, cuts[write.target().index()])
-                .is_none()
-            {
-                pending = true;
-                replay(&mut rows, action);
-            }
-        }
-        (rows, pending)
+        self.history
+            .view_form(Form::S, self.observed.current(), None)
     }
 
     fn own_order(&self) -> Option<String> {

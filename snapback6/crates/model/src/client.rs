@@ -1,7 +1,9 @@
 use crate::data::*;
-use crate::server::{Reply, Response, Server};
-use std::collections::BTreeMap;
+use crate::protocol::{Form, LocalLedger, Membership, Saved, Token};
+use crate::server::{Reply, Response, Server, Submission};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Unbounded};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct Intent {
@@ -64,6 +66,7 @@ pub(crate) struct Join {
 pub(crate) struct ReadView {
     pub(crate) rows: [Rows; 2],
     pub(crate) behind: [bool; 2],
+    pub(crate) mixed: bool,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -83,6 +86,8 @@ pub(crate) struct Disk {
     first_stale_head: Option<u32>,
     pub(crate) shared: Option<SharedCut>,
     pub(crate) join: Option<Join>,
+    pub(crate) membership: [Option<Arc<Membership>>; 2],
+    pub(crate) ledger: Option<Arc<LocalLedger>>,
 }
 
 impl Disk {
@@ -107,6 +112,8 @@ impl Disk {
             first_stale_head: None,
             shared: None,
             join: None,
+            membership: Part::BOTH.map(|part| server.membership(part)),
+            ledger: server.form().map(LocalLedger::new).map(Arc::new),
         };
         for part in Part::BOTH {
             let image = server.image(part);
@@ -176,6 +183,10 @@ impl Disk {
             } else {
                 self.behind()
             },
+            mixed: self.form() == Some(Form::S) && {
+                let [a, b] = Part::BOTH.map(|part| self.cut(part));
+                (a.incarnation, a.head) != (b.incarnation, b.head)
+            },
         }
     }
 
@@ -200,6 +211,7 @@ impl Disk {
             &self.intents,
             &self.refused,
             self.validation_cursor,
+            &self.membership,
         ))
     }
 
@@ -225,7 +237,94 @@ impl Disk {
         self.cut(Part::A).decided.min(self.cut(Part::B).decided)
     }
 
-    fn included(cut: Cut, intent: &Intent, defect: Defect) -> bool {
+    pub(crate) fn form(&self) -> Option<Form> {
+        self.ledger.as_ref().map(|ledger| ledger.form)
+    }
+
+    pub(crate) fn packet(&self, mut action: Action) -> Submission {
+        let (numbering, digest) = self
+            .ledger
+            .as_ref()
+            .map_or((None, digest(&action)), |ledger| {
+                let saved = ledger.saved[&action.number];
+                let numbering = saved.numbering.map(|mut wire| {
+                    wire.chain = ledger.chain_at(self.epoch, action.number).unwrap();
+                    wire
+                });
+                (numbering, saved.digest)
+            });
+        if self.form() == Some(Form::S) {
+            action.number = 0;
+        }
+        Submission {
+            incarnation: self.epoch,
+            action,
+            digest,
+            numbering,
+        }
+    }
+
+    pub(crate) fn exact_acks(&self, defect: Defect) -> BTreeSet<Token> {
+        let Some(ledger) = &self.ledger else {
+            return BTreeSet::new();
+        };
+        let mut tokens = BTreeSet::new();
+        for &saved in ledger.saved.values() {
+            let covered = match ledger.form {
+                Form::S => Part::BOTH.into_iter().all(|part| {
+                    !saved.action.mutation.writes()[part.index()]
+                        || self.cut(part).incarnation == self.epoch
+                            && self.covers(part, saved, defect)
+                }),
+                Form::H => {
+                    saved.action.number > self.ack(defect)
+                        && Part::BOTH.into_iter().any(|part| {
+                            !self.behind()[part.index()]
+                                && self.cut(part).incarnation == self.epoch
+                                && self.covers(part, saved, defect)
+                        })
+                }
+                _ => false,
+            };
+            if covered {
+                tokens.insert(Token {
+                    id: saved.action.id,
+                    digest: saved.digest,
+                });
+            }
+        }
+        tokens
+    }
+
+    pub(crate) fn same_submission(&self, decision: Decision, defect: Defect) -> bool {
+        let Some(ledger) = &self.ledger else {
+            return true;
+        };
+        self.local
+            .get(&decision.action.id)
+            .and_then(|key| ledger.saved.get(&key.number))
+            .is_some_and(|saved| {
+                saved.digest == decision.digest || defect == Defect::IgnoreSettlementDigest
+            })
+    }
+
+    pub(crate) fn covers(&self, part: Part, saved: Saved, defect: Defect) -> bool {
+        self.membership[part.index()]
+            .as_ref()
+            .is_some_and(|membership| {
+                membership.covers(
+                    saved,
+                    self.cut(part).decided,
+                    defect == Defect::IgnoreSettlementDigest,
+                )
+            })
+    }
+
+    fn included(&self, part: Part, intent: &Intent, defect: Defect) -> bool {
+        if let Some(ledger) = &self.ledger {
+            return self.covers(part, ledger.saved[&intent.action.number], defect);
+        }
+        let cut = self.cut(part);
         if defect == Defect::Watermark {
             intent
                 .receipt
@@ -235,25 +334,37 @@ impl Disk {
         }
     }
 
+    fn overlay_parts(&self, intent: &Intent, defect: Defect) -> [bool; 2] {
+        Part::BOTH.map(|part| {
+            intent.action.mutation.writes()[part.index()] && !self.included(part, intent, defect)
+        })
+    }
+
     pub(crate) fn visible(&self, defect: Defect) -> [Rows; 2] {
         let mut view = self.confirmed();
         for (&number, intent) in &self.intents {
             if self.validation_cursor.is_some_and(|cursor| number > cursor) {
                 break;
             }
-            let part = intent.action.mutation.target();
             if !self.refused.contains_key(&intent.action.id)
-                && !Self::included(self.cut(part), intent, defect)
-                && let Some(delta) = intent.cached.and_then(|evaluation| evaluation.delta)
+                && let Some(evaluation) = intent.cached
             {
-                delta.apply(&mut view[part.index()]);
+                evaluation.apply(
+                    &mut view,
+                    intent.action.mutation.target(),
+                    self.overlay_parts(intent, defect),
+                );
             }
         }
         view
     }
 
-    fn validation_basis(&self) -> ([Rows; 2], [Cut; 2]) {
-        (self.confirmed(), Part::BOTH.map(|part| self.cut(part)))
+    fn validation_basis(&self) -> ([Rows; 2], [Cut; 2], [Option<Arc<Membership>>; 2]) {
+        (
+            self.confirmed(),
+            Part::BOTH.map(|part| self.cut(part)),
+            self.membership.clone(),
+        )
     }
 
     pub(crate) fn next_validation(&self) -> Option<Number> {
@@ -272,12 +383,11 @@ impl Disk {
             return;
         };
         let intent = self.intents[&number];
-        let target = intent.action.mutation.target();
         let skip = (installing && defect == Defect::SkipRevalidation)
             || (!installing && defect == Defect::ThirdStale && number == 3);
         if !skip
             && !self.refused.contains_key(&intent.action.id)
-            && !Self::included(self.cut(target), &intent, defect)
+            && self.overlay_parts(&intent, defect).contains(&true)
         {
             let view = self.visible(defect);
             if intent
@@ -323,6 +433,9 @@ impl Disk {
 
     pub(crate) fn admit(&mut self, action: Action, defect: Defect) {
         self.next_number += 1;
+        if let Some(ledger) = &mut self.ledger {
+            Arc::make_mut(ledger).admit(self.epoch, action);
+        }
         let cached = self
             .validation_cursor
             .is_none()
@@ -371,6 +484,9 @@ impl Disk {
 
     fn settle(&mut self, refusals: &[Decision], mut invalidates: bool, defect: Defect) {
         for decision in refusals {
+            if !self.same_submission(*decision, defect) {
+                continue;
+            }
             let id = decision.action.id;
             if let Some(key) = self.local.get_mut(&id)
                 && !key.refused
@@ -382,15 +498,29 @@ impl Disk {
         }
         if self.has_epoch() {
             let cuts = Part::BOTH.map(|part| self.cut(part));
-            self.intents.retain(|_, intent| {
-                let mut covered = cuts.iter().map(|&cut| Self::included(cut, intent, defect));
-                if defect == Defect::RetireAny {
-                    !covered.any(|included| included)
-                } else {
-                    !covered.all(|included| included)
-                }
-            });
-            if self.shared.is_some() {
+            let retired: Vec<_> = self
+                .intents
+                .iter()
+                .filter_map(|(&number, intent)| {
+                    let mut covered = Part::BOTH
+                        .into_iter()
+                        .filter(|part| {
+                            self.form() != Some(Form::S)
+                                || intent.action.mutation.writes()[part.index()]
+                        })
+                        .map(|part| self.included(part, intent, defect));
+                    let retire = if defect == Defect::RetireAny {
+                        covered.any(|included| included)
+                    } else {
+                        covered.all(|included| included)
+                    };
+                    retire.then_some(number)
+                })
+                .collect();
+            for number in retired {
+                self.intents.remove(&number);
+            }
+            if self.shared.is_some() && self.ledger.is_none() {
                 self.refused.retain(|_, decision| {
                     cuts.iter().any(|cut| cut.decided < decision.action.number)
                 });
@@ -407,14 +537,36 @@ impl Disk {
         }
     }
 
+    fn accepts_membership(&self, cut: Cut, membership: &Membership, defect: Defect) -> bool {
+        self.ledger.as_ref().is_some_and(|ledger| {
+            ledger.accepts(
+                membership,
+                cut.incarnation,
+                cut.decided,
+                defect == Defect::IgnoreSettlementDigest,
+            )
+        })
+    }
+
+    pub(crate) fn accepts_response(&self, response: &Response, defect: Defect) -> bool {
+        response.cut.incarnation >= self.epoch
+            && response.cut.generation == Server::GENERATION
+            && response
+                .membership
+                .iter()
+                .flatten()
+                .all(|proof| self.accepts_membership(response.cut, proof, defect))
+    }
+
     pub(crate) fn install(&mut self, response: &Response, defect: Defect) -> [bool; 2] {
-        if response.cut.incarnation < self.epoch || response.cut.generation != Server::GENERATION {
+        if !self.accepts_response(response, defect) {
             return [false; 2];
         }
         let before = self.validation_basis();
         self.observe_epoch(response.cut.incarnation);
         if self.shared.is_some() {
             let installed = self.install_shared(response, defect);
+            self.install_membership(installed, &response.membership, defect);
             self.settle(
                 &response.refusals,
                 before != self.validation_basis(),
@@ -454,6 +606,7 @@ impl Disk {
             self.write_image(part, rows, Seal::for_image(Some(installed_cut), rows));
             installed[part.index()] = true;
         }
+        self.install_membership(installed, &response.membership, defect);
         self.settle(
             &response.refusals,
             before != self.validation_basis(),
@@ -462,8 +615,34 @@ impl Disk {
         installed
     }
 
+    fn install_membership(
+        &mut self,
+        installed: [bool; 2],
+        membership: &[Option<Arc<Membership>>; 2],
+        defect: Defect,
+    ) {
+        if defect != Defect::LateMembership {
+            for part in Part::BOTH {
+                let index = part.index();
+                if installed[index] {
+                    self.membership[index].clone_from(&membership[index]);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn install_late_membership(&mut self, response: &Response) {
+        let installed = Part::BOTH.map(|part| {
+            let cut = self.cut(part);
+            response.membership[part.index()].is_some()
+                && (cut.incarnation, cut.head) == (response.cut.incarnation, response.cut.head)
+        });
+        self.install_membership(installed, &response.membership, Defect::None);
+        self.settle(&response.refusals, true, Defect::None);
+    }
+
     pub(crate) fn install_reply(&mut self, reply: Reply, decision: Decision, defect: Defect) {
-        if reply.incarnation != self.epoch {
+        if reply.incarnation != self.epoch || !self.same_submission(decision, defect) {
             return;
         }
         let mut invalidates = false;
@@ -586,6 +765,9 @@ impl Disk {
             || cut.generation != Server::GENERATION
             || (attempt.version != completed_version && defect != Defect::IgnoreCompletionVersion)
             || attempt.cut != cut
+            || segment.membership[part.index()]
+                .as_ref()
+                .is_some_and(|proof| !self.accepts_membership(cut, proof, defect))
             || attempt.cursor != segment.writes.len()
             || version.rows.row_count() != expected.count
             || digest(&version.rows) != expected.hash
@@ -608,6 +790,9 @@ impl Disk {
             .seal = Some(seal);
         self.current[part.index()] = attempt.version;
         self.attempts[part.index()] = None;
+        let installed = Part::BOTH
+            .map(|p| p == part || self.shared.is_some_and(|shared| !shared.behind[p.index()]));
+        self.install_membership(installed, &segment.membership, defect);
         self.settle(&segment.refusals, before != self.validation_basis(), defect);
         Some(attempt.version)
     }
@@ -755,6 +940,7 @@ pub(crate) struct Segment {
     pub(crate) refusals: Vec<Decision>,
     pub(crate) writes: Vec<RowWrite>,
     pub(crate) companion: Option<Rows>,
+    pub(crate) membership: [Option<Arc<Membership>>; 2],
 }
 
 impl Segment {
@@ -783,6 +969,7 @@ impl Segment {
             refusals,
             writes,
             companion: None,
+            membership: [None, None],
         }
     }
 }

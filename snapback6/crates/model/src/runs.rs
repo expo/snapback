@@ -51,7 +51,11 @@ pub(crate) fn seed(defect: Defect) {
         | Defect::DropMismatchedIntent
         | Defect::IgnoreCompletionVersion
         | Defect::UseExpiredPin
-        | Defect::ForgetRestoredOutcomes => unreachable!(),
+        | Defect::ForgetRestoredOutcomes
+        | Defect::IgnoreSettlementDigest
+        | Defect::IgnoreDependencies
+        | Defect::BlockEligible
+        | Defect::LateMembership => unreachable!(),
     };
     let run = search::explore_where(
         World::new_partitioned(defect, Restore::KeepDecisions),

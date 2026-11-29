@@ -72,6 +72,9 @@ pub(crate) enum Mutation {
     Increment(Part),
     Send(Part, u8),
     Edit(Part, WriteId, u8),
+    EditFrom(Part, WriteId, WriteId),
+    Upload(Part, u8),
+    Pair,
     Delete(Part, WriteId),
     Dependent,
     Capped { part: Part, cap: i32 },
@@ -83,12 +86,65 @@ impl Mutation {
             Self::Increment(part)
             | Self::Send(part, _)
             | Self::Edit(part, _, _)
+            | Self::EditFrom(part, _, _)
+            | Self::Upload(part, _)
             | Self::Delete(part, _)
             | Self::Capped { part, .. } => part,
             Self::Dependent => Part::B,
+            Self::Pair => Part::A,
+        }
+    }
+
+    pub(crate) fn writes(self) -> [bool; 2] {
+        Part::BOTH.map(|part| self == Self::Pair || part == self.target())
+    }
+
+    pub(crate) fn keys(
+        self,
+        id: WriteId,
+    ) -> ([Option<DependencyKey>; 2], [Option<DependencyKey>; 2]) {
+        use DependencyKey::{Counter, Message};
+        let target = self.target();
+        match self {
+            Self::Pair => {
+                let both = [Some(Counter(Part::A)), Some(Counter(Part::B))];
+                (both, both)
+            }
+            Self::Dependent => (
+                [Some(Counter(Part::B)), None],
+                [Some(Counter(Part::A)), None],
+            ),
+            Self::Increment(_) | Self::Capped { .. } => {
+                let key = [Some(Counter(target)), None];
+                (key, key)
+            }
+            Self::Send(..) | Self::Upload(..) => {
+                let key = [Some(Message(target, id)), None];
+                (key, key)
+            }
+            Self::Delete(_, row) | Self::Edit(_, row, _) => {
+                let key = [Some(Message(target, row)), None];
+                (key, key)
+            }
+            Self::EditFrom(_, row, source) => (
+                [Some(Message(target, row)), None],
+                [
+                    Some(Message(target, row)),
+                    Some(Message(target.other(), source)),
+                ],
+            ),
         }
     }
 }
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum DependencyKey {
+    Counter(Part),
+    Message(Part, WriteId),
+}
+
+pub(crate) const ASSET_PENDING: u8 = 0b1000_0000;
+pub(crate) const ASSET_READY: u8 = 0b0100_0000;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct Action {
@@ -109,6 +165,8 @@ pub(crate) struct Inputs {
 pub(crate) enum Read {
     Counter(Part, i32),
     Message(Part, WriteId, Option<u8>),
+    Counters([i32; 2]),
+    Messages(Part, [(WriteId, Option<u8>); 2]),
 }
 
 impl Read {
@@ -116,6 +174,13 @@ impl Read {
         match self {
             Self::Counter(part, value) => view[part.index()].counter == value,
             Self::Message(part, id, body) => view[part.index()].messages.get(&id).copied() == body,
+            Self::Counters(counters) => {
+                Part::BOTH.map(|part| view[part.index()].counter) == counters
+            }
+            Self::Messages(part, [(dest, old), (source, input)]) => {
+                view[part.index()].messages.get(&dest).copied() == old
+                    && view[part.other().index()].messages.get(&source).copied() == input
+            }
         }
     }
 }
@@ -157,7 +222,20 @@ impl Delta {
 pub(crate) struct Evaluation {
     pub(crate) read: Read,
     pub(crate) delta: Option<Delta>,
+    pub(crate) companion: Option<Delta>,
     pub(crate) refused: bool,
+}
+
+impl Evaluation {
+    pub(crate) fn apply(self, rows: &mut [Rows; 2], target: Part, include: [bool; 2]) {
+        for (part, delta) in [(target, self.delta), (target.other(), self.companion)] {
+            if include[part.index()]
+                && let Some(delta) = delta
+            {
+                delta.apply(&mut rows[part.index()]);
+            }
+        }
+    }
 }
 
 pub(crate) fn evaluate(view: &[Rows; 2], action: Action) -> Evaluation {
@@ -176,12 +254,38 @@ pub(crate) fn evaluate(view: &[Rows; 2], action: Action) -> Evaluation {
             Evaluation {
                 read: Read::Counter(input, previous),
                 delta: (!refused).then_some(Delta::Counter(previous + 1)),
+                companion: None,
                 refused,
             }
         }
-        Mutation::Send(_, _) | Mutation::Edit(_, _, _) | Mutation::Delete(_, _) => {
+        Mutation::Pair => Evaluation {
+            read: Read::Counters([view[0].counter, view[1].counter]),
+            delta: Some(Delta::Counter(view[0].counter + 1)),
+            companion: Some(Delta::Counter(view[1].counter + 1)),
+            refused: false,
+        },
+        Mutation::EditFrom(_, id, source) => {
+            let old = rows.messages.get(&id).copied();
+            let input = view[part.other().index()].messages.get(&source).copied();
+            let refused = old.is_none() || input.is_none();
+            Evaluation {
+                read: Read::Messages(part, [(id, old), (source, input)]),
+                delta: (!refused).then_some(Delta::Message {
+                    id,
+                    body: input,
+                    count_delta: 0,
+                }),
+                companion: None,
+                refused,
+            }
+        }
+        Mutation::Send(..) | Mutation::Edit(..) | Mutation::Delete(..) | Mutation::Upload(..) => {
             let (id, body) = match action.mutation {
                 Mutation::Send(_, _) => (action.pinned.message_id, Some(action.pinned.body_tag)),
+                Mutation::Upload(_, _) => (
+                    action.pinned.message_id,
+                    Some(action.pinned.body_tag | ASSET_PENDING),
+                ),
                 Mutation::Edit(_, id, body) => (id, Some(body)),
                 Mutation::Delete(_, id) => (id, None),
                 _ => unreachable!(),
@@ -195,6 +299,7 @@ pub(crate) fn evaluate(view: &[Rows; 2], action: Action) -> Evaluation {
                     body,
                     count_delta: i32::from(body.is_some()) - i32::from(previous.is_some()),
                 }),
+                companion: None,
                 refused,
             }
         }
@@ -286,6 +391,10 @@ pub(crate) enum Defect {
     IgnoreCompletionVersion,
     UseExpiredPin,
     ForgetRestoredOutcomes,
+    IgnoreSettlementDigest,
+    IgnoreDependencies,
+    BlockEligible,
+    LateMembership,
 }
 
 impl Defect {

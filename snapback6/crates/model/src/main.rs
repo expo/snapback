@@ -3,6 +3,7 @@ mod bounds;
 mod client;
 mod data;
 mod delta;
+mod form_checks;
 mod forms;
 mod generation;
 mod host_reads;
@@ -11,6 +12,7 @@ mod join;
 mod one_cut;
 mod oracle;
 mod parallel;
+mod protocol;
 mod restore;
 mod runs;
 mod search;
@@ -18,6 +20,7 @@ mod server;
 mod store;
 mod stream;
 mod tiny;
+mod turns;
 mod visibility;
 mod walk;
 mod world;
@@ -26,6 +29,10 @@ fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.as_slice() == ["forms-s"] {
         forms::sets();
+        return;
+    }
+    if args.as_slice() == ["forms"] {
+        form_checks::reading();
         return;
     }
     if let [command, depth, states] = args.as_slice()

@@ -1,6 +1,7 @@
 use crate::client::{Disk, RowWrite, Segment};
 use crate::data::*;
 use crate::oracle::{History, Observation, ReadAt};
+use crate::protocol::Form;
 use crate::search::Model;
 use crate::server::{Answer, Reply, Response, Restore, Server, Submission};
 use crate::store::{Commit, Durability, Recovery, Store};
@@ -63,6 +64,7 @@ pub(crate) struct World {
     pub(crate) allocated_through: VersionId,
     pub(crate) duplicate_version: Option<VersionId>,
     unexposed_versions: Vec<(Part, VersionId)>,
+    deferred_membership: Option<Arc<Captured>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -98,6 +100,8 @@ pub(crate) enum Event {
     QueueCompletion(Part, VersionId),
     DeliverCompletion(Part, VersionId),
     ExpirePin(Part, VersionId),
+    FinishUpload(WriteId),
+    FinishMembership,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -141,7 +145,22 @@ impl World {
     }
 
     pub(crate) fn new_partitioned(defect: Defect, restore: Restore) -> Self {
-        let server = Server::new();
+        Self::new_with_server(defect, restore, Server::new())
+    }
+
+    pub(crate) fn new_form(form: Form, defect: Defect) -> Self {
+        let mut world = Self::new_with_server(
+            defect,
+            Restore::KeepDecisions,
+            Server::new().with_form(form),
+        );
+        if form.shared() {
+            world.store = Store::new(world.disk().clone().use_shared_cut());
+        }
+        world
+    }
+
+    fn new_with_server(defect: Defect, restore: Restore, server: Server) -> Self {
         let store = Store::new(Disk::new(&server));
         let history = History::new(&server);
         Self {
@@ -175,11 +194,16 @@ impl World {
             allocated_through: 2,
             duplicate_version: None,
             unexposed_versions: vec![],
+            deferred_membership: None,
         }
     }
 
     pub(crate) fn disk(&self) -> &Disk {
         self.store.current()
+    }
+
+    pub(crate) fn has_deferred_membership(&self) -> bool {
+        self.deferred_membership.is_some()
     }
 
     pub(crate) fn queued_payload_keys(&self) -> usize {
@@ -245,11 +269,7 @@ impl World {
     }
 
     pub(crate) fn packet(&self, action: Action) -> Submission {
-        Submission {
-            incarnation: self.disk().epoch,
-            action,
-            digest: digest(&action),
-        }
+        self.disk().packet(action)
     }
 
     fn commit(&mut self, disk: Disk, durability: Durability, result: Commit) -> Commit {
@@ -283,7 +303,7 @@ impl World {
             pinned: Inputs {
                 message_id: id,
                 body_tag: match mutation {
-                    Mutation::Send(_, tag) => tag,
+                    Mutation::Send(_, tag) | Mutation::Upload(_, tag) => tag,
                     _ => 1,
                 },
                 generation: Server::GENERATION,
@@ -316,9 +336,12 @@ impl World {
         let read = captured.read;
         let mut response = captured.response.clone();
         self.server.finish_read(&mut response, self.defect);
-        if response.cut.incarnation < self.disk().epoch {
+        if !self.disk().accepts_response(&response, self.defect) {
             return;
         }
+        response
+            .refusals
+            .retain(|decision| self.disk().same_submission(*decision, self.defect));
         let oversized = self.disk().stage_oversized(&response);
         if oversized.contains(&true) {
             let builds = Part::BOTH
@@ -330,6 +353,15 @@ impl World {
         }
         let mut disk = self.disk().clone();
         let installed = disk.install(&response, self.defect);
+        if self.defect == Defect::LateMembership
+            && result.written()
+            && Part::BOTH.into_iter().any(|part| {
+                installed[part.index()]
+                    && self.disk().membership[part.index()] != response.membership[part.index()]
+            })
+        {
+            self.deferred_membership = Some(captured);
+        }
         let observation = self.observe_install(installed, read, &response.refusals);
         if &disk != self.disk() {
             let durability = self.refusal_durability(!response.refusals.is_empty());
@@ -348,6 +380,9 @@ impl World {
             return;
         }
         if let Answer::GenerationMismatch(original) = reply.answer {
+            if !self.disk().same_submission(original, self.defect) {
+                return;
+            }
             let id = original.action.id;
             // @ref LLP 3000.043#4-the-wire-a-response-says-what-it-includes — program drift is distinct from a refusal of the action.
             self.app_generation_mismatches.insert(id, original);
@@ -365,6 +400,9 @@ impl World {
         let Answer::Outcome(decision) = reply.answer else {
             return;
         };
+        if !self.disk().same_submission(decision, self.defect) {
+            return;
+        }
         let mut disk = self.disk().clone();
         disk.install_reply(reply, decision, self.defect);
         let refusal = decision.outcome == Outcome::Refused;
@@ -408,6 +446,19 @@ impl World {
             return;
         }
         let disk = self.store.current();
+        if let Some(ledger) = &disk.ledger {
+            self.app_accepted
+                .extend(ledger.saved.values().copied().filter_map(|saved| {
+                    let action = saved.action;
+                    (!disk.local[&action.id].refused
+                        && Part::BOTH.into_iter().any(|part| {
+                            action.mutation.writes()[part.index()]
+                                && disk.covers(part, saved, self.defect)
+                        }))
+                    .then_some(action.id)
+                }));
+            return;
+        }
         let covered = Part::BOTH
             .iter()
             .map(|&part| disk.cut(part).decided)
@@ -438,6 +489,7 @@ impl World {
         if self.disk().shared.is_some() {
             segment.companion = Some(self.server.truth()[part.other().index()].clone());
         }
+        segment.membership = Part::BOTH.map(|part| self.server.membership(part));
         self.allocate([(part, segment, self.history.last())], result);
     }
 
@@ -456,6 +508,7 @@ impl World {
         };
         let mut segment = Segment::new(image, response.refusals.clone(), None);
         segment.companion = response.images[part.other().index()].clone();
+        segment.membership.clone_from(&response.membership);
         segment
     }
 
@@ -525,6 +578,7 @@ impl World {
             self.server.refusal_evidence(),
             Some(&pin.base.image.rows),
         );
+        segment.membership = Part::BOTH.map(|part| self.server.membership(part));
         let mut disk = self.disk().clone();
         disk.start_tail(part, segment.image.cut);
         let (durability, peer_writes) = if disk.shared.is_some() {
@@ -575,14 +629,20 @@ impl World {
         )?;
         let installed = Part::BOTH
             .map(|p| p == part || disk.shared.is_some_and(|shared| !shared.behind[p.index()]));
-        let observation = self.observe_install(installed, read, &segment.refusals);
+        let refusals: Vec<_> = segment
+            .refusals
+            .iter()
+            .copied()
+            .filter(|decision| self.disk().same_submission(*decision, self.defect))
+            .collect();
+        let observation = self.observe_install(installed, read, &refusals);
         self.commit_observed(disk, observation, Durability::Strict, result);
         if result.written() {
             self.pins[part.index()] = None;
         }
         if result.known() {
             self.app_refused
-                .extend(segment.refusals.iter().map(|decision| decision.action.id));
+                .extend(refusals.iter().map(|decision| decision.action.id));
             self.notify_accepted_from_images();
         }
         result.written().then_some(published)
@@ -640,7 +700,7 @@ impl World {
             && self.scheduled_repair().is_none()
             && disk.validation_cursor.is_none()
             && disk.epoch == self.server.incarnation
-            && self.server.decided() + 1 == disk.next_number
+            && self.server.decisions() + 1 == disk.next_number as usize
             && Part::BOTH.iter().all(|&part| {
                 let cut = disk.cut(part);
                 cut.incarnation == disk.epoch && cut.head == self.server.head()
@@ -657,9 +717,9 @@ impl World {
 
     fn deliver_submission(&mut self, index: usize, send_reply: bool) {
         let packet = self.submissions.remove(index);
-        let before = self.server.decided();
+        let before = self.server.head();
         let reply = self.server.submit(packet, self.defect);
-        if self.server.decided() != before {
+        if self.server.head() != before {
             let Answer::Outcome(decision) = reply.answer else {
                 unreachable!("the deciding transaction reports its outcome");
             };
@@ -715,7 +775,7 @@ impl World {
         let disk = self.disk();
         if disk.has_epoch() && self.submissions.len() < Self::IN_FLIGHT {
             for intent in disk.intents.values() {
-                if intent.action.number <= disk.ack(self.defect) {
+                if self.server.form().is_none() && intent.action.number <= disk.ack(self.defect) {
                     continue;
                 }
                 let packet = self.packet(intent.action);
@@ -910,6 +970,10 @@ impl Model for World {
             self.action_events(&mut events);
         }
         self.network_events(&mut events);
+        events.extend(self.server.pending_uploads().map(Event::FinishUpload));
+        if self.open && self.deferred_membership.is_some() {
+            events.push(Event::FinishMembership);
+        }
         events.extend(Part::BOTH.map(Event::Other));
         if self.open {
             if self.awaiting_certification {
@@ -991,6 +1055,8 @@ impl Model for World {
                 self.expose_current_cut();
                 let durable = self.store.durable();
                 let ack = durable.ack(self.defect);
+                self.server
+                    .acknowledge_exact(durable.epoch, &durable.exact_acks(self.defect));
                 let response = self.server.sync(scope, durable.epoch, ack, lag);
                 if self.restore == Restore::KeepExposed
                     && durable.epoch == response.cut.incarnation
@@ -1088,6 +1154,19 @@ impl Model for World {
             }
             Event::ExpirePin(_, version) => {
                 self.expired_pins.insert(version);
+            }
+            Event::FinishUpload(id) => {
+                let old_head = self.server.head();
+                self.server.finish_upload(id);
+                if self.server.head() != old_head {
+                    self.history.record(&self.server, None);
+                }
+            }
+            Event::FinishMembership => {
+                let capture = self.deferred_membership.take().unwrap();
+                let mut disk = self.disk().clone();
+                disk.install_late_membership(&capture.response);
+                self.commit(disk, Durability::Relaxed, Commit::Known);
             }
         }
     }
@@ -1214,6 +1293,8 @@ impl Display for Event {
             Self::ExpirePin(part, id) => {
                 write!(f, "Server expires the stream pin for {part:?} v{id}")?
             }
+            Self::FinishUpload(id) => write!(f, "External upload for write id {id} completes")?,
+            Self::FinishMembership => write!(f, "Install membership in a second batch")?,
         }
         match self.outcome() {
             Commit::Known => Ok(()),
