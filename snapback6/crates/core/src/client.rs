@@ -1,15 +1,16 @@
 use crate::{
-    Op,
+    Draft, Op, drafts,
     journal::{self, Header},
-    notes::{self, Note, Record, SOURCE},
+    notes::{self, Note, SOURCE},
     wire::{
         self, Edit, Hash, Installation, Outcome, RUN_LIMIT, Reply, Request, Response, Submission,
+        WriteId,
     },
 };
 use exact_collection::Engine;
 use exact_collection_api::{Advance, ApplyReply, Batch, Delta, Durability, EdgeState, SourceState};
 use exact_store_api::{self as store, Operation, Store};
-use std::{cell::Cell, collections::BTreeMap};
+use std::cell::Cell;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Handle {
@@ -47,6 +48,7 @@ pub enum Error {
     IntentLimit,
     Exhausted,
     WindowLimit,
+    MissingDraft,
 }
 
 impl From<wire::Invalid> for Error {
@@ -72,6 +74,7 @@ pub struct Client<S> {
     header: Header,
     seq: u64,
     tail: (u64, Hash),
+    pending: Vec<Edit>,
     grant: u64,
     uncertain: Cell<bool>,
 }
@@ -116,6 +119,7 @@ impl<S: Store> Client<S> {
             header,
             seq: resume.head,
             tail,
+            pending: log.iter().map(Submission::edit).collect::<Result<_, _>>()?,
             grant,
             uncertain: Cell::new(false),
         };
@@ -125,9 +129,73 @@ impl<S: Store> Client<S> {
         Ok(client)
     }
 
-    pub fn submit(&mut self, op: Op) -> Result<Handle, Error> {
+    pub fn draft(&self, note: &str) -> Result<Option<Draft>, Error> {
         self.check_authority()?;
-        if self.tail.0 - self.header.decided == RUN_LIMIT as u64 {
+        self.observe(
+            self.engine
+                .lookup(drafts::COLLECTION, &notes::key(note))
+                .map_err(Error::from),
+        )?
+        .map(Draft::decode)
+        .transpose()
+    }
+
+    pub fn type_draft(&mut self, note: &str, text: &str) -> Result<(), Error> {
+        self.check_authority()?;
+        Edit::Append {
+            id: note.to_owned(),
+            text: String::new(),
+        }
+        .validate_id()?;
+        if text.len() > wire::TEXT_LIMIT {
+            return Err(Error::InvalidWire);
+        }
+        self.apply_draft(
+            Draft {
+                note: note.to_owned(),
+                text: text.to_owned(),
+            }
+            .put(),
+        )
+    }
+
+    pub fn save(&mut self, note: &str) -> Result<Handle, Error> {
+        let draft = self.draft(note)?.ok_or(Error::MissingDraft)?;
+        let handle = self.submit(Op::Append {
+            id: draft.note,
+            text: draft.text,
+        })?;
+        self.apply_draft(drafts::remove(note))?;
+        Ok(handle)
+    }
+
+    fn apply_draft(&mut self, delta: Delta) -> Result<(), Error> {
+        let seq = self
+            .observe(self.engine.resume(drafts::SOURCE).map_err(Error::from))?
+            .head
+            .checked_add(1)
+            .ok_or(Error::Exhausted)?;
+        let reply = self.engine.source_grant(self.grant).apply(&Batch {
+            source: drafts::SOURCE,
+            seq,
+            state: SourceState::Keep,
+            durability: Durability::Strict,
+            deltas: vec![delta],
+        });
+        self.applied(reply)
+    }
+
+    pub fn submit(&mut self, op: Op) -> Result<Handle, Error> {
+        self.submit_inner(op, None)
+    }
+
+    pub fn submit_with_write_id(&mut self, op: Op, id: WriteId) -> Result<Handle, Error> {
+        self.submit_inner(op, Some(id))
+    }
+
+    fn submit_inner(&mut self, op: Op, id: Option<WriteId>) -> Result<Handle, Error> {
+        self.check_authority()?;
+        if self.pending.len() == RUN_LIMIT {
             return Err(Error::IntentLimit);
         }
         let handle = Handle {
@@ -141,28 +209,28 @@ impl<S: Store> Client<S> {
             },
             Op::Replace { id, title } => Edit::Replace { id, title },
             Op::Remove { id } => Edit::Remove { id },
+            Op::Append { id, text } => Edit::Append { id, text },
         };
         let item = Submission::new(
             handle.number,
-            wire::write_id(handle.installation, handle.number),
+            id.unwrap_or_else(|| wire::write_id(handle.installation, handle.number)),
             self.tail.1,
             &edit,
         )?;
         let mut encoded = Vec::new();
         item.encode(&mut encoded)?;
-        let mut row = self.record(edit.id())?;
-        row.predict(&edit);
         let next = Header {
             certified: self.header.decided,
             ..self.header
         };
-        // @ref LLP 3000.043#5-a-user-action — the handle becomes saved after the strict commit.
+        // Only expose the new handle and projection after the strict commit returns.
         self.apply(
             next,
             Durability::Strict,
-            vec![row.delta(edit.id().to_owned())],
+            vec![],
             vec![Operation::Put(journal::intent_name(item.number), encoded)],
         )?;
+        self.pending.push(edit);
         self.tail = (item.number, item.chain);
         Ok(handle)
     }
@@ -194,7 +262,7 @@ impl<S: Store> Client<S> {
             return Err(Error::ChainMismatch);
         }
         let log = self.load_intents()?;
-        // @ref LLP 3000.043#4-the-wire-a-response-says-what-it-includes — no image or retirement crosses an unmatched frontier.
+        // The rows and retirements must agree with the local chain at the stated frontier.
         let Some(retiring) = response
             .decided_through
             .checked_sub(self.header.decided)
@@ -225,17 +293,11 @@ impl<S: Store> Client<S> {
             };
         }
 
-        let mut rows: BTreeMap<_, _> = response
-            .images
-            .into_iter()
-            .map(|image| (image.id, Record::confirmed(image.title)))
-            .collect();
         let mut records = Vec::new();
         let mut strict = false;
         let mut outcomes = response.outcomes.into_iter().peekable();
         for item in &log[..retiring] {
             let edit = item.edit()?;
-            let id = edit.id();
             while outcomes
                 .peek()
                 .is_some_and(|(number, _)| *number < item.number)
@@ -245,16 +307,16 @@ impl<S: Store> Client<S> {
             let Some((number, outcome)) = outcomes.next() else {
                 return Err(Error::InvalidResponse);
             };
-            if number != item.number || outcome == Outcome::Decided {
+            if number != item.number {
                 return Err(Error::InvalidResponse);
             }
-            // A successful write's current image is always in the change set,
-            // even if a later write at the same cut undid it.
-            if let std::collections::btree_map::Entry::Vacant(entry) = rows.entry(id.to_owned()) {
-                if outcome == (Outcome::Accepted { wrote: true }) {
-                    return Err(Error::InvalidResponse);
-                }
-                entry.insert(Record::confirmed(self.record(id)?.confirmed));
+            if outcome == (Outcome::Accepted { wrote: true })
+                && response
+                    .images
+                    .binary_search_by(|image| image.id.as_str().cmp(edit.id()))
+                    .is_err()
+            {
+                return Err(Error::InvalidResponse);
             }
             records.push(Operation::Delete(journal::intent_name(item.number)));
             if let Outcome::Refused(reason) = outcome {
@@ -263,12 +325,6 @@ impl<S: Store> Client<S> {
                     journal::refusal_name(item.number),
                     vec![reason as u8],
                 ));
-            }
-        }
-        for item in &log[retiring..] {
-            let edit = item.edit()?;
-            if let Some(row) = rows.get_mut(edit.id()) {
-                row.predict(&edit);
             }
         }
         let next = Header {
@@ -287,9 +343,11 @@ impl<S: Store> Client<S> {
         } else {
             Durability::Relaxed
         };
-        let deltas = rows.into_iter().map(|(id, row)| row.delta(id)).collect();
-        // @ref LLP 3000.043#7-installing-what-the-server-sends — publish refusals only after their strict install returns.
-        self.apply(next, durability, deltas, records)
+        let deltas = response.images.into_iter().map(notes::delta).collect();
+        // A refusal must survive loss of a relaxed suffix once the app can see it.
+        self.apply(next, durability, deltas, records)?;
+        self.pending.drain(..retiring);
+        Ok(())
     }
 
     /// Reconstruct a handle by its number within the reopened installation.
@@ -334,28 +392,14 @@ impl<S: Store> Client<S> {
         let receipt = self.observe(receipt)?;
         let result = if receipt.high.state == EdgeState::End {
             self.engine
-                .current(receipt.lease)?
-                .rows()
-                .map(|row| notes::present(&row.row))
-                .filter_map(Result::transpose)
-                .collect()
+                .current(receipt.lease)
+                .map_err(Error::from)
+                .and_then(|view| notes::project(view.rows().map(|row| &row.row), &self.pending))
         } else {
             Err(Error::WindowLimit)
         };
         self.engine.close(receipt.lease)?;
         result
-    }
-
-    fn record(&self, id: &str) -> Result<Record, Error> {
-        self.observe(
-            self.engine
-                .lookup(notes::collection(), &notes::key(id))
-                .map_err(Error::from),
-        )?
-        .as_ref()
-        .map(Record::decode)
-        .transpose()
-        .map(Option::unwrap_or_default)
     }
 
     fn load_intents(&self) -> Result<Vec<Submission>, Error> {
@@ -420,13 +464,16 @@ impl<S: Store> Client<S> {
             .engine
             .source_grant(self.grant)
             .apply_with_records(&batch, &records);
+        self.applied(reply)?;
+        self.seq = seq;
+        self.header = next;
+        Ok(())
+    }
+    fn applied(&self, reply: ApplyReply) -> Result<(), Error> {
         self.observe(match reply {
             ApplyReply::Accepted(_) => Ok(()),
             ApplyReply::Refused(error) => Err(error.into()),
             ApplyReply::Repeated(_) => Err(Error::LostAuthority),
-        })?;
-        self.seq = seq;
-        self.header = next;
-        Ok(())
+        })
     }
 }

@@ -99,7 +99,7 @@ fn acknowledgement_drops_the_outcome_and_keeps_the_write_id_proof() {
     );
     assert_eq!(
         respond(&mut server, &request).outcomes,
-        [(1, Outcome::Decided)]
+        [(1, Outcome::Accepted { wrote: true })]
     );
 
     request.run[0].chain[0] ^= 1;

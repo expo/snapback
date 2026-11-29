@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
 use snapback6_core::wire::{
-    EVIDENCE_LIMIT, Edit, Hash, IMAGE_LIMIT, Image, Installation, Invalid, Outcome, Refusal, Reply,
-    Request, Response, Submission, WriteId, chain_start,
+    Content, EVIDENCE_LIMIT, Edit, Hash, IMAGE_LIMIT, Image, Installation, Invalid, Outcome,
+    Refusal, Reply, Request, Response, Submission, WriteId, chain_start,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -28,6 +28,7 @@ pub struct Decision {
     pub number: u64,
     pub digest: Hash,
     pub chain: Hash,
+    pub verdict: Outcome,
 }
 
 pub struct Server {
@@ -40,8 +41,17 @@ pub struct Server {
     writes: BTreeMap<WriteId, usize>,
     outcomes: BTreeMap<u64, Outcome>,
     acknowledged: u64,
-    rows: BTreeMap<String, (u64, Option<String>)>,
+    rows: BTreeMap<String, (u64, Option<Content>)>,
     evaluations: u64,
+    #[cfg(any(test, feature = "test-faults"))]
+    fault: Option<Fault>,
+}
+
+#[cfg(any(test, feature = "test-faults"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    ReadFrontierBeforeDeciding,
+    SkipOutcomeCollection,
 }
 
 impl Server {
@@ -57,7 +67,20 @@ impl Server {
             acknowledged: 0,
             rows: BTreeMap::new(),
             evaluations: 0,
+            #[cfg(any(test, feature = "test-faults"))]
+            fault: None,
         }
+    }
+
+    #[cfg(any(test, feature = "test-faults"))]
+    pub fn set_fault(&mut self, fault: Option<Fault>) {
+        self.fault = fault;
+    }
+
+    pub fn rows(&self) -> impl Iterator<Item = (&str, &Content)> {
+        self.rows
+            .iter()
+            .filter_map(|(id, (_, row))| row.as_ref().map(|row| (id.as_str(), row)))
     }
 
     pub fn retained(&self) -> usize {
@@ -94,7 +117,7 @@ impl Server {
 
         let reply = self.validate_run(&request.run)?;
         if reply != Reply::Sync {
-            return Ok(self.response(&request, reply).encode()?);
+            return Ok(self.response(&request, reply, self.frontier()).encode()?);
         }
         // Preflight the bounded response before changing the ledger. This counts
         // candidates, so a write that will be refused can still take a slot.
@@ -129,14 +152,29 @@ impl Server {
         }
         if ack > self.acknowledged {
             self.acknowledged = ack;
-            self.outcomes.retain(|number, _| *number > ack);
+            #[cfg(any(test, feature = "test-faults"))]
+            let collect = self.fault != Some(Fault::SkipOutcomeCollection);
+            #[cfg(not(any(test, feature = "test-faults")))]
+            let collect = true;
+            if collect {
+                self.outcomes.retain(|number, _| *number > ack);
+            }
         }
+        #[cfg(any(test, feature = "test-faults"))]
+        let prior = self.frontier();
         for item in &request.run {
             if item.number > self.frontier() {
                 self.decide(item);
             }
         }
-        Ok(self.response(&request, reply).encode()?)
+        let frontier = self.frontier();
+        #[cfg(any(test, feature = "test-faults"))]
+        let frontier = if self.fault == Some(Fault::ReadFrontierBeforeDeciding) {
+            prior
+        } else {
+            frontier
+        };
+        Ok(self.response(&request, reply, frontier).encode()?)
     }
 
     fn frontier(&self) -> u64 {
@@ -151,7 +189,7 @@ impl Server {
         }
     }
 
-    // @ref LLP 3000.043#4-the-wire-a-response-says-what-it-includes — gaps consume no part of the run.
+    // Prove the entire run before deciding any new submission.
     fn validate_run(&self, run: &[Submission]) -> Result<Reply, Error> {
         let Some(first) = run.first() else {
             return Ok(Reply::Sync);
@@ -201,58 +239,63 @@ impl Server {
         self.writes
             .entry(item.write_id)
             .or_insert(self.history.len());
+        let verdict = match result {
+            Ok(wrote) => Outcome::Accepted { wrote },
+            Err(reason) => Outcome::Refused(reason),
+        };
         self.history.push(Decision {
             write_id: item.write_id,
             number: item.number,
             digest: item.digest,
             chain: item.chain,
+            verdict,
         });
-        self.outcomes.insert(
-            item.number,
-            match result {
-                Ok(wrote) => Outcome::Accepted { wrote },
-                Err(reason) => Outcome::Refused(reason),
-            },
-        );
+        self.outcomes.insert(item.number, verdict);
     }
 
     fn execute(&mut self, edit: Edit, cut: u64) -> Result<bool, Refusal> {
-        let mut title = self
-            .rows
-            .get(edit.id())
-            .and_then(|(_, title)| title.clone());
-        let wrote = edit.apply(&mut title)?;
+        let mut row = self.rows.get(edit.id()).and_then(|(_, row)| row.clone());
+        let wrote = edit.apply(&mut row)?;
         if wrote {
-            self.rows.insert(edit.id().to_owned(), (cut, title));
+            self.rows.insert(edit.id().to_owned(), (cut, row));
         }
         Ok(wrote)
     }
 
-    fn changed(&self, base: u64) -> impl Iterator<Item = (&str, Option<&str>)> + '_ {
+    fn changed(&self, base: u64) -> impl Iterator<Item = (&str, Option<&Content>)> + '_ {
         self.rows
             .iter()
             .filter(move |(_, (at, _))| *at > base)
-            .map(|(id, (_, title))| (id.as_str(), title.as_deref()))
+            .map(|(id, (_, row))| (id.as_str(), row.as_ref()))
     }
 
-    fn response(&self, request: &Request, reply: Reply) -> Response {
-        let frontier = self.frontier();
+    fn response(&self, request: &Request, reply: Reply, frontier: u64) -> Response {
         let mut images = Vec::new();
         let mut outcomes = Vec::new();
         if reply == Reply::Sync {
-            images.extend(self.changed(request.base).map(|(id, title)| Image {
+            images.extend(self.changed(request.base).map(|(id, row)| Image {
                 id: id.to_owned(),
-                title: title.map(str::to_owned),
+                row: row.cloned(),
             }));
-            // The acknowledged retry prefix and retained suffix are disjoint.
+            // Run validation proves the requested prefix matches this history.
             outcomes.extend(
                 request
                     .run
                     .iter()
-                    .take_while(|item| item.number <= self.acknowledged)
-                    .map(|item| (item.number, Outcome::Decided)),
+                    .take_while(|item| item.number <= self.acknowledged.min(frontier))
+                    .map(|item| {
+                        (
+                            item.number,
+                            self.history[(item.number - 1) as usize].verdict,
+                        )
+                    }),
             );
-            outcomes.extend(self.outcomes.iter().map(|(&n, &outcome)| (n, outcome)));
+            outcomes.extend(
+                self.outcomes
+                    .iter()
+                    .filter(|&(&n, _)| n > self.acknowledged && n <= frontier)
+                    .map(|(&n, &outcome)| (n, outcome)),
+            );
         }
         Response {
             incarnation: self.incarnation,

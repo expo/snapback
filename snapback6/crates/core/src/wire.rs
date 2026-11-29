@@ -7,8 +7,9 @@ pub const IMAGE_LIMIT: usize = 128;
 pub const EVIDENCE_LIMIT: usize = 3 * RUN_LIMIT;
 const PACKET_LIMIT: usize = 512 * 1024;
 const ID_LIMIT: usize = 128;
-const TITLE_LIMIT: usize = 4096;
-const OP_LIMIT: usize = 1 + 2 + ID_LIMIT + 2 + TITLE_LIMIT;
+pub(crate) const TEXT_LIMIT: usize = 4096;
+const BODY_LIMIT: usize = 256;
+const OP_LIMIT: usize = 1 + 2 + ID_LIMIT + 2 + TEXT_LIMIT;
 const ACCEPTED_TITLE_LIMIT: usize = 64;
 
 pub type Hash = [u8; 32];
@@ -23,24 +24,50 @@ pub enum Edit {
     Add { id: String, title: String },
     Replace { id: String, title: String },
     Remove { id: String },
+    Append { id: String, text: String },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Content {
+    pub title: String,
+    pub body: String,
 }
 
 impl Edit {
     pub fn id(&self) -> &str {
         match self {
-            Self::Add { id, .. } | Self::Replace { id, .. } | Self::Remove { id } => id,
+            Self::Add { id, .. }
+            | Self::Replace { id, .. }
+            | Self::Remove { id }
+            | Self::Append { id, .. } => id,
         }
     }
 
-    /// The same row operation serves prediction and execution. The server
-    /// separately enforces title size.
-    pub fn apply(&self, title: &mut Option<String>) -> Result<bool, Refusal> {
+    /// The server also enforces title size. Relative edits use the same
+    /// base-dependent operation during prediction and execution.
+    pub fn apply(&self, row: &mut Option<Content>) -> Result<bool, Refusal> {
         match self {
-            Self::Add { title: new, .. } if title.is_none() => *title = Some(new.clone()),
+            Self::Add { title, .. } if row.is_none() => {
+                *row = Some(Content {
+                    title: title.clone(),
+                    body: String::new(),
+                });
+            }
             Self::Add { .. } => return Err(Refusal::AlreadyExists),
-            Self::Replace { title: new, .. } if title.is_some() => *title = Some(new.clone()),
-            Self::Replace { .. } => return Err(Refusal::MissingNote),
-            Self::Remove { .. } => return Ok(title.take().is_some()),
+            Self::Remove { .. } => return Ok(row.take().is_some()),
+            Self::Replace { title, .. } => {
+                row.as_mut()
+                    .ok_or(Refusal::MissingNote)?
+                    .title
+                    .clone_from(title);
+            }
+            Self::Append { text, .. } => {
+                let row = row.as_mut().ok_or(Refusal::MissingNote)?;
+                if text.len() > BODY_LIMIT.saturating_sub(row.body.len()) {
+                    return Err(Refusal::BodyTooLong);
+                }
+                row.body.push_str(text);
+            }
         }
         Ok(true)
     }
@@ -70,12 +97,14 @@ impl Edit {
             Self::Add { .. } => 0,
             Self::Replace { .. } => 1,
             Self::Remove { .. } => 2,
+            Self::Append { .. } => 3,
         });
         blob(&mut out, self.id().as_bytes(), ID_LIMIT)?;
         match self {
             Self::Add { title, .. } | Self::Replace { title, .. } => {
-                blob(&mut out, title.as_bytes(), TITLE_LIMIT)?
+                blob(&mut out, title.as_bytes(), TEXT_LIMIT)?
             }
+            Self::Append { text, .. } => blob(&mut out, text.as_bytes(), TEXT_LIMIT)?,
             Self::Remove { .. } => {}
         }
         Ok(out)
@@ -91,13 +120,17 @@ impl Edit {
         let edit = match tag {
             0 => Self::Add {
                 id,
-                title: r.text(TITLE_LIMIT)?,
+                title: r.text(TEXT_LIMIT)?,
             },
             1 => Self::Replace {
                 id,
-                title: r.text(TITLE_LIMIT)?,
+                title: r.text(TEXT_LIMIT)?,
             },
             2 => Self::Remove { id },
+            3 => Self::Append {
+                id,
+                text: r.text(TEXT_LIMIT)?,
+            },
             _ => return Err(Invalid),
         };
         r.finish()?;
@@ -113,6 +146,7 @@ pub enum Refusal {
     AlreadyExists = 3,
     MalformedOperation = 4,
     WriteIdConflict = 5,
+    BodyTooLong = 6,
 }
 
 impl Refusal {
@@ -123,6 +157,7 @@ impl Refusal {
             3 => Ok(Self::AlreadyExists),
             4 => Ok(Self::MalformedOperation),
             5 => Ok(Self::WriteIdConflict),
+            6 => Ok(Self::BodyTooLong),
             _ => Err(Invalid),
         }
     }
@@ -228,14 +263,13 @@ pub enum Reply {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Image {
     pub id: String,
-    pub title: Option<String>,
+    pub row: Option<Content>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Outcome {
     Accepted { wrote: bool },
     Refused(Refusal),
-    Decided,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -298,16 +332,16 @@ impl Response {
         count(&mut out, self.images.len(), IMAGE_LIMIT)?;
         for image in &self.images {
             blob(&mut out, image.id.as_bytes(), ID_LIMIT)?;
-            out.push(u8::from(image.title.is_some()));
-            if let Some(title) = &image.title {
-                blob(&mut out, title.as_bytes(), ACCEPTED_TITLE_LIMIT)?;
+            out.push(u8::from(image.row.is_some()));
+            if let Some(row) = &image.row {
+                blob(&mut out, row.title.as_bytes(), ACCEPTED_TITLE_LIMIT)?;
+                blob(&mut out, row.body.as_bytes(), BODY_LIMIT)?;
             }
         }
         count(&mut out, self.outcomes.len(), EVIDENCE_LIMIT)?;
         for (number, outcome) in &self.outcomes {
             out.extend(number.to_be_bytes());
             out.push(match outcome {
-                Outcome::Decided => 0,
                 Outcome::Accepted { wrote: false } => 1,
                 Outcome::Accepted { wrote: true } => 2,
                 Outcome::Refused(_) => 3,
@@ -342,12 +376,15 @@ impl Response {
             if id.is_empty() || images.last().is_some_and(|prior: &Image| prior.id >= id) {
                 return Err(Invalid);
             }
-            let title = match r.byte()? {
+            let row = match r.byte()? {
                 0 => None,
-                1 => Some(r.text(ACCEPTED_TITLE_LIMIT)?),
+                1 => Some(Content {
+                    title: r.text(ACCEPTED_TITLE_LIMIT)?,
+                    body: r.text(BODY_LIMIT)?,
+                }),
                 _ => return Err(Invalid),
             };
-            images.push(Image { id, title });
+            images.push(Image { id, row });
         }
         let mut outcomes = Vec::new();
         for _ in 0..r.count(EVIDENCE_LIMIT)? {
@@ -361,7 +398,6 @@ impl Response {
                 return Err(Invalid);
             }
             let outcome = match r.byte()? {
-                0 => Outcome::Decided,
                 1 => Outcome::Accepted { wrote: false },
                 2 => Outcome::Accepted { wrote: true },
                 3 => Outcome::Refused(Refusal::from_byte(r.byte()?)?),

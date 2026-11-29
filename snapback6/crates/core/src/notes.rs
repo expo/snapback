@@ -1,161 +1,122 @@
-//! The one collection stores both the confirmed value and any pending projection.
-
-use crate::{Error, wire::Edit};
+use crate::{
+    Error, drafts,
+    wire::{Content, Edit, Image},
+};
 use exact_collection_api::{
     Anchor, Collection, Coverage, Cut, Delta, DeltaEdit, Demand, Descriptor, Field, Holding, Mark,
     Projection, Row, Scalar, Source, Span, Value,
 };
+use std::collections::BTreeMap;
 
 pub(crate) const SOURCE: u32 = 1;
 const NOTES: u32 = 1;
 
 pub(crate) static SCHEMA: Descriptor<'static> = Descriptor {
-    sources: &[Source {
-        id: SOURCE,
-        collections: &[NOTES],
-    }],
-    collections: &[Collection {
-        id: NOTES,
-        holding: Holding::Windowed,
-        shape: NOTES,
-        version: 1,
-        // The final two fields carry the local projection. They don't travel on the wire.
-        fields: &[
-            Field {
-                number: 1,
-                scalar: Scalar::Text,
-                nullable: false,
-                apart: None,
-            },
-            Field {
-                number: 2,
-                scalar: Scalar::Text,
-                nullable: true,
-                apart: None,
-            },
-            Field {
-                number: 3,
-                scalar: Scalar::Boolean,
-                nullable: false,
-                apart: None,
-            },
-            Field {
-                number: 4,
-                scalar: Scalar::Text,
-                nullable: true,
-                apart: None,
-            },
-        ],
-        primary: &[1],
-        order: &[Projection {
-            field: 1,
-            descending: false,
-        }],
-        prefix_len: 0,
-    }],
+    sources: &[
+        Source {
+            id: SOURCE,
+            collections: &[NOTES],
+        },
+        Source {
+            id: drafts::SOURCE,
+            collections: &[drafts::COLLECTION],
+        },
+    ],
+    collections: &[
+        Collection {
+            id: NOTES,
+            holding: Holding::Windowed,
+            shape: NOTES,
+            version: 1,
+            fields: &[text(1), text(2), text(3)],
+            primary: &[1],
+            order: &[Projection {
+                field: 1,
+                descending: false,
+            }],
+            prefix_len: 0,
+        },
+        drafts::DESCRIPTOR,
+    ],
 };
+
+pub(crate) const fn text(number: u32) -> Field {
+    Field {
+        number,
+        scalar: Scalar::Text,
+        nullable: false,
+        apart: None,
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Note {
     pub id: String,
     pub title: String,
+    pub body: String,
     pub pending: bool,
 }
 
-#[derive(Default, Eq, PartialEq)]
-pub(crate) struct Record {
-    pub(crate) confirmed: Option<String>,
-    pending: Option<Option<String>>,
+pub(crate) fn delta(image: Image) -> Delta {
+    let edit = match image.row {
+        Some(row) => DeltaEdit::Put(Row {
+            shape: NOTES,
+            version: 1,
+            fields: vec![
+                Value::Text(image.id),
+                Value::Text(row.title),
+                Value::Text(row.body),
+            ],
+        }),
+        None => DeltaEdit::Remove(key(&image.id)),
+    };
+    Delta {
+        collection: NOTES,
+        edit,
+    }
 }
 
-impl Record {
-    pub(crate) fn decode(row: &Row) -> Result<Self, Error> {
-        let [
-            Value::Text(_),
-            confirmed,
-            Value::Boolean(pending),
-            projection,
-        ] = &row.fields[..]
-        else {
+pub(crate) fn project<'a>(
+    confirmed: impl Iterator<Item = &'a Row>,
+    pending: &[Edit],
+) -> Result<Vec<Note>, Error> {
+    let mut rows = BTreeMap::new();
+    for row in confirmed {
+        let [Value::Text(id), Value::Text(title), Value::Text(body)] = &row.fields[..] else {
             return Err(Error::DamagedJournal);
         };
-        Ok(Self {
-            confirmed: title(confirmed)?,
-            pending: if *pending {
-                Some(title(projection)?)
-            } else {
-                None
-            },
-        })
+        rows.insert(
+            id.as_str(),
+            (
+                Some(Content {
+                    title: title.clone(),
+                    body: body.clone(),
+                }),
+                false,
+            ),
+        );
     }
-
-    pub(crate) fn visible(&self) -> &Option<String> {
-        self.pending.as_ref().unwrap_or(&self.confirmed)
-    }
-
-    pub(crate) fn predict(&mut self, edit: &Edit) {
-        let mut value = self.visible().clone();
-        if edit.apply(&mut value).is_ok() {
-            self.pending = Some(value);
+    for edit in pending {
+        let (row, changed) = rows.entry(edit.id()).or_default();
+        if let Ok(wrote) = edit.apply(row) {
+            *changed |= wrote;
         }
     }
-
-    pub(crate) fn confirmed(value: Option<String>) -> Self {
-        Self {
-            confirmed: value,
-            pending: None,
-        }
-    }
-
-    pub(crate) fn delta(self, id: String) -> Delta {
-        let edit = if self.confirmed.is_none() && self.visible().is_none() {
-            DeltaEdit::Remove(key(&id))
-        } else {
-            let pending = self.pending.is_some();
-            DeltaEdit::Put(Row {
-                shape: NOTES,
-                version: 1,
-                fields: vec![
-                    Value::Text(id),
-                    self.confirmed.map_or(Value::Null, Value::Text),
-                    Value::Boolean(pending),
-                    self.pending.flatten().map_or(Value::Null, Value::Text),
-                ],
+    Ok(rows
+        .into_iter()
+        .filter_map(|(id, (row, pending))| {
+            row.map(|Content { title, body }| Note {
+                id: id.to_owned(),
+                title,
+                body,
+                pending,
             })
-        };
-        Delta {
-            collection: NOTES,
-            edit,
-        }
-    }
-}
-
-fn title(value: &Value) -> Result<Option<String>, Error> {
-    match value {
-        Value::Null => Ok(None),
-        Value::Text(title) => Ok(Some(title.clone())),
-        _ => Err(Error::DamagedJournal),
-    }
-}
-
-pub(crate) fn present(row: &Row) -> Result<Option<Note>, Error> {
-    let Some(Value::Text(id)) = row.fields.first() else {
-        return Err(Error::DamagedJournal);
-    };
-    let record = Record::decode(row)?;
-    Ok(record.visible().as_ref().map(|title| Note {
-        id: id.clone(),
-        title: title.clone(),
-        pending: record.pending.is_some(),
-    }))
+        })
+        .collect())
 }
 
 pub(crate) fn key(id: &str) -> Vec<Value> {
     vec![Value::Text(id.to_owned())]
-}
-
-pub(crate) fn collection() -> u32 {
-    NOTES
 }
 
 pub(crate) fn load_span() -> Delta {
