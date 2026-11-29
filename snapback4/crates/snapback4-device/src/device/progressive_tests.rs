@@ -66,7 +66,7 @@ fn progressive_commit_failure_and_host_persistence_before_after_every_unit() {
             page.watermark = 7; page.images_at = Some(7);
             page.acquire.as_mut().unwrap().pinned = i == 0;
             let before = evidence(&mut d);
-            crate::memory::FAIL_COMMIT.with(|fail| fail.set(true));
+            crate::memory::FAIL_COMMIT_AFTER.with(|fail| fail.set(Some(0)));
             let failure = d.apply(&page, false).unwrap_err();
             assert!(failure.to_string().contains("injected commit failure"));
             assert_eq!(evidence(&mut d), before, "no rows, floor, cursor, fact or format envelope escaped rollback");

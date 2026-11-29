@@ -1,6 +1,7 @@
 use super::*;
-use crate::{call::call_text, memory::MemoryStore};
+use crate::{call::call_text, memory::{FAIL_COMMIT_AFTER, MemoryStore}};
 use serde_json::{Value as Json, json};
+use std::cell::Cell;
 
 const RESERVED: &[&str] = &[
     "write-history", "server-clock-floor", "server-clock", "delivery-active",
@@ -29,18 +30,20 @@ fn admit<S: DeviceStore>(d: &mut Device<S>, id: &str, op: &str, n: i64, keys: Js
 }
 
 fn keeps_first_admission<S: DeviceStore>(mut d: Device<S>) {
-    let added = admit(&mut d, "w1", "send", 1, json!([["draft", ""], ["selection", "next"]]));
+    d.set_meta("draft", "unsent").unwrap();
+    let added = admit(&mut d, "w1", "send", 1, json!([["draft", null], ["selection", "next"]]));
     assert!(added.get("ok").is_some(), "{added}");
     let tx = d.store.transaction().unwrap();
     let kept = tx.outbox_get("w1").unwrap().unwrap();
-    assert_eq!(tx.meta("client:draft").unwrap().as_deref(), Some(""));
+    assert_eq!(tx.meta("client:draft").unwrap(), None);
     assert_eq!(tx.meta("client:selection").unwrap().as_deref(), Some("next"));
     tx.rollback().unwrap();
     assert_eq!(serde_json::from_str::<Json>(&kept).unwrap(), added["ok"]);
     assert!(added["ok"].get("companion_keys").is_none());
-    let repeated = admit(&mut d, "w1", "send", 1, json!([["draft", "new"], ["selection", null], ["extra", "later"]]));
+    d.set_meta("draft", "new draft").unwrap();
+    let repeated = admit(&mut d, "w1", "send", 1, json!([["draft", null], ["selection", null], ["extra", "later"]]));
     assert_eq!(repeated["ok"], added["ok"]);
-    assert_eq!(d.meta("draft").unwrap().as_deref(), Some(""));
+    assert_eq!(d.meta("draft").unwrap().as_deref(), Some("new draft"));
     assert_eq!(d.meta("selection").unwrap().as_deref(), Some("next"));
     assert_eq!(d.meta("extra").unwrap(), None);
     assert_eq!(d.queued().unwrap().len(), 1);
@@ -48,6 +51,47 @@ fn keeps_first_admission<S: DeviceStore>(mut d: Device<S>) {
 
 #[test]
 fn companion_keys_admit_and_repeat() { both(keeps_first_admission, keeps_first_admission); }
+
+fn keeps_edits_after_refusal<S: DeviceStore>(mut d: Device<S>) {
+    d.set_meta("draft", "unsent").unwrap();
+    let added = admit(&mut d, "w1", "send", 1, json!([["draft", null]]));
+    assert!(added.get("ok").is_some(), "{added}");
+    assert_eq!(d.meta("draft").unwrap(), None);
+    assert_eq!(d.queued().unwrap().len(), 1);
+
+    let settled = call_text(&mut d, r#"{"op":"settle","id":"w1"}"#);
+    assert_eq!(settled.get("ok"), Some(&Json::Null), "{settled}");
+    assert!(d.queued().unwrap().is_empty());
+    assert_eq!(d.meta("draft").unwrap(), None);
+}
+
+#[test]
+fn companion_keys_survive_settlement_refusal() {
+    both(keeps_edits_after_refusal, keeps_edits_after_refusal);
+}
+
+#[test]
+fn companion_keys_memory_admission_commits_once() {
+    let mut d = device(MemoryStore::new());
+    d.set_meta("draft", "unsent").unwrap();
+    let before = d.store.export();
+
+    FAIL_COMMIT_AFTER.with(|fail| fail.set(Some(0)));
+    let refused = admit(&mut d, "w1", "send", 1, json!([["draft", null], ["selection", "next"]]));
+    FAIL_COMMIT_AFTER.with(Cell::take);
+    assert_eq!(refused["denied"]["message"], "injected commit failure");
+    assert_eq!(d.store.export(), before);
+
+    // If keys are committed separately, fail that second commit after the
+    // outbox has escaped the undo boundary.
+    FAIL_COMMIT_AFTER.with(|fail| fail.set(Some(1)));
+    let added = admit(&mut d, "w1", "send", 1, json!([["draft", null], ["selection", "next"]]));
+    FAIL_COMMIT_AFTER.with(Cell::take);
+    assert_eq!(d.queued().unwrap().len(), 1, "{added}");
+    assert_eq!(d.meta("draft").unwrap(), None, "{added}");
+    assert_eq!(d.meta("selection").unwrap().as_deref(), Some("next"), "{added}");
+    assert!(added.get("ok").is_some(), "{added}");
+}
 
 fn deletes_exactly<S: DeviceStore>(mut d: Device<S>) {
     for key in ["", "draft:", "draft:child"] { d.set_meta(key, "before").unwrap(); }

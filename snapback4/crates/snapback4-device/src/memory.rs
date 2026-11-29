@@ -107,7 +107,7 @@ enum Undo {
 }
 
 #[cfg(test)]
-thread_local! { pub(crate) static FAIL_COMMIT: Cell<bool> = const { Cell::new(false) }; }
+thread_local! { pub(crate) static FAIL_COMMIT_AFTER: Cell<Option<usize>> = const { Cell::new(None) }; }
 
 const SCHEMA_HASH: &str = "memory:schema";
 
@@ -673,7 +673,10 @@ impl Rows for MemoryTx<'_> {
 impl DeviceTx for MemoryTx<'_> {
     fn commit(self) -> Result<(), RuntimeError> {
         #[cfg(test)]
-        if FAIL_COMMIT.with(|fail| fail.replace(false)) { return Err(RuntimeError::Store("injected commit failure".into())); }
+        if let Some(remaining) = FAIL_COMMIT_AFTER.with(Cell::take) {
+            if remaining == 0 { return Err(RuntimeError::Store("injected commit failure".into())); }
+            FAIL_COMMIT_AFTER.with(|fail| fail.set(Some(remaining - 1)));
+        }
         let state = self.store.state.borrow();
         let mut changes = self.store.changes.borrow_mut();
         for dirty in self.dirty.borrow().iter() {
