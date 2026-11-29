@@ -68,11 +68,12 @@ if (mode === 'setup') {
 } else {
   const request = { op: 'admit', entry: { id: 'companion-write', op: 'send', seq: 1,
     args: { conversationId: 'c1', body: 'sent' }, viewer: 'dev:alice', now: 100,
-    predictable: false, new_ids: [], predicted: [] }, companion_keys: [['draft', null], ['selection', 'next']] };
+    predictable: false, new_ids: [], predicted: [] },
+    companion_keys: [['draft', null], ['selection', mode === 'large-capture' ? '\0'.repeat(64 * 1024) : 'next']] };
   if (mode === 'before-capture') await park(mode);
   const denied = admitNow(core, request);
   if (denied) throw Error(JSON.stringify(denied));
-  if (mode === 'after-capture') await park(mode);
+  if (mode === 'after-capture' || mode === 'large-capture') await park(mode);
   await call(request);
   if (mode === 'after-call') await park(mode);
 }

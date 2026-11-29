@@ -9,6 +9,15 @@ export const uploadCompanionKeyRefusal = () => companionKeyRefusal("admit_upload
 export const companionKeysNeedDevice = () => companionKeyRefusal("companion keys require an ordinary mutation admitted by a local device");
 export const hasCompanionKeys = (value: unknown): boolean => value !== undefined && (!Array.isArray(value) || value.length > 0);
 
+// With no entry this request can never admit. A current dispatcher validates
+// the field first. An older one skips it and rejects the absent entry instead.
+export const companionKeysProbe = { op: "admit", companion_keys: null };
+export function companionKeysSupportRefusal(reply: Record<string, unknown>): Refusal | undefined {
+  if ((reply.denied as Refusal | undefined)?.code !== "E_ADMISSION_KEYS") {
+    return companionKeyRefusal("this device runtime does not support companion keys; rebuild the local device before retrying");
+  }
+}
+
 // The dispatcher validates the same bounds. The web host must also refuse
 // invalid keys before its synchronous journal makes the write recoverable.
 export function snapshotCompanionKeys(value: unknown): { keys?: CompanionKeys; denied?: Refusal } {

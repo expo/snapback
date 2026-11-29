@@ -5,7 +5,7 @@ import { storeLock } from "./app-storage.ts";
 // Exit dispatch evidence also survives until its ordinary status commit.
 // No transport, result, or server settlement lives here.
 import { identityRefusal } from "./identity-admission.ts";
-import { snapshotCompanionKeys } from "./companion-keys.ts";
+import { companionKeysProbe, companionKeysSupportRefusal, hasCompanionKeys, snapshotCompanionKeys } from "./companion-keys.ts";
 import type { Change } from "./web.ts";
 import type { MutateOptions, Refusal } from "./contract.ts";
 import { runJournal, runJournalAsync, type JournalPlan, type JournalInvoke, type JournalDevice } from "./web-journal-execution.ts";
@@ -32,7 +32,20 @@ const PREFIX = "snapback4-admission:";
 const RECORD_BYTES = 64 * 1024;
 const JOURNAL_BYTES = 256 * 1024;
 const JOURNAL_RECORDS = 32;
-const bytes = (text: string) => new TextEncoder().encode(text).byteLength;
+const utf8 = new TextEncoder();
+const bytes = (text: string) => utf8.encode(text).byteLength;
+// Store companion text as base64 UTF-8 so JSON escaping cannot turn a valid
+// edit into a journal larger than the full 256 KiB budget.
+const utf8Text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+function packText(value: string): string {
+  let binary = "";
+  for (const byte of utf8.encode(value)) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+function unpackText(value: unknown): string {
+  if (typeof value !== "string") throw new Error("invalid journal companion text");
+  return utf8Text.decode(Uint8Array.from(atob(value), character => character.charCodeAt(0)));
+}
 // Keep the original per-intent argument limit. The total journal limit still
 // charges all serialized bytes, including the companion payload.
 const intentBytes = (record: AdmissionRecord, text: string) => bytes(record.companion_keys
@@ -93,7 +106,15 @@ function records(name: string, cleanup = false): AdmissionRecord[] {
       try {
         const record = JSON.parse(text) as AdmissionRecord & { cancelled?: boolean };
         if (record.key === key && record.cancelled === true) { if (cleanup) remove(key); continue; }
-        if (snapshotCompanionKeys(record.companion_keys).denied || intentBytes(record, text) > RECORD_BYTES) continue;
+        if (intentBytes(record, text) > RECORD_BYTES) continue;
+        if (record.companion_keys !== undefined) {
+          const companion = snapshotCompanionKeys(record.companion_keys.map(pair => {
+            if (!Array.isArray(pair) || pair.length !== 2) throw new Error("invalid journal companion pair");
+            return [unpackText(pair[0]), pair[1] === null ? null : unpackText(pair[1])];
+          }));
+          if (companion.denied) continue;
+          record.companion_keys = companion.keys;
+        }
         const e = record.entry;
         if (record.key === key && typeof record.storeId === "string" && e && typeof e.id === "string" && Number.isSafeInteger(e.seq)
           && typeof e.op === "string" && Array.isArray(e.new_ids) && e.new_ids.every(id => typeof id === "string")
@@ -215,8 +236,10 @@ export class AdmissionJournal {
       const requested = request.entry as Entry;
       const entry = { ...requested, seq: this.sequence = Math.max(this.sequence + 1, requested.seq) };
       const key = `${prefix(this.name)}${encodeURIComponent(this.storeId)}:${entry.id}`;
-      const record = JSON.parse(JSON.stringify({ key, storeId: this.storeId, entry, authority: this.authority?.capture(), companion_keys: companion.keys })) as AdmissionRecord;
-      const text = JSON.stringify(record);
+      const packed = companion.keys?.map(([key, value]) => [packText(key), value === null ? null : packText(value)]);
+      const text = JSON.stringify({ key, storeId: this.storeId, entry, authority: this.authority?.capture(), companion_keys: packed });
+      const record = JSON.parse(text) as AdmissionRecord;
+      if (companion.keys) record.companion_keys = companion.keys;
       if (intentBytes(record, text) > RECORD_BYTES) return refuse("mutation admission exceeds 64 KiB; reduce the arguments before retrying");
       const held = keys(store).filter(key => key.startsWith(prefix(this.name)));
       const total = held.reduce((n, key) => n + bytes(key) + bytes(store.getItem(key) ?? ""), 0);
@@ -358,6 +381,10 @@ export class AdmissionJournal {
     if (backend !== undefined && state.ok?.adoption_capture?.["device:backend-identity"] !== backend) return { denied: identityRefusal(false) };
     const binding = journalStoreBinding(storeId, state.ok?.store_id);
     if (binding !== "allow") return { denied: bindingRefusal(binding) };
+    if (hasCompanionKeys(companionKeys)) {
+      const denied = companionKeysSupportRefusal(yield companionKeysProbe);
+      if (denied) return { denied };
+    }
     const next = yield { op: "next_submission" };
     if (next.denied) return next;
     const floor = yield { op: "meta", key: "server-clock-floor" };

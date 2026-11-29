@@ -321,6 +321,10 @@ export function awaitBoundary() {
   }));
 }
 
+// Companion key admission adds a non-writing capability probe on feature use.
+// Web puts it in the existing journal plan. Native checks before committing
+// an ordinary admit. The existing delivery await sites and fault recipes stay.
+
 // Account deletion (2026-10-31): auth.ts gained deleteAccount's two awaits (the
 // POST /auth/delete fetch and its body read) and app.ts one, `await live.logout()`
 // in app.auth.deleteAccount() after the server confirmed. All three sit on the

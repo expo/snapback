@@ -2,8 +2,8 @@ import { defaultFetch } from "#fetch";
 import { acquisitionProgress } from "./acquisition.ts";
 import { act } from "./actions.ts";
 import { admissionAuthorityKey, attachAdmissionAuthority } from "./admission-authority.ts";
-import { admitNow, failedAdmission, mutationEntry } from "./admission.ts";
-import { snapshotCompanionKeys } from "./companion-keys.ts";
+import { admissionCapture, admitNow, failedAdmission, mutationEntry } from "./admission.ts";
+import { companionKeysProbe, companionKeysSupportRefusal, snapshotCompanionKeys } from "./companion-keys.ts";
 import { storeLock } from "./app-storage.ts";
 import { assetQueue } from "./asset-download.ts";
 import { assetReader, readAsset } from "./asset-progress.ts";
@@ -928,8 +928,14 @@ export async function createLocalClient(options: LocalOptions): Promise<LocalCli
     }
   }
   let reconcileNeeded = false; // @ref LLP 3000.019#3.3 — failed housekeeping retries without gating dispatch.
-  const receiptCall = (request: Record<string, unknown>) => terminalDeviceCall(
-    committed => call(request, undefined, committed), () => { reconcileNeeded = true; retryFlush(); });
+  const receiptCall = (request: Record<string, unknown>) => terminalDeviceCall(committed => {
+    const dispatch = () => call(request, undefined, committed);
+    if (request.op !== "admit" || !request.companion_keys || !core || core[admissionCapture]) return dispatch();
+    return core.call(companionKeysProbe).then(reply => {
+      const denied = companionKeysSupportRefusal(reply);
+      return denied ? { denied } : dispatch();
+    });
+  }, () => { reconcileNeeded = true; retryFlush(); });
   let retry: ReturnType<typeof setTimeout> | undefined;
   let retryMs = 250;
   let retryAfterMs = 0, retryOverload = false;

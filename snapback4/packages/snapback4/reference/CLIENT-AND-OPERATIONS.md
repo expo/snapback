@@ -1810,7 +1810,9 @@ contains a key and a text value, or `null` to delete. An id already in the outbo
 keeps the first admission's edits. Read the key through the device's existing
 metadata read. The list is scoped to the admitting store. The device reserves
 `write-history` and `server-clock-floor`. The online-only tier and upload
-admission refuse companion keys.
+admission refuse companion keys. The local runtime must support the companion
+field. An older device refuses the write with `E_ADMISSION_KEYS` so you can
+rebuild the device and retry.
 
 `webDevice()` stores wasm bytes by SHA-256 digest in IndexedDB and opens from
 them without a network fetch on reload. It also persists the compiled backend

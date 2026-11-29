@@ -8,7 +8,9 @@ import test from 'node:test';
 import { createLocalClient } from '../dist/local.js';
 import { createClient } from '../dist/client.js';
 import { memoryPersistence, webDevice } from '../dist/web.js';
+import { AdmissionJournal } from '../dist/web-journal.js';
 import { wasm, backend, snapshot } from './helpers/delivery-fixture.mjs';
+import { fixture } from './delivery-fault-fixture.mjs';
 import { hangBudget } from './helpers/wait.mjs';
 
 const send = { kind: 'mutation', name: 'send' };
@@ -61,6 +63,53 @@ test('the online-only client refuses companion keys before dispatch', async t =>
   assert.deepEqual(await client.pendingWrites(), []);
 });
 
+test('a dispatched mutation carries its original arguments without companion metadata', { timeout: hangBudget(10) }, async t => {
+  const host = await fixture(t);
+  const write = await host.client.mutate(send, args, { companionKeys: [['selection', 'device-only-value']] });
+  assert.equal(write.state, 'sent', JSON.stringify(write));
+  assert.equal(host.sends.length, 1);
+  assert.deepEqual(host.sends[0].args, args);
+  assert.ok(!JSON.stringify(host.sends[0]).includes('device-only-value'));
+  assert.equal((await host.core.call({ op: 'meta', key: 'selection' })).ok, 'device-only-value');
+});
+
+test('an older native dispatcher cannot admit by ignoring the companion field', { timeout: hangBudget(10) }, async t => {
+  const opener = webDevice({ wasm, persist: memoryPersistence() });
+  let core;
+  const client = await createLocalClient({ url, persona: 'alice', fetch: async () => { throw new TypeError('offline fixture'); },
+    device: { async open(name) {
+      core = await opener.open(name, backend);
+      await core.call({ ...snapshot, page: { ...snapshot.page, store_id: 'companion-store' } });
+      return { close: () => core.close(), call({ companion_keys, ...request }, committed) {
+        if (request.op === 'admit' && !request.entry) return Promise.resolve({ denied: { code: 'E_INPUT' } });
+        return core.call(request, committed);
+      } };
+    } },
+  });
+  t.after(() => client.close());
+  const write = await client.mutate(send, args, { waitSeconds: 0, companionKeys: [['selection', 'next']] });
+  assert.equal(write.why?.code, 'E_ADMISSION_KEYS', JSON.stringify(write));
+  assert.deepEqual((await core.call({ op: 'queued' })).ok, []);
+});
+
+test('web live and recovered admissions require a dispatcher that recognizes the field', async () => {
+  const journal = new AdmissionJournal('older-web', true);
+  let admitted = 0;
+  const call = async request => {
+    if (request.op === 'sync_state') return { ok: { store_id: 'older-web' } };
+    if (request.op === 'next_submission') return { ok: 1 };
+    if (request.op === 'meta') return { ok: null };
+    if (!request.entry) return { denied: { code: 'E_INPUT' } };
+    admitted++;
+    return { ok: request.entry };
+  };
+  for (const replay_candidate of [false, true]) {
+    const result = await journal.admitWith(call, { id: 'older-write', now: 1, replay_candidate }, 'older-web', undefined, undefined, [['selection', 'next']]);
+    assert.equal(result.denied?.code, 'E_ADMISSION_KEYS', JSON.stringify(result));
+  }
+  assert.equal(admitted, 0);
+});
+
 async function worker(directory, mode, kill = false) {
   const child = fork(new URL('./helpers/companion-crash-worker.mjs', import.meta.url), [directory, mode], { stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
   let stderr = '';
@@ -109,4 +158,14 @@ test('a killed web journal recovers the outbox and companion keys together', { t
     'after-write', 'before-commit', 'after-commit', 'after-call'];
   for (const cut of cuts) await scenario(cut, true);
   t.diagnostic(`${cuts.length + 1} process kills, including every change in the durable batch`);
+});
+
+test('the web journal recovers the full UTF-8 value bound even for escaped text', { timeout: hangBudget(10) }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'sb4-companion-bound-'));
+  try {
+    await worker(dir, 'setup');
+    await worker(dir, 'large-capture', true);
+    const result = await worker(dir, 'inspect');
+    assert.deepEqual(result, { outbox: ['companion-write'], draft: null, selection: '\0'.repeat(64 * 1024) });
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });

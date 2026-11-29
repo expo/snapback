@@ -103,6 +103,10 @@
     "count": 0,
     "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
   },
+  "companion-keys.ts": {
+    "count": 0,
+    "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
   "contract.ts": {
     "count": 0,
     "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
@@ -605,7 +609,7 @@
   },
   "web-journal.ts": {
     "count": 12,
-    "sha256": "08b580d8a7b91fc5e534da233e5361364d87c34b77890caca8b03249ba9a6a20"
+    "sha256": "bd60929eebda8778fca0d3832280f24760db5ae7e6c7ee8a65b908e65101b02e"
   },
   "web-ownership.ts": {
     "count": 10,
@@ -637,7 +641,7 @@
   },
   "web-worker-device.ts": {
     "count": 39,
-    "sha256": "44b582042c1eaebfee68d04cc8167ea07f45203e82d2a6d2f0656a5b88778eb0"
+    "sha256": "9173d4db1e2a4d9cac8ddfa8a56a299aeccbaac403347377b8e9161f1348b110"
   },
   "web-worker-host.ts": {
     "count": 27,
