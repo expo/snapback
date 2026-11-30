@@ -23,20 +23,23 @@ recorded outside the packet. A restart is a separate event.
 
 | First-pass count | Histories |
 | --- | ---: |
-| Walk histories represented in the SQLite replay | 132,118 |
+| Histories independently replayed, each on fresh SQLite | **132,118** |
 | Complete histories, byte-for-byte equal at every door | **130,541** |
 | Histories stopped at the first interrupted exchange | 1,577 |
 | Stopped histories with an equal prefix | 1,577 |
 | Complete histories with a differing exchange | **0** |
 
-The first pass replayed **1,623 distinct complete door transcripts** from
-fresh file-backed SQLite servers. Exact duplicate transcripts account for
-the remaining lines in the table. The distinct set has 1,205 complete
-histories and 418 stopped histories, with every compared exchange equal.
-The per-line independent run is in progress. Across all lines before the
-first stop, there are 196,150 request comparisons, 24,598 other-writer
-comparisons, and 8,266 restarts. The recorder as a whole saw 203,831
-requests, 25,800 other-writer calls, 8,793 restarts, and 1,746 stops.
+The first count used **1,623 distinct door transcripts** and their exact
+multiplicities. The distinct set has 1,205 complete histories and 418
+stopped histories. The independent run then replayed all **132,118**
+lines, using a fresh file-backed server for each, and confirmed every
+count. It finished in 3,316.14 seconds with eight replay workers.
+The final recorder also produced the same census in a separate run.
+
+Before the first stop, the independent run compared **220,748 exchanges**,
+including 196,150 requests and 24,598 other-writer calls, and reopened
+SQLite 8,266 times. The recorder as a whole saw 203,831 requests, 25,800
+other-writer calls, 8,793 restarts, and 1,746 stops.
 
 Every first-difference group has count **0** in both the complete
 histories and the prefixes before stops: reply tag, base, served cut,
@@ -101,7 +104,7 @@ differ in image count. All 133 outcome-tag changes start with stub
 refusal, a later response can omit the tombstone that the write bit
 would have required.
 
-A smallest example is `seeded_prefixes_drain`, memory seed 42, depth 17,
+A small example is `seeded_prefixes_drain`, memory seed 42, depth 17,
 exchange 6. The stub stops after the snapshot of numbered append
 `a += "b"`, then the other writer removes `a`. The stub replays the
 accepted outcome, and rollback SQLite tries the append against the
@@ -330,15 +333,16 @@ done
 walk
 core numbered -- --test-threads=1 --nocapture
 ./ref-check --verbose
-cargo fmt --manifest-path snapback6/Cargo.toml -p notes-walk
-cargo fmt --manifest-path snapback4/Cargo.toml -p snapback4-core
 git diff --check
 ```
 
 For this run the raw default transcript is
 `snapback4/target/eq1-doors.b5TKUa`, SHA-256
 `198a1beb8f30d0ff3eac70bdeeac3f9765cd92914bb92a41488b1ee6a95c37f7`.
-The file is a local test output. Detail files retain the full input and
+The checksum identifies this local test output. Line order may vary
+across captures. The independent replay log is
+`snapback4/target/eq1-full.log` and its difference file is empty.
+Detail files retain the full input and
 both answers for every differing exchange. The independent
 original-stub versus rollback results are in
 `snapback4/target/eq1-independent-rollback.jsonl`. Byte ranges are
@@ -357,8 +361,14 @@ zero-based, half-open positional offsets, including any unmatched suffix.
   three prefix-probe comparisons also passed.
 - `./ref-check --verbose` passed with 0 errors and 0 unchecked
   references. `git diff --check` passed.
+- Formatting used `cargo fmt --manifest-path snapback6/Cargo.toml -p notes-walk`
+  and `cargo fmt --manifest-path snapback4/Cargo.toml -p snapback4-core`.
+  Formatting changes to unrelated files were removed.
+- The first counted report landed at minute 11. The full independent
+  replay finished at minute 62.
 - `b60103c58a` merged the existing comparison recorder from `sb6/road`.
 - `b3b093e121` added the default transcript recorder.
 - `6ed9f00913` added byte replay and the first counted report.
 - `88d2d69afb` added the normalization controls and stop comparison.
 - `315dee4922` added a check that an earlier header difference wins over a malformed image order.
+- `a063d405f2` recorded the independent stop policy replays.
