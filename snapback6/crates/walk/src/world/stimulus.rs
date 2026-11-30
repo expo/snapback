@@ -94,6 +94,12 @@ impl World {
                     Action::Edit(Edit::Replace(id, format!("changed {arg}"))),
                 )
             }
+            // A title too long for a note that is missing: the operation's reason wins.
+            16 => self.action(
+                None,
+                Action::Edit(Edit::Replace("absent".into(), "x".repeat(65))),
+            ),
+            17 => self.other(&Edit::Replace("absent".into(), "x".repeat(65))),
             _ => Err(format!("unknown application boundary {arg}")),
         }
     }

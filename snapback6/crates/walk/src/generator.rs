@@ -265,7 +265,7 @@ pub(super) fn generated(seed: u64, depth: usize) -> Vec<Event> {
                 ResponseVariant(arg % REPLY_VARIANTS),
                 Response(0),
             ],
-            22 => vec![Boundary(arg % 16)],
+            22 => vec![Boundary(arg % 18)],
             23 => vec![Second(arg % 6)],
             _ => vec![Event::from_pair(random.next() % WIDTH, arg).unwrap()],
         };
@@ -335,6 +335,7 @@ fn application_inputs() -> Vec<Vec<Event>> {
             Boundary(14),
             Boundary(15),
         ],
+        vec![Boundary(16), Boundary(17), Send, Request(0), Response(0)],
         vec![Other(0), Add(1), Send, Request(0), Response(1), Retry],
         vec![Other(0), Kill, Arm(4), Reopen],
         vec![Other(0), Kill, Arm(84), Reopen],
