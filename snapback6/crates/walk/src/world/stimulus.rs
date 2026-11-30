@@ -46,8 +46,11 @@ impl World {
     pub(super) fn offer_envelope(&mut self, arg: u8) -> Check {
         let (request, packet) = stimulus::envelope(Peer(INCARNATION, INSTALLATION), arg);
         if request {
-            self.model
-                .delivered_request(&packet, Turn::Complete, || self.server.respond(&packet))?;
+            let judged = self
+                .model
+                .delivered_request(&packet, Turn::Complete, || self.server.respond(&packet));
+            crate::compare::reference(&self.judges, &judged);
+            judged?;
             Ok(())
         } else {
             self.deliver_response(&packet)

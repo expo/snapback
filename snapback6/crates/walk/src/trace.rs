@@ -126,12 +126,39 @@ pub(crate) fn replay(
     faults: Faults,
     totals: &mut Totals,
 ) -> Result<(), Failure> {
+    crate::compare::label(Some(serde_json::json!({
+        "seed": seed,
+        "kind": kind.name(),
+        "client": format!("{:?}", faults.client),
+        "server": format!("{:?}", faults.server),
+        "history": encode(events),
+        "depth": events.len(),
+    })));
+    let mut judges = None;
+    let result = replaying(seed, events, kind, faults, totals, &mut judges);
+    if let Some(judges) = judges {
+        let finding = result.as_ref().err().map(|failure| failure.finding.clone());
+        judges.borrow_mut().emit(finding.as_deref());
+    }
+    crate::compare::label(None);
+    result
+}
+
+fn replaying(
+    seed: u64,
+    events: &[Event],
+    kind: Kind,
+    faults: Faults,
+    totals: &mut Totals,
+    judges: &mut crate::compare::Shared,
+) -> Result<(), Failure> {
     let mut world = attempt(|| World::new(kind, faults)).map_err(|finding| Failure {
         seed,
         prefix: vec![],
         drain: vec![],
         finding,
     })?;
+    judges.clone_from(&world.judges);
     for (index, event) in events.iter().enumerate() {
         attempt(|| world.event(*event)).map_err(|finding| Failure {
             seed,

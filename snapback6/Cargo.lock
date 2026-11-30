@@ -292,6 +292,7 @@ dependencies = [
  "exact-store-memory",
  "exact-store-sqlite",
  "notes-reference",
+ "notes-server-judge-b",
  "serde",
  "serde_json",
  "sha2",

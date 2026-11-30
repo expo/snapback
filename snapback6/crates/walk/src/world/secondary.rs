@@ -114,10 +114,11 @@ impl World {
                         false,
                     )?
                     .ok_or("second client refused to send")?;
-                let reply = self
+                let judged = self
                     .model
-                    .delivered_request(&bytes, Turn::Complete, || self.server.respond(&bytes))?
-                    .ok_or("second client needs a reply")?;
+                    .delivered_request(&bytes, Turn::Complete, || self.server.respond(&bytes));
+                crate::compare::reference(&self.judges, &judged);
+                let reply = judged?.ok_or("second client needs a reply")?;
                 second.model.delivered_response(&reply, || {
                     let actual = second.owner.install(&reply).map_err(client_error);
                     (second.host.take_record(), actual)

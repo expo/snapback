@@ -6,6 +6,7 @@ publish = false
 
 [dev-dependencies]
 notes-reference = { path = "../reference" }
+notes-server-judge-b = { path = "../judge-b" }
 exact-collection.workspace = true
 exact-collection-api.workspace = true
 exact-store-api.workspace = true

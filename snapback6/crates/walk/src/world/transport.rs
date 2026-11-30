@@ -81,14 +81,16 @@ impl World {
                 "other between decisions and snapshot".into(),
             )),
         };
-        let result = match (turn == Turn::Complete, self.server.stops()) {
+        let judged = match (turn == Turn::Complete, self.server.stops()) {
             (false, Some(stops)) => self
                 .model
-                .delivered_request(packet, turn.clone(), || stops.respond_at(packet, turn))?,
+                .delivered_request(packet, turn.clone(), || stops.respond_at(packet, turn)),
             _ => self
                 .model
-                .delivered_request(packet, Turn::Complete, || self.server.respond(packet))?,
+                .delivered_request(packet, Turn::Complete, || self.server.respond(packet)),
         };
+        crate::compare::reference(&self.judges, &judged);
+        let result = judged?;
         if let Some(reply) = result {
             if Reply::decode(&reply).is_ok_and(|(peer, _)| peer.1 != super::INSTALLATION) {
                 return Ok(());
