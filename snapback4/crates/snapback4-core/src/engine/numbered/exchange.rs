@@ -1,8 +1,8 @@
 use super::{
     Error, RefusedExchange,
     packets::{
-        EVIDENCE_LIMIT, IMAGE_LIMIT, Image, Outcome, Refusal, Reply, Request, Response, Submission,
-        chain_start,
+        EVIDENCE_LIMIT, Edit, IMAGE_LIMIT, Image, Outcome, Refusal, Reply, Request, Response,
+        Submission, chain_start,
     },
     program,
 };
@@ -27,6 +27,7 @@ pub(super) fn send(
     host: ProgramHost<'_>,
     store: &mut AnyStore,
     request: &Request,
+    other_before_snapshot: Option<&Edit>,
 ) -> Result<Encoded, Error> {
     let tx = store.transaction()?;
     let ledger = tx.numbered()?;
@@ -48,6 +49,15 @@ pub(super) fn send(
             frontier.chain = submission.chain;
         }
     }
+    if let Some(edit) = other_before_snapshot
+        && edit.validate_id().is_ok()
+        && let Outcome::Accepted { wrote } = program::run(&host, &tx, edit, "other", 0)?
+    {
+        cut = next_cut(cut)?;
+        if wrote {
+            ledger.mark_change(edit.id(), cut)?;
+        }
+    }
     if frontier != before {
         ledger.set_frontier(&request.installation, frontier)?;
     }
@@ -59,7 +69,7 @@ pub(super) fn send(
     // writes. Returning an error here drops and rolls back the SQLite writer.
     let images = collect_images(&tx, &ledger, request.base)?;
     let bytes = sync_packet(&tx, &ledger, request, cut, frontier, images)?;
-    if frontier != before {
+    if frontier != before || cut != prior_cut {
         tx.commit()?;
     }
     Ok(bytes)

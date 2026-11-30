@@ -107,11 +107,22 @@ impl Server {
     }
 
     fn respond_v1(&mut self, bytes: &[u8], after_images: impl FnOnce()) -> Result<Vec<u8>, Error> {
+        self.respond_v1_at(bytes, after_images, None)
+    }
+
+    // The walk can schedule a typed edit between decisions and the response snapshot.
+    fn respond_v1_at(
+        &mut self,
+        bytes: &[u8],
+        after_images: impl FnOnce(),
+        other_before_snapshot: Option<&Edit>,
+    ) -> Result<Vec<u8>, Error> {
         let request = Request::decode(bytes).map_err(|_| RefusedExchange::InvalidPacket)?;
         if request.incarnation != self.incarnation {
             return Err(RefusedExchange::WrongPeer.into());
         }
-        let reply = if request.run.is_empty() && request.ack == 0 {
+        let reply = if request.run.is_empty() && request.ack == 0 && other_before_snapshot.is_none()
+        {
             let tx = self.engine.store.read_transaction()?;
             let reply = exchange::read(&tx, &request, after_images)?;
             tx.rollback()?;
@@ -120,7 +131,7 @@ impl Server {
             let (host, store) = program::host_and_store(&mut self.engine);
             // The host needs only the evaluator's fields. Borrow the writer
             // separately, with the same admission fence as a serial batch.
-            exchange::send(host, store, &request)?
+            exchange::send(host, store, &request, other_before_snapshot)?
         };
         self.custody.expose(reply.cut)?;
         Ok(reply.bytes)

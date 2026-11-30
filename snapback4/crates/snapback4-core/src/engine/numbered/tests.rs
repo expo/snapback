@@ -13,6 +13,7 @@ use std::{
 };
 
 mod conformance;
+mod equality;
 mod legacy;
 mod restore;
 mod snapshot;
@@ -57,12 +58,16 @@ struct RealDoors<'a> {
 
 impl RealDoors<'_> {
     fn at(directory: &Directory) -> Self {
+        Self::at_peer(directory, INCARNATION, ALICE)
+    }
+
+    fn at_peer(directory: &Directory, incarnation: u64, installation: Installation) -> Self {
         let deployment = directory.path().join("deployment");
         fs::create_dir(&deployment).unwrap();
         let path = deployment.join(STORE_FILE);
         let witness = directory.path().join(WITNESS_FILE);
         let engine = create_engine(&path);
-        let server = Server::create(engine, &witness, INCARNATION, ALICE).unwrap();
+        let server = Server::create(engine, &witness, incarnation, installation).unwrap();
         Self::from_server(server, path, witness)
     }
 
