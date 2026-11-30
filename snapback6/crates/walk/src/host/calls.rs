@@ -2,7 +2,7 @@ use super::WITNESS;
 use exact_store_api::{Batch, Durability, Operation, Range, Refusal, Space, Store, Value};
 use exact_store_faults::NativeOp;
 use exact_store_file_host::NativeDirectory;
-use notes_reference::{Commit, CommitResult, HostFault, StoreTrace};
+use notes_reference::{Commit, CommitResult, HostFault, OpenFault, StoreTrace};
 use std::{cell::RefCell, rc::Rc};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -198,9 +198,23 @@ pub(crate) struct Probe {
     pub(super) controls: Controls,
 }
 
+impl Probe {
+    fn open_read<T>(&self, key: &[u8], family: u8, result: &Result<T, Refusal>) {
+        if result.is_err()
+            && let [b'C', 1, a, b, c, d, kind] = key
+            && *kind == family
+        {
+            self.controls.borrow_mut().record.open_fault =
+                Some(OpenFault::Descriptor(u32::from_be_bytes([*a, *b, *c, *d])));
+        }
+    }
+}
+
 impl Store for Probe {
     fn get(&self, key: &[u8]) -> Result<Option<Value>, Refusal> {
-        run(&self.controls, Call::Get, false, || self.inner.get(key))
+        let result = run(&self.controls, Call::Get, false, || self.inner.get(key));
+        self.open_read(key, 7, &result);
+        result
     }
 
     fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Value>>, Refusal> {
@@ -214,9 +228,13 @@ impl Store for Probe {
         range: Range<'_>,
         visit: &mut dyn FnMut(&[u8], &[u8]) -> bool,
     ) -> Result<(), Refusal> {
-        run(&self.controls, Call::Range, false, || {
+        let result = run(&self.controls, Call::Range, false, || {
             self.inner.range(range, visit)
-        })
+        });
+        if let std::ops::Bound::Included(key) = range.lo {
+            self.open_read(key, 4, &result);
+        }
+        result
     }
 
     fn commit(&mut self, batch: &Batch, durability: Durability) -> Result<(), Refusal> {

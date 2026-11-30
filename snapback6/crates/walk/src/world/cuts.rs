@@ -18,14 +18,12 @@ impl World {
         self.event(Event::Save(3))?;
         let (steps, images) = self.host.save_images(baseline);
         let saved = self.model.clone();
-        let recovery = self.recovery;
         let granted = self.grant;
         let handles = self.handles.clone();
         let count = images.len();
         for (index, image) in images.iter().enumerate() {
             self.kill();
             self.model = saved.clone();
-            self.recovery = recovery;
             self.grant = granted;
             self.handles.clone_from(&handles);
             self.host.restore_file_image(image);

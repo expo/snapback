@@ -24,6 +24,12 @@ pub(crate) enum Event {
     RestartServer,
     FinalAck,
     ReopenDurable,
+    Dismiss(u8),
+    RequestVariant(u8),
+    ResponseVariant(u8),
+    Envelope(u8),
+    Boundary(u8),
+    Second(u8),
 }
 
 pub(crate) const WIDTH: u8 = 20;
@@ -53,6 +59,12 @@ impl Event {
             19 => Self::RestartServer,
             20 => Self::FinalAck,
             21 => Self::ReopenDurable,
+            22 => Self::Dismiss(arg),
+            23 => Self::RequestVariant(arg),
+            24 => Self::ResponseVariant(arg),
+            25 => Self::Envelope(arg),
+            26 => Self::Boundary(arg),
+            27 => Self::Second(arg),
             _ => return None,
         })
     }
@@ -81,6 +93,12 @@ impl Event {
             Self::RestartServer => (19, 0),
             Self::FinalAck => (20, 0),
             Self::ReopenDurable => (21, 0),
+            Self::Dismiss(arg) => (22, arg),
+            Self::RequestVariant(arg) => (23, arg),
+            Self::ResponseVariant(arg) => (24, arg),
+            Self::Envelope(arg) => (25, arg),
+            Self::Boundary(arg) => (26, arg),
+            Self::Second(arg) => (27, arg),
         }
     }
 }

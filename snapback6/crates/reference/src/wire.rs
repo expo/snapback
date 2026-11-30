@@ -2,9 +2,14 @@ use crate::{Chain, Check, Edit, Row, Verdict, WriteId};
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Peer(pub u64, pub [u8; 16]);
+pub struct Peer(pub u64, pub [u8; 16]);
 
 impl Peer {
+    fn encode(self, out: &mut Vec<u8>) {
+        number(out, self.0);
+        out.extend(self.1);
+    }
+
     pub fn origin(self) -> Chain {
         hash(&[b"road1/chain", &self.1, &self.0.to_be_bytes()])
     }
@@ -25,7 +30,7 @@ fn hash(segments: &[&[u8]]) -> Chain {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct Entry {
+pub struct Entry {
     pub number: u64,
     pub id: WriteId,
     pub digest: Chain,
@@ -46,6 +51,10 @@ impl Entry {
         if let Some(text) = text {
             bytes(&mut operation, text.as_bytes());
         }
+        Self::raw(number, id, operation, previous)
+    }
+
+    pub fn raw(number: u64, id: WriteId, operation: Vec<u8>, previous: Chain) -> Self {
         let digest = hash(&[b"road1/submission", &id, &operation]);
         Self {
             number,
@@ -79,14 +88,30 @@ impl Entry {
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct Request {
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Request {
     pub base: u64,
     pub ack: u64,
     pub entries: Vec<Entry>,
 }
 
 impl Request {
+    pub fn encode(&self, peer: Peer) -> Vec<u8> {
+        let mut out = vec![1];
+        peer.encode(&mut out);
+        number(&mut out, self.base);
+        number(&mut out, self.ack);
+        count(&mut out, self.entries.len());
+        for entry in &self.entries {
+            number(&mut out, entry.number);
+            out.extend(entry.id);
+            out.extend(entry.digest);
+            out.extend(entry.chain);
+            bytes(&mut out, &entry.operation);
+        }
+        out
+    }
+
     pub fn decode(raw: &[u8]) -> Check<(Peer, Self)> {
         let mut input = Input(raw);
         if raw.len() > 512 * 1024 || input.one()? != 1 {
@@ -124,8 +149,8 @@ impl Request {
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct Reply {
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Reply {
     pub tag: u8,
     pub base: u64,
     pub cut: u64,
@@ -136,6 +161,35 @@ pub(crate) struct Reply {
 }
 
 impl Reply {
+    pub fn encode(&self, peer: Peer) -> Vec<u8> {
+        let mut out = vec![2, self.tag];
+        peer.encode(&mut out);
+        number(&mut out, self.base);
+        number(&mut out, self.cut);
+        number(&mut out, self.frontier);
+        out.extend(self.chain);
+        count(&mut out, self.images.len());
+        for (id, row) in &self.images {
+            bytes(&mut out, id.as_bytes());
+            out.push(u8::from(row.is_some()));
+            if let Some(row) = row {
+                bytes(&mut out, row.title.as_bytes());
+                bytes(&mut out, row.body.as_bytes());
+            }
+        }
+        count(&mut out, self.outcomes.len());
+        for (at, verdict) in &self.outcomes {
+            number(&mut out, *at);
+            match verdict {
+                Verdict::Unchanged => out.push(1),
+                Verdict::Wrote => out.push(2),
+                Verdict::Refused(reason) => out.extend([3, *reason]),
+                Verdict::Either => unreachable!("an unchanged decision needs a wire bit"),
+            }
+        }
+        out
+    }
+
     pub fn decode(raw: &[u8]) -> Check<(Peer, Self)> {
         let mut input = Input(raw);
         if raw.len() > 512 * 1024 || input.one()? != 2 {
@@ -263,4 +317,8 @@ fn count(out: &mut Vec<u8>, n: usize) {
 fn bytes(out: &mut Vec<u8>, value: &[u8]) {
     count(out, value.len());
     out.extend(value);
+}
+
+fn number(out: &mut Vec<u8>, n: u64) {
+    out.extend(n.to_be_bytes());
 }

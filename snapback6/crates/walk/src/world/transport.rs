@@ -1,6 +1,8 @@
 use super::{Check, SECOND_INSTALLATION, World};
-use crate::wire;
-use notes_reference::{Edit, Turn};
+use notes_reference::{
+    Edit, Turn,
+    wire::{Entry, Peer, Reply, Request},
+};
 use std::collections::VecDeque;
 
 pub(super) type Packet = Vec<u8>;
@@ -38,7 +40,7 @@ impl Queue {
 impl World {
     pub(super) fn send(&mut self, final_ack: bool) -> Check {
         let packet = self.owner.as_ref().unwrap().request();
-        self.model.sent_request(
+        let canonical = self.model.sent_request(
             packet
                 .as_ref()
                 .map(Vec::as_slice)
@@ -46,7 +48,7 @@ impl World {
             &self.host.take_record(),
             final_ack,
         )?;
-        if let Ok(packet) = packet {
+        if let Some(packet) = canonical {
             self.archived.push(packet.clone());
             self.requests.ready.push_back(packet);
         }
@@ -79,18 +81,16 @@ impl World {
                 "other between decisions and snapshot".into(),
             )),
         };
-        let result = match self.server.stops() {
-            Some(stops) => self
+        let result = match (turn == Turn::Complete, self.server.stops()) {
+            (false, Some(stops)) => self
                 .model
                 .delivered_request(packet, turn.clone(), || stops.respond_at(packet, turn))?,
-            None => self
+            _ => self
                 .model
                 .delivered_request(packet, Turn::Complete, || self.server.respond(packet))?,
         };
         if let Some(reply) = result {
-            if wire::Response::decode(&reply)
-                .is_ok_and(|response| response.installation != super::INSTALLATION)
-            {
+            if Reply::decode(&reply).is_ok_and(|(peer, _)| peer.1 != super::INSTALLATION) {
                 return Ok(());
             }
             self.last_response = Some(reply.clone());
@@ -129,56 +129,44 @@ impl World {
 
 // Transport variation preserves the original digest and chain for the changed operation.
 fn request_variant(packet: &[u8], variant: u8) -> Option<Vec<u8>> {
-    let mut request = wire::Request::decode(packet).ok()?;
+    let (mut peer, mut request) = Request::decode(packet).ok()?;
     match variant {
-        0 if request.run.len() >= 2 => {
-            request.run.remove(0);
+        0 if request.entries.len() >= 2 => {
+            request.entries.remove(0);
         }
         0 => return None,
-        1 => request.run.first_mut()?.chain[0] ^= 1,
+        1 => request.entries.first_mut()?.chain[0] ^= 1,
         2 => {}
-        3 if !request.run.is_empty() => {}
+        3 if !request.entries.is_empty() => {}
         3 => return None,
-        4 => {
-            let operation = &mut request.run.first_mut()?.operation;
-            let changed = operation
-                .iter_mut()
-                .skip(3)
-                .rev()
-                .find(|byte| byte.is_ascii_alphabetic())?;
-            *changed = if *changed == b'x' { b'y' } else { b'x' };
-        }
-        5 => request.installation[0] ^= 1,
-        6 => request.incarnation ^= 1,
-        8 => {
-            if request.run.is_empty() {
-                return None;
-            }
-            request.run.truncate(1);
-        }
+        4 => change_operation(&mut request.entries.first_mut()?.operation)?,
+        5 => peer.1[0] ^= 1,
+        6 => peer.0 ^= 1,
+        8 if !request.entries.is_empty() => request.entries.truncate(1),
+        8 => return None,
         7 | 9 => {
-            request.installation = SECOND_INSTALLATION;
+            peer.1 = SECOND_INSTALLATION;
             request.base = 0;
             request.ack = 0;
-            request.run.truncate(1);
-            let item = request.run.first_mut()?;
-            item.number = 1;
+            request.entries.truncate(1);
+            let item = request.entries.first_mut()?;
+            let mut operation = item.operation.clone();
             if variant == 9 {
-                let changed = item
-                    .operation
-                    .iter_mut()
-                    .skip(3)
-                    .rev()
-                    .find(|byte| byte.is_ascii_alphabetic())?;
-                *changed = if *changed == b'x' { b'y' } else { b'x' };
-                item.digest = wire::submission_digest(item.write_id, &item.operation);
+                change_operation(&mut operation)?;
             }
-            item.chain = wire::chain_next(
-                wire::chain_start(request.installation, request.incarnation),
-                item.digest,
-            );
+            *item = Entry::raw(1, item.id, operation, Peer(peer.0, peer.1).origin());
         }
         _ => return None,
     }
-    request.encode().ok()
+    Some(request.encode(peer))
+}
+
+fn change_operation(operation: &mut [u8]) -> Option<()> {
+    let changed = operation
+        .iter_mut()
+        .skip(3)
+        .rev()
+        .find(|byte| byte.is_ascii_alphabetic())?;
+    *changed = if *changed == b'x' { b'y' } else { b'x' };
+    Some(())
 }

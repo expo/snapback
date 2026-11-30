@@ -1,6 +1,6 @@
 use crate::{
-    Check, Model, Row, StoreTrace, Verdict, WriteId,
-    image::{HostFault, Saved},
+    Check, Edit, Model, Row, StoreTrace, WriteId,
+    image::{Change, HostFault, Saved},
     require,
 };
 use std::fmt::Debug;
@@ -8,10 +8,11 @@ use std::fmt::Debug;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ClientError {
     InvalidWire,
-    Store(String),
+    Store(HostFault),
+    HostFault(HostFault),
     Collection(String),
     Descriptor(String),
-    OpenStore { collection: u32, remedy: String },
+    OpenStore { collection: u32, remedy: HostFault },
     LostAuthority,
     DamagedJournal,
     WrongPeer,
@@ -24,6 +25,7 @@ pub enum ClientError {
     MissingDraft,
     AwaitingCertification,
     AdmissionUnknown,
+    WriteIdConflict,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -31,14 +33,19 @@ pub struct Handle {
     pub installation: [u8; 16],
     pub number: u64,
     pub id: WriteId,
-    pub identity: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Admission {
-    Unknown,
-    NotSaved,
-    Saved(Handle),
+pub enum OpenFault {
+    Directory,
+    Descriptor(u32),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Write {
+    pub handle: Handle,
+    pub state: Status,
+    pub operation: Edit,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -64,14 +71,7 @@ pub(crate) fn compare<T: Debug + Eq>(call: &str, expected: T, actual: T) -> Chec
 }
 
 pub(crate) fn store_error(fault: HostFault) -> ClientError {
-    ClientError::Collection(
-        match fault {
-            HostFault::Refused => "Busy",
-            HostFault::Full => "Full",
-            HostFault::Lost => "HostFailure",
-        }
-        .into(),
-    )
+    ClientError::HostFault(fault)
 }
 
 impl Model {
@@ -80,7 +80,6 @@ impl Model {
             installation: self.peer.1,
             number: saved.entry.number,
             id: saved.entry.id,
-            identity: Some(saved.identity),
         }
     }
 
@@ -91,7 +90,7 @@ impl Model {
     ) -> Check {
         let expected = self.authority().and_then(|()| {
             let views = self.image().window();
-            if views.len() > 256 {
+            if self.image().confirmed.len() > 256 || views.len() > 256 {
                 Err(ClientError::WindowLimit)
             } else {
                 Ok(views)
@@ -117,62 +116,55 @@ impl Model {
 
     pub fn observe_log(
         &mut self,
-        actual: Result<Vec<Handle>, ClientError>,
+        actual: Result<Vec<Write>, ClientError>,
         store: &StoreTrace,
     ) -> Check {
-        let expected = self.authority().map(|()| {
+        let expected = self.writable().map(|()| {
             self.image()
-                .pending()
+                .admissions
                 .iter()
-                .map(|saved| self.saved_handle(saved))
+                .filter_map(|saved| {
+                    let state = if saved.entry.number > self.image().frontier {
+                        Status::Pending
+                    } else {
+                        Status::Refused(*self.image().refusals.get(&saved.entry.number)?)
+                    };
+                    Some(Write {
+                        handle: self.saved_handle(saved),
+                        state,
+                        operation: saved.edit.clone(),
+                    })
+                })
                 .collect()
         });
-        self.read("log listing", expected, actual, store)
+        self.read("writes", expected, actual, store)
     }
 
-    pub fn observe_recovery(
+    pub fn dismiss(
         &mut self,
-        id: WriteId,
-        actual: Result<Admission, ClientError>,
+        handle: Handle,
         store: &StoreTrace,
+        actual: Result<(), ClientError>,
     ) -> Check {
-        let expected = self.authority().map(|()| {
-            self.image()
-                .pending()
-                .iter()
-                .find(|saved| saved.entry.id == id)
-                .map_or(Admission::NotSaved, |saved| {
-                    if self.certified {
-                        Admission::Saved(self.saved_handle(saved))
-                    } else {
-                        Admission::Unknown
-                    }
-                })
-        });
-        self.read("recovery notification", expected, actual, store)
-    }
-
-    pub fn observe_rebuilt(
-        &mut self,
-        number: u64,
-        id: WriteId,
-        actual: Result<Handle, ClientError>,
-        store: &StoreTrace,
-    ) -> Check {
-        let expected = self.authority().map(|()| {
-            self.lookup(number)
-                .filter(|saved| saved.entry.id == id)
-                .map_or(
-                    Handle {
-                        installation: self.peer.1,
-                        number,
-                        id,
-                        identity: None,
-                    },
-                    |saved| self.saved_handle(saved),
-                )
-        });
-        self.read("rebuild handle", expected, actual, store)
+        let expected = self.writable();
+        let change = if expected.is_ok()
+            && self
+                .lookup(handle.number)
+                .is_some_and(|saved| self.saved_handle(saved) == handle)
+            && self.image().refusals.contains_key(&handle.number)
+        {
+            let mut next = self.image().clone();
+            next.refusals.remove(&handle.number);
+            Some(Change {
+                image: next,
+                strict: false,
+            })
+        } else {
+            None
+        };
+        self.images.apply(change, store)?;
+        let expected = self.result_after_store(expected, store, false);
+        compare("dismiss", expected, actual)
     }
 
     pub fn observe_handle(
@@ -192,28 +184,23 @@ impl Model {
     }
 
     fn handle_status(&self, handle: Handle) -> Status {
-        if handle.installation != self.peer.1 {
+        if handle.installation != self.peer.1 || !self.certified {
             return Status::Unknown;
         }
-        if handle.identity.is_none() {
-            return Status::NotSaved;
+        if handle.number <= self.image().frontier {
+            return self
+                .image()
+                .refusals
+                .get(&handle.number)
+                .map_or(Status::Accepted, |reason| Status::Refused(*reason));
         }
-        if handle.number <= self.image().frontier && !self.certified {
-            return Status::Unknown;
-        }
-        let Some(saved) = self.lookup(handle.number) else {
-            return Status::NotSaved;
-        };
-        if self.saved_handle(saved) != handle {
-            return Status::NotSaved;
-        }
-        if !self.certified {
-            return Status::Unknown;
-        }
-        match self.image().verdicts.get(&handle.number) {
-            None => Status::Pending,
-            Some(Verdict::Refused(reason)) => Status::Refused(*reason),
-            Some(_) => Status::Accepted,
+        if self
+            .lookup(handle.number)
+            .is_some_and(|saved| self.saved_handle(saved) == handle)
+        {
+            Status::Pending
+        } else {
+            Status::NotSaved
         }
     }
 

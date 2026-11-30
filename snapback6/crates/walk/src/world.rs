@@ -1,6 +1,6 @@
 use crate::{
     Client, Handle,
-    client::Faults as ClientFaults,
+    client::{Faults as ClientFaults, with_fault},
     doors::{Doors, Plain},
     events::{Event, trigger},
     host::{Host, Kind, Probe},
@@ -12,6 +12,8 @@ use std::collections::BTreeSet;
 mod actions;
 mod cuts;
 mod observations;
+mod secondary;
+mod stimulus;
 mod transport;
 
 use observations::client_error;
@@ -29,23 +31,17 @@ pub(crate) struct Faults {
     pub server: ServerFaults,
 }
 
-#[derive(Clone, Copy)]
-struct RecoveryProbe {
-    id: WriteId,
-    number: u64,
-}
-
 pub(crate) struct World {
     kind: Kind,
     faults: Faults,
     owner: Option<Client<Probe>>,
+    second: Option<secondary::Secondary>,
     server: Box<dyn Doors>,
     model: Model,
     pub host: Host,
     grant: u64,
     step: u64,
     power: bool,
-    recovery: Option<RecoveryProbe>,
     handles: Vec<Handle>,
     drafts: BTreeSet<String>,
     last_note: Option<String>,
@@ -54,8 +50,8 @@ pub(crate) struct World {
     responses: Queue,
     archived: Vec<Packet>,
     last_response: Option<Packet>,
-    previously_accepted: BTreeSet<(u64, WriteId, u64)>,
-    reverted: BTreeSet<(u64, WriteId, u64)>,
+    previously_accepted: BTreeSet<(u64, WriteId)>,
+    reverted: BTreeSet<(u64, WriteId)>,
     pub reaccepted: usize,
     pub refused_rebase_cuts: usize,
     refused_rebase: Option<u64>,
@@ -80,13 +76,13 @@ impl World {
             kind,
             faults,
             owner: None,
+            second: None,
             server,
             model: Model::new(INCARNATION, INSTALLATION),
             host: Host::new(kind),
             grant: 0,
             step: 0,
             power: false,
-            recovery: None,
             handles: vec![],
             drafts: BTreeSet::from(["a".to_owned(), "b".to_owned()]),
             last_note: None,
@@ -103,13 +99,19 @@ impl World {
             fence_probed: false,
         };
         world.model.register_installation(SECOND_INSTALLATION);
+        if faults.server == ServerFaults::SparseCuts {
+            world.model.cut_spacing(2);
+        }
         world.open(false)?;
-        world.rebuild(1, world.model.default_id(1))?;
         world.observe()?;
         Ok(world)
     }
 
     pub fn event(&mut self, event: Event) -> Check {
+        with_fault(self.faults.client, || self.step_event(event))
+    }
+
+    fn step_event(&mut self, event: Event) -> Check {
         self.step += 1;
         self.host.begin(self.step);
         match event {
@@ -145,6 +147,11 @@ impl World {
                 self.other(&Edit::Add(format!("row-{arg:03}"), "note".into()))?;
             }
             Event::RestartServer => self.server.restart(),
+            Event::RequestVariant(arg) => self.offer_request(arg)?,
+            Event::ResponseVariant(arg) => self.offer_reply(arg)?,
+            Event::Envelope(arg) => self.offer_envelope(arg)?,
+            Event::Boundary(arg) => self.boundary(arg)?,
+            Event::Second(arg) => self.second(arg)?,
             Event::Add(arg) if self.owner.is_some() => {
                 self.action(Self::write_id(arg), Action::Add(actions::title(arg)))?
             }
@@ -168,7 +175,11 @@ impl World {
                 self.action(None, Action::Type(self.note(arg), actions::text(arg)))?;
             }
             Event::Save(arg) if self.owner.is_some() => {
-                self.action(Self::write_id(arg), Action::Save(self.note(arg)))?
+                self.action(None, Action::Save(self.note(arg)))?
+            }
+            Event::Dismiss(arg) if self.owner.is_some() && !self.handles.is_empty() => {
+                let handle = self.handles[usize::from(arg) % self.handles.len()];
+                self.dismiss(handle)?;
             }
             Event::Retry if self.owner.is_some() => {
                 if let Some((id, action)) = self.last_explicit.clone() {
@@ -235,37 +246,37 @@ impl World {
         let (probe, stamp) = match self.host.open() {
             Ok(answer) => answer,
             Err(error) => {
-                return self.model.observe_open_failure(
-                    &self.host.take_record(),
-                    client_error(crate::Error::Store(error)),
-                    true,
+                let trace = self.host.take_record();
+                return self.model.reopen(
+                    0,
+                    self.power,
+                    false,
+                    &trace,
+                    Err(client_error(crate::Error::Store(error))),
+                    Some(notes_reference::OpenFault::Directory),
                 );
             }
         };
         self.grant += 1;
-        let durable = self.kind == Kind::Native || (self.kind == Kind::Memory && known_durable);
-        let client = match Client::open_with_faults(
-            probe,
-            INSTALLATION,
-            INCARNATION,
-            self.grant,
-            durable,
-            self.faults.client,
-        ) {
-            Ok(client) => client,
-            Err(error) => {
-                return self.model.observe_open_failure(
-                    &self.host.take_record(),
-                    client_error(error),
-                    false,
-                );
-            }
-        };
+        let stable = self.kind == Kind::Native || (self.kind == Kind::Memory && known_durable);
+        let client = with_fault(self.faults.client, || {
+            Client::open(probe, INSTALLATION, INCARNATION, self.grant)
+        });
         let trace = self.host.take_record();
-        if self.grant > 1 && !trace.commits.is_empty() {
-            return Err(format!("open issued commits: {:?}", trace.commits));
-        }
-        self.model.reopen(stamp, self.power, durable, self.grant)?;
+        self.model.reopen(
+            stamp,
+            self.power,
+            stable,
+            &trace,
+            client
+                .as_ref()
+                .map(|_| ())
+                .map_err(observations::borrow_error),
+            trace.open_fault,
+        )?;
+        let Ok(client) = client else {
+            return Ok(());
+        };
         self.host.opened_image();
         self.power = false;
         self.owner = Some(client);
@@ -278,7 +289,7 @@ impl World {
 
     fn certify(&mut self) -> Check {
         if let Some(client) = self.owner.as_mut() {
-            let actual = client.certify_open().map_err(client_error);
+            let actual = client.certify().map_err(client_error);
             self.model.certify(&self.host.take_record(), actual)?;
         }
         Ok(())

@@ -49,7 +49,10 @@ impl<S: Store> Client<S> {
         if response.reply == Reply::Gap {
             return Err(Error::Gap);
         }
-        if response.base > self.header.cut {
+        let future_base = response.base > self.header.cut;
+        #[cfg(test)]
+        let future_base = future_base && self.faults != Faults::InstallFutureBase;
+        if future_base {
             return Err(Error::InvalidResponse);
         }
         if response.cut == self.header.cut {
@@ -60,13 +63,9 @@ impl<S: Store> Client<S> {
             };
         }
 
-        let mut retirements = Vec::new();
-        let strict = response
-            .outcomes
-            .iter()
-            .any(|(_, outcome)| matches!(outcome, Outcome::Refused(_)));
+        let mut retained = Vec::new();
         let mut outcomes = response.outcomes.into_iter().peekable();
-        for (item, handle) in log[..retiring].iter().zip(&self.handles) {
+        for item in &log[..retiring] {
             let edit = item.edit()?;
             while outcomes
                 .peek()
@@ -74,43 +73,61 @@ impl<S: Store> Client<S> {
             {
                 outcomes.next();
             }
-            let Some((number, outcome)) = outcomes.next() else {
+            let received = outcomes.next();
+            #[cfg(test)]
+            let received = if self.faults == Faults::MissingOutcomeAccepted {
+                match received {
+                    Some((number, _)) if number == item.number => received,
+                    _ => Some((item.number, Outcome::Accepted { wrote: false })),
+                }
+            } else {
+                received
+            };
+            let Some((number, outcome)) = received else {
                 return Err(Error::InvalidResponse);
             };
             if number != item.number {
                 return Err(Error::InvalidResponse);
             }
-            if outcome == (Outcome::Accepted { wrote: true })
+            let missing_image = outcome == (Outcome::Accepted { wrote: true })
                 && response
                     .images
                     .binary_search_by(|image| image.id.as_str().cmp(edit.id()))
-                    .is_err()
-            {
+                    .is_err();
+            #[cfg(test)]
+            let missing_image = missing_image && self.faults != Faults::MissingWriteImage;
+            if missing_image {
                 return Err(Error::InvalidResponse);
             }
-            let reason = if let Outcome::Refused(reason) = outcome {
-                Some(reason)
-            } else {
-                None
-            };
-            let receipt = journal::encode_receipt(item.write_id, handle.identity, reason);
-            retirements.push((
-                journal::intent_name(item.number),
-                journal::receipt_name(item.number),
-                receipt,
-            ));
+            if let Outcome::Refused(reason) = outcome {
+                retained.push(journal::Kept {
+                    submission: item.clone(),
+                    reason,
+                });
+            }
         }
-        let records: Vec<_> = retirements
+        let strict = !retained.is_empty();
+        let intents: Vec<_> = log[..retiring]
             .iter()
-            .flat_map(|(intent, receipt, value)| {
-                [
-                    RecordEdit::Delete { name: intent },
-                    RecordEdit::Put {
-                        name: receipt,
-                        value,
-                    },
-                ]
+            .map(|item| journal::intent_name(item.number))
+            .collect();
+        let refusals: Vec<_> = retained
+            .iter()
+            .map(|kept| {
+                Ok((
+                    journal::refusal_name(kept.submission.number),
+                    kept.encode()?,
+                ))
             })
+            .collect::<Result<_, Error>>()?;
+        let records: Vec<_> = intents
+            .iter()
+            .map(|name| RecordEdit::Delete { name })
+            .chain(
+                refusals
+                    .iter()
+                    .map(|(name, value)| RecordEdit::Put { name, value }),
+            )
             .collect();
         #[cfg(test)]
         let chain = self.chain_to_store(chain, retiring);
@@ -164,7 +181,8 @@ impl<S: Store> Client<S> {
         {
             self.previous_window = previous;
         }
-        self.handles.drain(..retiring);
+        self.pending_items.drain(..retiring);
+        self.refusals.extend(retained);
         self.pending.drain(..retiring);
         #[cfg(test)]
         if self.faults == Faults::InstallReportsError {

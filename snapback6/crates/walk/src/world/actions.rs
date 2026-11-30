@@ -1,5 +1,5 @@
-use super::{Check, RecoveryProbe, World};
-use crate::{Error, Op};
+use super::{Check, World};
+use crate::Op;
 use notes_reference::{Action, Edit, WriteId};
 
 impl World {
@@ -34,7 +34,6 @@ impl World {
 
     pub(super) fn action(&mut self, id: Option<WriteId>, action: Action) -> Check {
         let client = self.owner.as_mut().unwrap();
-        let number = self.model.next_number();
         let actual = match &action {
             Action::Type(note, text) => {
                 self.drafts.insert(note.clone());
@@ -71,24 +70,15 @@ impl World {
                 }
                 .map(Some)
             }
-            Action::Save(note) => match id {
-                Some(id) => client.save_with_write_id(note, id),
-                None => client.save(note),
-            }
-            .map(Some),
+            Action::Save(note) => client.save(note).map(Some),
         };
         let store = self.host.take_record();
         let add = matches!(action, Action::Add(_));
-        if !self.model.fenced() && self.model.certified() {
-            if let Some(id) = id {
-                self.last_explicit = Some((id, action.clone()));
-            }
-            if matches!(actual, Err(Error::AdmissionUnknown)) {
-                self.recovery = Some(RecoveryProbe {
-                    id: id.unwrap_or_else(|| self.model.default_id(number)),
-                    number,
-                });
-            }
+        if !self.model.fenced()
+            && self.model.certified()
+            && let Some(id) = id
+        {
+            self.last_explicit = Some((id, action.clone()));
         }
         let handle = actual.as_ref().ok().copied().flatten();
         self.model.action(

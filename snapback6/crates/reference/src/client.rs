@@ -1,10 +1,10 @@
 use crate::{
-    Check, ClientError, Edit, Handle, ServerError, StoreTrace, Turn, Verdict, WriteId,
+    Check, ClientError, Edit, Handle, ServerError, StoreTrace, Turn, WriteId,
     image::{Change, CommitResult, HostFault, Image, Images, Saved},
     observations::{compare, store_error},
     require,
     server::Server,
-    wire::{Entry, Peer, Reply, Request},
+    wire::{Entry, Peer, Request},
 };
 
 #[derive(Clone, Debug)]
@@ -19,12 +19,12 @@ pub enum Action {
 pub struct Model {
     pub(crate) peer: Peer,
     server: Server,
-    images: Images,
+    pub(crate) images: Images,
     pub(crate) fenced: bool,
     pub(crate) certified: bool,
-    grant: Option<u64>,
+    initialized: bool,
     blocked: bool,
-    refused_rebase: bool,
+    pub(crate) refused_rebase: bool,
 }
 
 impl Model {
@@ -36,7 +36,7 @@ impl Model {
             images: Images::new(),
             fenced: false,
             certified: false,
-            grant: None,
+            initialized: false,
             blocked: false,
             refused_rebase: false,
         }
@@ -46,44 +46,54 @@ impl Model {
         self.images.current()
     }
 
-    pub fn reopen(&mut self, stamp: u64, power: bool, durable: bool, grant: u64) -> Check {
-        self.images.reopen(stamp, power, durable)?;
-        self.certified = self.grant.is_none() || durable;
-        self.fenced = false;
-        self.grant = Some(grant);
-        Ok(())
-    }
-
-    pub fn observe_open_failure(
+    pub fn reopen(
         &mut self,
+        stamp: u64,
+        power: bool,
+        stable: bool,
         store: &StoreTrace,
-        actual: ClientError,
-        host_open: bool,
+        actual: Result<(), ClientError>,
+        open_fault: Option<crate::OpenFault>,
     ) -> Check {
-        self.images.apply(None, store)?;
-        let Some(fault) = store.fault else {
-            return Err(format!("unexpected open failure: {actual:?}"));
-        };
-        let expected = if host_open {
-            match fault {
-                HostFault::Lost => ClientError::Store("HostFailure".into()),
-                HostFault::Refused => ClientError::Store("Busy".into()),
-                HostFault::Full => ClientError::Store("Full".into()),
+        let fresh = !self.initialized;
+        let expected_count = if fresh { 2 } else { 0 };
+        require(
+            store.commits.iter().all(|commit| commit.strict)
+                && if store.fault.is_some() {
+                    store.commits.len() <= expected_count
+                } else {
+                    store.commits.len() == expected_count
+                },
+            || {
+                format!(
+                    "open owes {expected_count} strict commits on success, got {:?}",
+                    store.commits
+                )
+            },
+        )?;
+        let expected = match (store.fault, open_fault) {
+            (None, _) => Ok(()),
+            (Some(fault), Some(crate::OpenFault::Directory)) => Err(ClientError::Store(fault)),
+            (Some(fault), Some(crate::OpenFault::Descriptor(collection))) => {
+                Err(ClientError::OpenStore {
+                    collection,
+                    remedy: fault,
+                })
             }
-        } else {
-            if let ClientError::OpenStore { remedy, .. } = &actual {
-                let expected = match fault {
-                    HostFault::Refused => "retry after the store is available",
-                    HostFault::Full => "make room before retrying",
-                    HostFault::Lost => {
-                        "fence the old writer and recover the head and tokens before reusing a number"
-                    }
-                };
-                return compare("open store failure", expected, remedy.as_str());
-            }
-            store_error(fault)
+            (Some(fault), _) => Err(store_error(fault)),
         };
-        compare("open", expected, actual)
+        let success = expected.is_ok();
+        compare("open", expected, actual)?;
+        if success {
+            self.images.reopen(stamp, power, stable)?;
+            let image = self.image();
+            self.certified = image.pending().is_empty()
+                && image.refusals.is_empty()
+                && image.ack == image.frontier;
+            self.fenced = false;
+            self.initialized = true;
+        }
+        Ok(())
     }
 
     pub fn certify(&mut self, store: &StoreTrace, actual: Result<(), ClientError>) -> Check {
@@ -143,15 +153,10 @@ impl Model {
             );
         }
         let number = next.admissions.len() as u64 + 1;
+        let explicit = id.is_some();
         let id = id.unwrap_or_else(|| self.peer.write_id(number));
-        if let Some(existing) = next.pending().iter().find(|saved| saved.entry.id == id) {
-            return (None, Ok(Some(self.saved_handle(existing))));
-        }
         if matches!(action, Action::Save(note) if !next.drafts.contains_key(note)) {
             return (None, Err(ClientError::MissingDraft));
-        }
-        if next.pending().len() == 64 {
-            return (None, Err(ClientError::IntentLimit));
         }
         let edit = match action {
             Action::Add(title) => Edit::Add(
@@ -173,11 +178,27 @@ impl Model {
             &edit,
             next.chain(number - 1, self.peer).unwrap(),
         );
-        let saved = Saved {
-            edit,
-            entry,
-            identity: self.grant.expect("admission requires a successful open"),
-        };
+        if let Some(existing) = next
+            .pending()
+            .iter()
+            .chain(
+                next.refusals
+                    .keys()
+                    .map(|number| &next.admissions[(*number - 1) as usize]),
+            )
+            .find(|saved| saved.entry.id == id)
+        {
+            let answer = if explicit && existing.entry.digest == entry.digest {
+                Ok(Some(self.saved_handle(existing)))
+            } else {
+                Err(ClientError::WriteIdConflict)
+            };
+            return (None, answer);
+        }
+        if next.pending().len() + next.refusals.len() == 64 {
+            return (None, Err(ClientError::IntentLimit));
+        }
+        let saved = Saved { edit, entry };
         let handle = self.saved_handle(&saved);
         next.admissions.push(saved);
         (
@@ -187,6 +208,10 @@ impl Model {
             }),
             Ok(Some(handle)),
         )
+    }
+
+    pub fn previous_chain(&self, number: u64) -> Option<crate::Chain> {
+        self.image().chain(number.checked_sub(1)?, self.peer)
     }
 
     pub fn next_number(&self) -> u64 {
@@ -231,11 +256,11 @@ impl Model {
         actual: Result<&[u8], ClientError>,
         store: &StoreTrace,
         final_ack: bool,
-    ) -> Check {
+    ) -> Check<Option<Vec<u8>>> {
         self.images.apply(None, store)?;
         let expected = self.result_after_store(self.writable(), store, false);
         if let Err(expected) = expected {
-            return compare("request", Err(expected), actual.map(|_| ()));
+            return compare("request", Err(expected), actual.map(|_| ())).map(|()| None);
         }
         let bytes = actual.map_err(|error| format!("request refused: {error:?}"))?;
         let (peer, request) = Request::decode(bytes)?;
@@ -279,7 +304,23 @@ impl Model {
                         .collect::<Vec<_>>()
                 )
             },
-        )
+        )?;
+        Ok(Some(
+            Request {
+                base: image.cut,
+                ack: request.ack,
+                entries: pending
+                    .iter()
+                    .take(request.entries.len())
+                    .map(|saved| saved.entry.clone())
+                    .collect(),
+            }
+            .encode(self.peer),
+        ))
+    }
+
+    pub fn cut_spacing(&mut self, spacing: u64) {
+        self.server.cut_spacing(spacing);
     }
 
     pub fn delivered_request(
@@ -294,103 +335,6 @@ impl Model {
         self.server.judge(expected, actual)
     }
 
-    pub fn delivered_response(
-        &mut self,
-        bytes: &[u8],
-        observe: impl FnOnce() -> (StoreTrace, Result<(), ClientError>),
-    ) -> Check {
-        let (image, expected) = match self.writable().and_then(|()| self.install(bytes)) {
-            Ok(image) => (image, Ok(())),
-            Err(error) => (None, Err(error)),
-        };
-        let before = self.image();
-        let refused_rebase = image.as_ref().is_some_and(|change| {
-            let next = &change.image;
-            before.pending().len() == 2
-                && next.frontier == before.frontier + 1
-                && next
-                    .verdicts
-                    .get(&next.frontier)
-                    .is_some_and(|verdict| matches!(verdict, Verdict::Refused(_)))
-                && before.confirmed != next.confirmed
-        });
-        let (store, actual) = observe();
-        self.images.apply(image, &store)?;
-        self.refused_rebase = refused_rebase
-            && store
-                .commits
-                .iter()
-                .any(|call| call.result == CommitResult::Returned);
-        let result = self.result_after_store(expected, &store, false);
-        compare("install", result, actual)
-    }
-
-    fn install(&self, bytes: &[u8]) -> Result<Option<Change>, ClientError> {
-        use ClientError::*;
-        let (peer, reply) = Reply::decode(bytes).map_err(|_| InvalidWire)?;
-        if peer != self.peer {
-            return Err(WrongPeer);
-        }
-        let current = self.image();
-        if reply.cut < current.cut {
-            return Ok(None);
-        }
-        if reply.tag == 2
-            || reply.frontier < current.frontier
-            || current.chain(reply.frontier, self.peer) != Some(reply.chain)
-        {
-            return Err(ChainMismatch);
-        }
-        if reply.tag == 1 {
-            return Err(Gap);
-        }
-        if reply.base > current.cut {
-            return Err(InvalidResponse);
-        }
-        if reply.cut == current.cut {
-            return if reply.frontier == current.frontier {
-                Ok(None)
-            } else {
-                Err(InvalidResponse)
-            };
-        }
-        let mut next = current.clone();
-        let strict = reply
-            .outcomes
-            .iter()
-            .any(|(_, verdict)| matches!(verdict, Verdict::Refused(_)));
-        for number in current.frontier + 1..=reply.frontier {
-            let (_, verdict) = reply
-                .outcomes
-                .iter()
-                .find(|(n, _)| *n == number)
-                .ok_or(InvalidResponse)?;
-            let id = next.admissions[(number - 1) as usize].edit.id();
-            if *verdict == Verdict::Wrote
-                && reply
-                    .images
-                    .binary_search_by(|(image, _)| image.as_str().cmp(id))
-                    .is_err()
-            {
-                return Err(InvalidResponse);
-            }
-            next.verdicts.insert(number, *verdict);
-        }
-        for (id, row) in reply.images {
-            if let Some(row) = row {
-                next.confirmed.insert(id, row);
-            } else {
-                next.confirmed.remove(&id);
-            }
-        }
-        next.cut = reply.cut;
-        next.frontier = reply.frontier;
-        Ok(Some(Change {
-            image: next,
-            strict,
-        }))
-    }
-
     pub(crate) fn authority(&self) -> Result<(), ClientError> {
         if self.fenced {
             Err(ClientError::LostAuthority)
@@ -399,7 +343,7 @@ impl Model {
         }
     }
 
-    fn writable(&self) -> Result<(), ClientError> {
+    pub(crate) fn writable(&self) -> Result<(), ClientError> {
         self.authority()?;
         if self.certified {
             Ok(())
@@ -415,13 +359,21 @@ impl Model {
         admission: bool,
     ) -> Result<T, ClientError> {
         if self.fenced && store.io != 0 {
-            return Err(ClientError::Store(
+            return Err(ClientError::Collection(
                 "store contacted after authority was lost".into(),
             ));
         }
         if let Some(fault) = store.fault {
-            self.fenced |= fault == HostFault::Lost;
-            if fault == HostFault::Lost && admission && !store.commits.is_empty() {
+            self.fenced = true;
+            if fault == HostFault::Lost
+                && admission
+                && store.commits.iter().any(|commit| {
+                    matches!(
+                        commit.result,
+                        CommitResult::Lost { .. } | CommitResult::NeverMade
+                    )
+                })
+            {
                 return Err(ClientError::AdmissionUnknown);
             }
             return Err(store_error(fault));

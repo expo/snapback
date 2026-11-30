@@ -1,58 +1,20 @@
-use super::{Check, RecoveryProbe, World};
-use crate::{Admission, Error, Handle, Status as SubjectStatus};
-use notes_reference::{ClientError, Row, Status, ViewRow};
+use super::{Check, World};
+use crate::{Error, Handle, Status as SubjectStatus, WriteState, wire};
+use notes_reference::{ClientError, Edit, HostFault, Row, Status, ViewRow};
 
 impl World {
     pub(super) fn observe(&mut self) -> Check {
         if self.owner.is_none() {
             return Ok(());
         }
-        let rows = self
-            .owner
-            .as_mut()
-            .unwrap()
-            .window()
-            .map(|notes| {
-                notes
-                    .into_iter()
-                    .map(|note| ViewRow {
-                        id: note.id,
-                        row: Row {
-                            title: note.title,
-                            body: note.body,
-                        },
-                        pending: note.pending,
-                    })
-                    .collect()
-            })
-            .map_err(client_error);
-        self.model.observe_window(rows, &self.host.take_record())?;
-        let owner = self.owner.as_ref().unwrap();
-        let log = owner.pending_handles();
-        self.model.observe_log(
-            log.as_ref()
-                .map(|handles| handles.iter().copied().map(handle_key).collect())
-                .map_err(borrow_error),
-            &self.host.take_record(),
+        let log = examine(
+            self.owner.as_mut().unwrap(),
+            &mut self.model,
+            &self.host,
+            self.drafts.iter().map(String::as_str),
         )?;
-        for note in &self.drafts {
-            let draft = owner
-                .draft(note)
-                .map(|draft| draft.map(|draft| (draft.note, draft.text)))
-                .map_err(client_error);
-            self.model
-                .observe_draft(note, draft, &self.host.take_record())?;
-        }
-        if let Some(probe) = self.recovery {
-            self.recovery_read(probe)?;
-        }
-        if let Ok(log) = log {
-            for handle in log {
-                self.remember(handle);
-            }
-        }
-        if self.model.fenced() {
-            self.rebuild(1, [1; 16])?;
+        for handle in log {
+            self.remember(handle);
         }
         for i in 0..self.handles.len() {
             self.poll(self.handles[i])?;
@@ -64,92 +26,106 @@ impl World {
         Ok(())
     }
 
-    fn recovery_read(&mut self, probe: RecoveryProbe) -> Check {
-        let actual = self.query_recovery(probe.id)?;
-        self.rebuild(probe.number, probe.id)?;
-        let mut wrong = probe.id;
-        wrong[0] ^= 1;
-        let _ = self.query_recovery(wrong)?;
-        self.rebuild(probe.number, wrong)?;
-        if matches!(actual, Ok(Admission::NotSaved | Admission::Saved(_))) {
-            self.recovery = None;
-        }
-        Ok(())
-    }
-
-    fn query_recovery(&mut self, id: notes_reference::WriteId) -> Check<Result<Admission, Error>> {
-        let actual = self.owner.as_ref().unwrap().recovered_admission(id);
-        self.model.observe_recovery(
-            id,
-            actual
-                .as_ref()
-                .map(|admission| match *admission {
-                    Admission::Unknown => notes_reference::Admission::Unknown,
-                    Admission::NotSaved => notes_reference::Admission::NotSaved,
-                    Admission::Saved(handle) => {
-                        notes_reference::Admission::Saved(handle_key(handle))
-                    }
-                })
-                .map_err(borrow_error),
-            &self.host.take_record(),
-        )?;
-        Ok(actual)
-    }
-
-    pub(super) fn rebuild(&mut self, number: u64, id: notes_reference::WriteId) -> Check {
-        let result = self.owner.as_ref().unwrap().rebuild_handle(number, id);
-        self.model.observe_rebuilt(
-            number,
-            id,
-            result
-                .as_ref()
-                .copied()
-                .map(handle_key)
-                .map_err(borrow_error),
-            &self.host.take_record(),
-        )?;
-        if let Ok(handle) = result {
-            self.remember(handle);
-        }
-        Ok(())
-    }
-
-    fn poll(&mut self, handle: Handle) -> Check {
-        let key = handle_key(handle);
+    pub(super) fn dismiss(&mut self, handle: Handle) -> Check {
         let actual = self
             .owner
-            .as_ref()
+            .as_mut()
             .unwrap()
-            .poll(handle)
-            .map(|status| match status {
-                SubjectStatus::Pending => Status::Pending,
-                SubjectStatus::Decided => Status::Accepted,
-                SubjectStatus::Refused(reason) => Status::Refused(reason as u8),
-                SubjectStatus::Unknown => Status::Unknown,
-                SubjectStatus::NotSaved => Status::NotSaved,
-            })
+            .dismiss(handle)
             .map_err(client_error);
         self.model
+            .dismiss(handle_key(handle), &self.host.take_record(), actual)
+    }
+
+    pub(super) fn poll(&mut self, handle: Handle) -> Check {
+        let key = handle_key(handle);
+        let actual = status(self.owner.as_ref().unwrap().poll(handle));
+        self.model
             .observe_handle(key, actual.clone(), &self.host.take_record())?;
-        if let Some(identity) = key.identity {
-            let attempt = (key.number, key.id, identity);
-            if actual == Ok(Status::Accepted) {
-                self.previously_accepted.insert(attempt);
-                self.reaccepted += usize::from(self.reverted.remove(&attempt));
-            } else if actual == Ok(Status::Pending) && self.previously_accepted.contains(&attempt) {
-                self.reverted.insert(attempt);
-            }
+        let attempt = (key.number, key.id);
+        if actual == Ok(Status::Accepted) {
+            self.previously_accepted.insert(attempt);
+            self.reaccepted += usize::from(self.reverted.remove(&attempt));
+        } else if actual == Ok(Status::Pending) && self.previously_accepted.contains(&attempt) {
+            self.reverted.insert(attempt);
         }
         Ok(())
     }
 }
 
+pub(super) fn examine<'a>(
+    owner: &mut crate::Client<crate::host::Probe>,
+    model: &mut notes_reference::Model,
+    host: &crate::host::Host,
+    drafts: impl IntoIterator<Item = &'a str>,
+) -> Check<Vec<Handle>> {
+    let rows = owner
+        .window()
+        .map(|notes| {
+            notes
+                .into_iter()
+                .map(|note| ViewRow {
+                    id: note.id,
+                    row: Row {
+                        title: note.title,
+                        body: note.body,
+                    },
+                    pending: note.pending,
+                })
+                .collect()
+        })
+        .map_err(client_error);
+    model.observe_window(rows, &host.take_record())?;
+    let log = owner.writes();
+    model.observe_log(
+        log.as_ref()
+            .map(|writes| {
+                writes
+                    .iter()
+                    .map(|write| notes_reference::Write {
+                        handle: handle_key(write.handle),
+                        state: match write.state {
+                            WriteState::Pending => Status::Pending,
+                            WriteState::Refused(reason) => Status::Refused(reason as u8),
+                        },
+                        operation: reference_edit(&write.operation),
+                    })
+                    .collect()
+            })
+            .map_err(borrow_error),
+        &host.take_record(),
+    )?;
+    for note in drafts {
+        let draft = owner
+            .draft(note)
+            .map(|draft| draft.map(|draft| (draft.note, draft.text)))
+            .map_err(client_error);
+        model.observe_draft(note, draft, &host.take_record())?;
+    }
+    Ok(log
+        .unwrap_or_default()
+        .into_iter()
+        .map(|write| write.handle)
+        .collect())
+}
+
+pub(super) fn status(result: Result<SubjectStatus, Error>) -> Result<Status, ClientError> {
+    result
+        .map(|status| match status {
+            SubjectStatus::Pending => Status::Pending,
+            SubjectStatus::Decided => Status::Accepted,
+            SubjectStatus::Refused(reason) => Status::Refused(reason as u8),
+            SubjectStatus::Unknown => Status::Unknown,
+            SubjectStatus::NotSaved => Status::NotSaved,
+        })
+        .map_err(client_error)
+}
+
 pub(super) fn handle_key(handle: Handle) -> notes_reference::Handle {
     notes_reference::Handle {
         installation: handle.installation(),
-        number: handle.number,
+        number: handle.number(),
         id: handle.write_id(),
-        identity: handle.admission_identity(),
     }
 }
 
@@ -160,15 +136,32 @@ pub(super) fn client_error(error: Error) -> ClientError {
 pub(super) fn borrow_error(error: &Error) -> ClientError {
     match error {
         Error::InvalidWire => ClientError::InvalidWire,
-        Error::Store(error) => ClientError::Store(match error {
-            exact_store_api::Refusal::HostFailure(_) => "HostFailure".to_owned(),
-            error => format!("{error:?}"),
-        }),
-        Error::Collection(error) => ClientError::Collection(format!("{error:?}")),
+        Error::Store(error) => match error {
+            exact_store_api::Refusal::HostFailure(_) => ClientError::Store(HostFault::Lost),
+            exact_store_api::Refusal::Busy => ClientError::Store(HostFault::Refused),
+            exact_store_api::Refusal::Full => ClientError::Store(HostFault::Full),
+            other => ClientError::Collection(format!("{other:?}")),
+        },
+        Error::Collection(error) => match error {
+            exact_collection_api::Refusal::HostFailure => ClientError::HostFault(HostFault::Lost),
+            exact_collection_api::Refusal::Busy => ClientError::HostFault(HostFault::Refused),
+            exact_collection_api::Refusal::Full => ClientError::HostFault(HostFault::Full),
+            other => ClientError::Collection(format!("{other:?}")),
+        },
         Error::Descriptor(exact_collection_api::DescriptorError::OpenStore(collection, remedy)) => {
-            ClientError::OpenStore {
-                collection: *collection,
-                remedy: (*remedy).to_owned(),
+            use exact_collection_api::Refusal;
+            let remedy = [Refusal::HostFailure, Refusal::Busy, Refusal::Full]
+                .into_iter()
+                .zip([HostFault::Lost, HostFault::Refused, HostFault::Full])
+                .find_map(|(kind, fault)| (kind.remedy() == *remedy).then_some(fault));
+            match remedy {
+                Some(remedy) => ClientError::OpenStore {
+                    collection: *collection,
+                    remedy,
+                },
+                None => {
+                    ClientError::Descriptor(format!("open collection {collection}: {remedy:?}"))
+                }
             }
         }
         Error::Descriptor(error) => ClientError::Descriptor(format!("{error:?}")),
@@ -184,5 +177,15 @@ pub(super) fn borrow_error(error: &Error) -> ClientError {
         Error::MissingDraft => ClientError::MissingDraft,
         Error::AwaitingCertification => ClientError::AwaitingCertification,
         Error::AdmissionUnknown => ClientError::AdmissionUnknown,
+        Error::WriteIdConflict => ClientError::WriteIdConflict,
+    }
+}
+
+pub(super) fn reference_edit(edit: &wire::Edit) -> Edit {
+    match edit {
+        wire::Edit::Add { id, title } => Edit::Add(id.clone(), title.clone()),
+        wire::Edit::Replace { id, title } => Edit::Replace(id.clone(), title.clone()),
+        wire::Edit::Remove { id } => Edit::Remove(id.clone()),
+        wire::Edit::Append { id, text } => Edit::Append(id.clone(), text.clone()),
     }
 }

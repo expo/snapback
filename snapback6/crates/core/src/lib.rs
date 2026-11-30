@@ -6,7 +6,7 @@ mod journal;
 mod notes;
 pub mod wire;
 
-pub use client::{Admission, Client, Error, Handle, Op, Status};
+pub use client::{Client, Error, Handle, Op, Status, Write, WriteState};
 pub use drafts::Draft;
 pub use notes::Note;
 pub use wire::Refusal;

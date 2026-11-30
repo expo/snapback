@@ -98,7 +98,8 @@ pub(crate) struct Snapshot {
     frontier: u64,
     chain: Chain,
     required: BTreeSet<String>,
-    outcomes: Vec<(u64, Verdict)>,
+    outcomes: Vec<u64>,
+    proof: Vec<(WriteId, Verdict, Option<String>)>,
 }
 
 #[derive(Clone)]
@@ -110,6 +111,8 @@ pub(crate) struct Server {
     changed: BTreeMap<String, u64>,
     ids: BTreeMap<WriteId, (Chain, Verdict)>,
     labels: BTreeMap<u64, u64>,
+    spacing: u64,
+    accepted_bits: BTreeMap<WriteId, bool>,
 }
 
 impl Server {
@@ -122,7 +125,14 @@ impl Server {
             changed: BTreeMap::new(),
             ids: BTreeMap::new(),
             labels: BTreeMap::from([(0, 0)]),
+            spacing: 1,
+            accepted_bits: BTreeMap::new(),
         }
+    }
+
+    pub fn cut_spacing(&mut self, spacing: u64) {
+        assert!(spacing > 0);
+        self.spacing = spacing;
     }
 
     pub fn register(&mut self, id: [u8; 16]) {
@@ -134,12 +144,15 @@ impl Server {
     }
 
     pub fn other(&mut self, edit: &Edit) -> Result<(), ServerError> {
+        if edit.id().is_empty() || edit.id().len() > 128 {
+            return Err(ServerError::InvalidPacket);
+        }
         let verdict = edit.apply(&mut self.rows, true);
         if let Verdict::Refused(reason) = verdict {
             return Err(ServerError::OtherWriterRefused(reason));
         }
+        self.revision += 1;
         if verdict == Verdict::Wrote {
-            self.revision += 1;
             self.changed.insert(edit.id().into(), self.revision);
         }
         Ok(())
@@ -166,13 +179,14 @@ impl Server {
         if peer.0 != self.incarnation {
             return Err(ServerError::WrongPeer);
         }
-        let base = *self
-            .labels
-            .get(&request.base)
-            .ok_or(ServerError::WrongBase)?;
-        if request.ack > ledger.frontier() || request.ack > request.base {
+        let latest = self
+            .revision
+            .checked_mul(self.spacing)
+            .ok_or(ServerError::Exhausted)?;
+        if request.base > latest || request.ack > ledger.frontier() || request.ack > request.base {
             return Err(ServerError::WrongBase);
         }
+        let base = request.base / self.spacing;
         let tag = ledger.validate(peer, request)?;
         if tag != 0 {
             if turn != Turn::Complete && !matches!(turn, Turn::OtherBeforeSnapshot(_)) {
@@ -200,7 +214,9 @@ impl Server {
             + fresh.clone().count()
             + ledger
                 .covered(request)
-                .filter(|(_, _, repeated)| *repeated)
+                .filter(|(entry, verdict, _)| {
+                    *verdict == Verdict::Wrote || self.accepted_bits.get(&entry.id) == Some(&true)
+                })
                 .count()
             + usize::from(matches!(turn, Turn::OtherBeforeSnapshot(_)));
         if possible > 128 {
@@ -252,9 +268,7 @@ impl Server {
     fn decide(&mut self, entry: &Entry, ledger: &mut Ledger) {
         self.revision += 1;
         let (verdict, repeated) = match self.ids.get(&entry.id) {
-            Some((digest, verdict)) if *digest == entry.digest => {
-                (*verdict, *verdict == Verdict::Wrote)
-            }
+            Some((digest, verdict)) if *digest == entry.digest => (*verdict, true),
             Some(_) => (Verdict::Refused(5), false),
             None => {
                 let verdict = if let Some(edit) = entry.edit() {
@@ -290,9 +304,13 @@ impl Server {
                     .filter(|(_, at)| **at > base)
                     .map(|(id, _)| id.clone()),
             );
-            for (entry, verdict, repeated) in ledger.covered(request) {
-                outcomes.push((entry.number, *verdict));
-                if *repeated && let Some(edit) = entry.edit() {
+            for (entry, verdict, _) in ledger.covered(request) {
+                outcomes.push(entry.number);
+                if (*verdict == Verdict::Wrote
+                    || (*verdict == Verdict::Either
+                        && self.accepted_bits.get(&entry.id) == Some(&true)))
+                    && let Some(edit) = entry.edit()
+                {
                     required.insert(edit.id().to_owned());
                 }
             }
@@ -307,6 +325,21 @@ impl Server {
             chain: ledger.chain(frontier, peer),
             required,
             outcomes,
+            proof: if tag == 0 {
+                ledger
+                    .decided
+                    .iter()
+                    .map(|(entry, verdict, _)| {
+                        (
+                            entry.id,
+                            *verdict,
+                            entry.edit().map(|edit| edit.id().to_owned()),
+                        )
+                    })
+                    .collect()
+            } else {
+                vec![]
+            },
         }
     }
 
@@ -345,12 +378,40 @@ impl Server {
                 )
             },
         )?;
-        require(got.outcomes == want.outcomes, || {
-            format!(
-                "server outcomes owed {:?}, got {:?}",
-                want.outcomes, got.outcomes
-            )
-        })?;
+        for number in &want.outcomes {
+            require(
+                got.outcomes
+                    .binary_search_by_key(number, |(n, _)| *n)
+                    .is_ok(),
+                || {
+                    format!(
+                        "server omitted outcome {number}; owes {:?}, got {:?}",
+                        want.outcomes, got.outcomes
+                    )
+                },
+            )?;
+        }
+        for (number, supplied) in &got.outcomes {
+            let (id, expected, key) = &want.proof[(*number - 1) as usize];
+            let valid = match (expected, supplied) {
+                (Verdict::Either, Verdict::Unchanged | Verdict::Wrote) => {
+                    let wrote = *supplied == Verdict::Wrote;
+                    *self.accepted_bits.entry(*id).or_insert(wrote) == wrote
+                }
+                _ => expected == supplied,
+            };
+            require(valid, || {
+                format!("server outcome {number} expected {expected:?}, got {supplied:?}")
+            })?;
+            if *supplied == Verdict::Wrote
+                && let Some(key) = key
+            {
+                require(
+                    got.images.binary_search_by(|(id, _)| id.cmp(key)).is_ok(),
+                    || format!("server outcome {number} omitted image {key}"),
+                )?;
+            }
+        }
         for (id, row) in &got.images {
             require(self.rows.get(id) == row.as_ref(), || {
                 format!(
@@ -372,30 +433,34 @@ impl Server {
                 },
             )?;
         }
-        if let Some(&revision) = self.labels.get(&got.cut) {
-            require(revision == want.revision, || {
+        require(
+            want.revision.checked_mul(self.spacing) == Some(got.cut),
+            || {
                 format!(
-                    "cut {} named revision {revision}, now used for revision {}",
-                    got.cut, want.revision
+                    "cut {} cannot label revision {} at spacing {}",
+                    got.cut, want.revision, self.spacing
                 )
-            })?;
-        } else {
-            let (&last_cut, &last_revision) = self.labels.last_key_value().unwrap();
-            // Unobserved changes also need space for distinct ordered cut values.
-            let required_advance = (want.revision - last_revision).max(1);
-            require(
-                got.cut
-                    .checked_sub(last_cut)
-                    .is_some_and(|advance| advance >= required_advance),
-                || {
-                    format!(
-                        "cut {} cannot label revision {} after cut {last_cut} labeled {last_revision}",
-                        got.cut, want.revision
-                    )
-                },
-            )?;
-            self.labels.insert(got.cut, want.revision);
-        }
-        Ok(Some(bytes))
+            },
+        )?;
+        self.labels.insert(got.cut, want.revision);
+        Ok(Some(
+            Reply {
+                tag: want.tag,
+                base: want.base,
+                cut: got.cut,
+                frontier: want.frontier,
+                chain: want.chain,
+                images: got
+                    .images
+                    .into_iter()
+                    .map(|(id, _)| {
+                        let row = self.rows.get(&id).cloned();
+                        (id, row)
+                    })
+                    .collect(),
+                outcomes: got.outcomes,
+            }
+            .encode(want.peer),
+        ))
     }
 }

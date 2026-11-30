@@ -1,4 +1,4 @@
-use super::{Client, Edit, Error, Hash, Installation, Store, Submission};
+use super::{Client, Edit, Error, Hash, Store, Submission};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[allow(dead_code)]
@@ -21,11 +21,11 @@ pub(crate) enum Faults {
     ConstantDefaultId,
     ZeroDefaultId,
     PollBeforeCertification,
-    IgnorePollFence,
+
     InstallForeign,
     InstallReportsError,
-    RecoverySaysSaved,
-    RecoverByNumber,
+    UnsafeOpen,
+    PollByNumber,
     DoubleAdmission,
     OneEntry,
     ConservativeAck,
@@ -36,28 +36,85 @@ pub(crate) enum Faults {
     DropSecond,
     StaleAfterRefusal,
     PersistRelaxedAck,
+    OpenWrongCollection,
+    RelaxedOpen,
+    ExtraOpenCommit,
+    ForeignDecided,
+    ForeignNotSaved,
+    TruncateMintedId,
+    FullRejectsRetry,
+    RejectEmptyDraft,
+    SpaceForEmptyDraft,
+    OversizeDraft,
+    FullBeforeDraft,
+    TruncateWrites,
+    RotateWrites,
+    InstallFutureBase,
+    MissingOutcomeAccepted,
+    MissingWriteImage,
+    TruncateWindow,
+    Accept65Entries,
+    Accept129Images,
+    Accept193Outcomes,
+    UnorderedImages,
+}
+
+thread_local! {
+    static SELECTED: std::cell::Cell<Faults> = const { std::cell::Cell::new(Faults::None) };
+}
+
+pub(crate) fn selected() -> Faults {
+    SELECTED.get()
+}
+
+#[allow(dead_code)] // Used by the walk, which compiles these sources.
+pub(crate) fn with_fault<T>(fault: Faults, act: impl FnOnce() -> T) -> T {
+    struct Restore(Faults);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SELECTED.set(self.0);
+        }
+    }
+    let _restore = Restore(SELECTED.replace(fault));
+    act()
+}
+
+impl Faults {
+    pub(super) fn open_error(self, error: Error) -> Error {
+        match error {
+            Error::Descriptor(exact_collection_api::DescriptorError::OpenStore(_, remedy))
+                if self == Self::OpenWrongCollection =>
+            {
+                Error::Descriptor(exact_collection_api::DescriptorError::OpenStore(
+                    9999, remedy,
+                ))
+            }
+            error => error,
+        }
+    }
 }
 
 impl<S: Store> Client<S> {
-    #[allow(dead_code)]
-    pub(crate) fn open_with_faults(
-        store: S,
-        installation: Installation,
-        incarnation: u64,
-        grant: u64,
-        durable: bool,
-        faults: Faults,
-    ) -> Result<Self, Error> {
-        let mut client = Self::open_inner(store, installation, incarnation, grant, durable)?;
-        client.faults = faults;
-        if faults == Faults::TellBeforeCertification {
-            client.certified_open = true;
+    pub(super) fn during_open(&mut self, fresh: bool) -> Result<(), Error> {
+        if self.faults == Faults::UnsafeOpen {
+            self.certified_open = true;
         }
-        if faults == Faults::DropSecond && client.handles.len() == 2 {
-            client.handles.pop();
-            client.pending.pop();
+        if self.faults == Faults::DropSecond && self.pending_items.len() == 2 {
+            let item = self.pending_items.pop().unwrap();
+            let name = super::journal::intent_name(item.number);
+            self.apply(
+                self.header,
+                super::Durability::Strict,
+                vec![],
+                &[super::RecordEdit::Delete { name: &name }],
+                &[],
+            )?;
+            self.pending.pop();
         }
-        Ok(client)
+        if fresh && self.faults == Faults::ExtraOpenCommit {
+            self.apply(self.header, super::Durability::Strict, vec![], &[], &[])?;
+        }
+        Ok(())
     }
 
     pub(super) fn request_parts(

@@ -133,6 +133,15 @@ pub(crate) fn replay(
             finding,
         })?;
     }
+    if events.iter().any(|event| {
+        matches!(
+            event,
+            Event::RequestVariant(_) | Event::ResponseVariant(_) | Event::Envelope(_)
+        )
+    }) {
+        totals.add(world, events.len());
+        return Ok(());
+    }
     let mut drain = Vec::new();
     match attempt(|| world.drain(|event| drain.push(event))) {
         Ok(()) => attempt(|| {

@@ -31,13 +31,13 @@ pub struct StoreTrace {
     pub commits: Vec<Commit>,
     pub io: usize,
     pub fault: Option<HostFault>,
+    pub open_fault: Option<crate::OpenFault>,
 }
 
 #[derive(Clone)]
 pub(crate) struct Saved {
     pub edit: Edit,
     pub entry: Entry,
-    pub identity: u64,
 }
 
 #[derive(Clone, Default)]
@@ -48,7 +48,7 @@ pub(crate) struct Image {
     pub confirmed: Rows,
     pub drafts: BTreeMap<String, String>,
     pub admissions: Vec<Saved>,
-    pub verdicts: BTreeMap<u64, Verdict>,
+    pub refusals: BTreeMap<u64, u8>,
 }
 
 impl Image {

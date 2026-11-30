@@ -1,7 +1,7 @@
 use crate::{
     client::Faults as ClientFaults,
     events::{Event, WIDTH},
-    generator::generated,
+    generator::{boundary_inputs, generated},
     host::Kind,
     stub::Faults as ServerFaults,
     trace::{Totals, clean, decode, encode, replay},
@@ -59,6 +59,15 @@ fn exhaustive_prefixes() {
         }
     }
     println!("depth 3, {} letters: {totals}", alphabet.len());
+}
+
+#[test]
+fn generated_boundaries() {
+    let mut totals = Totals::default();
+    for (index, history) in boundary_inputs().iter().enumerate() {
+        clean(10_000 + index as u64, history, Kind::Memory, &mut totals);
+    }
+    println!("independent packet and application histories: {totals}");
 }
 
 #[test]
@@ -189,11 +198,9 @@ const CLIENT_MUTATIONS: &[ClientFaults] = &[
     ClientFaults::ConstantDefaultId,
     ClientFaults::ZeroDefaultId,
     ClientFaults::PollBeforeCertification,
-    ClientFaults::IgnorePollFence,
     ClientFaults::InstallForeign,
     ClientFaults::InstallReportsError,
-    ClientFaults::RecoverySaysSaved,
-    ClientFaults::RecoverByNumber,
+    ClientFaults::UnsafeOpen,
     ClientFaults::DoubleAdmission,
     ClientFaults::NeverInstall,
     ClientFaults::KeepFrontier,
@@ -212,7 +219,6 @@ const SERVER_MUTATIONS: &[ServerFaults] = &[
     ServerFaults::SkipRetainedChain,
     ServerFaults::AdoptIncarnation,
     ServerFaults::IgnorePeer,
-    ServerFaults::ChainOnly,
     ServerFaults::SkipDigest,
     ServerFaults::TruncateNoteId,
     ServerFaults::ExclusiveTitleLimit,
