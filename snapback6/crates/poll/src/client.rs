@@ -6,7 +6,7 @@ use crate::{
 };
 use exact_collection::Engine;
 use exact_collection_api::{
-    Advance, Anchor, ApplyReply, Batch, Delta, Durability, EdgeState, SourceState,
+    Advance, Anchor, ApplyReply, Batch, Delta, Durability, EdgeState, RecordEdit, SourceState,
 };
 use exact_store_api::{self as store, Store};
 use sha2::{Digest, Sha256};
@@ -120,7 +120,7 @@ impl<S: Store> Client<S> {
         let pending = if fresh {
             vec![]
         } else {
-            journal::load(engine.store(), resume.head)?
+            journal::load(&engine.source_read_grant(SOURCE, grant), resume.head)?
         };
         let mut client = Self {
             engine,
@@ -145,7 +145,7 @@ impl<S: Store> Client<S> {
                 durability: Durability::Strict,
                 deltas: vec![notes::load_span()],
             };
-            let reply = client.engine.source_grant(grant).apply(&batch);
+            let reply = client.engine.source_grant_for(SOURCE, grant).apply(&batch);
             client.committed(1, reply)?;
         }
         Ok(client)
@@ -231,7 +231,12 @@ impl<S: Store> Client<S> {
             },
             offered: false,
         };
-        let records = [pending.put()?];
+        let name = pending.name();
+        let payload = pending.encode()?;
+        let records = [RecordEdit::Put {
+            name: &name,
+            value: &payload,
+        }];
         let batch = Batch {
             source: SOURCE,
             seq: order,
@@ -239,7 +244,7 @@ impl<S: Store> Client<S> {
             durability: Durability::Strict,
             deltas: vec![],
         };
-        let mut grant = self.engine.source_grant(self.grant);
+        let mut grant = self.engine.source_grant_for(SOURCE, self.grant);
         let reply = if local.is_empty() {
             grant.apply_with_records(&batch, &records)
         } else {
@@ -301,19 +306,32 @@ impl<S: Store> Client<S> {
             return Err(Error::IncompleteEvidence);
         }
 
-        let mut records = vec![];
+        let mut retirements = vec![];
         let mut durability = Durability::Relaxed;
         for item in &self.pending {
             if let Some(&verdict) = response.verdicts.get(&item.write.id) {
-                records.extend(item.retire(verdict));
-                if matches!(verdict, Verdict::Refused(_)) {
-                    durability = Durability::Strict;
-                }
+                let value = match verdict {
+                    Verdict::Accepted => 0,
+                    Verdict::Refused(reason) => {
+                        durability = Durability::Strict;
+                        reason as u8
+                    }
+                };
+                retirements.push((item.name(), journal::receipt_name(item.write.id), [value]));
             }
         }
-        if response.stamp == self.stamp && records.is_empty() {
+        if response.stamp == self.stamp && retirements.is_empty() {
             return Ok(());
         }
+        let records: Vec<_> = retirements
+            .iter()
+            .flat_map(|(intent, name, value)| {
+                [
+                    RecordEdit::Delete { name: intent },
+                    RecordEdit::Put { name, value },
+                ]
+            })
+            .collect();
         let seq = self.next_seq()?;
         let state = if response.stamp == self.stamp {
             SourceState::Keep
@@ -323,7 +341,7 @@ impl<S: Store> Client<S> {
                 next: self.token(response.stamp),
             })
         };
-        let mut grant = self.engine.source_grant(self.grant);
+        let mut grant = self.engine.source_grant_for(SOURCE, self.grant);
         let ticket = grant.begin_page(notes::NOTES, notes::span());
         let ticket = self.observe(ticket.map_err(Error::from))?;
         let batch = Batch {
@@ -333,7 +351,7 @@ impl<S: Store> Client<S> {
             durability,
             deltas: vec![notes::replacement(ticket.clone(), response.rows)],
         };
-        let mut grant = self.engine.source_grant(self.grant);
+        let mut grant = self.engine.source_grant_for(SOURCE, self.grant);
         let reply = grant.apply_with_records(&batch, &records);
         if !matches!(reply, ApplyReply::Accepted(_)) {
             // An uncertain commit can already have invalidated every ticket.
@@ -370,7 +388,10 @@ impl<S: Store> Client<S> {
         {
             return Ok(Status::Saved);
         }
-        let verdict = self.observe(journal::receipt(self.engine.store(), handle.write_id))?;
+        let verdict = self.observe(journal::receipt(
+            &self.engine.source_read_grant(SOURCE, self.grant),
+            handle.write_id,
+        ))?;
         Ok(match verdict {
             Some(Verdict::Accepted) => Status::Accepted,
             Some(Verdict::Refused(reason)) => Status::Refused(reason),

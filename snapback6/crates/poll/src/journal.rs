@@ -1,6 +1,6 @@
-use crate::{Edit, Error, REQUEST_LIMIT, Refusal, Verdict, Write, WriteId, notes::SOURCE};
-use exact_collection::storage::source_record_key;
-use exact_store_api::{Bound, Operation, Range, Store};
+use crate::{Edit, Error, REQUEST_LIMIT, Refusal, Verdict, Write, WriteId};
+use exact_collection::{Engine, SourceGrant};
+use exact_store_api::Store;
 use sha2::{Digest, Sha256};
 
 pub(crate) const TEXT_LIMIT: usize = 4_096;
@@ -11,79 +11,65 @@ pub(crate) struct Pending {
     pub offered: bool,
 }
 
-pub(crate) fn load(store: &impl Store, head: u64) -> Result<Vec<Pending>, Error> {
-    let lo = source_record_key(SOURCE, b"I");
-    let hi = source_record_key(SOURCE, b"J");
+pub(crate) fn load(
+    grant: &SourceGrant<&Engine<'_, impl Store>>,
+    head: u64,
+) -> Result<Vec<Pending>, Error> {
     let mut pending: Vec<Pending> = vec![];
     let mut damaged = false;
-    store.range(
-        Range {
-            lo: Bound::Included(&lo),
-            hi: Bound::Excluded(&hi),
-            reverse: false,
-            limit: REQUEST_LIMIT + 1,
-        },
-        &mut |key, value| {
-            let item = (|| {
-                let order = u64::from_be_bytes(key.strip_prefix(lo.as_slice())?.try_into().ok()?);
-                let (&id, value) = value.split_first_chunk::<16>()?;
-                let edit = decode_edit(value)?;
-                (order > 0
-                    && order <= head
-                    && pending.len() < REQUEST_LIMIT
-                    && pending.iter().all(|item| item.write.id != id))
-                .then_some(Pending {
-                    order,
-                    write: Write { id, edit },
-                    offered: false,
-                })
-            })();
-            if let Some(item) = item {
-                pending.push(item);
-                true
-            } else {
-                damaged = true;
-                false
-            }
-        },
-    )?;
+    grant.records(b"I", None, REQUEST_LIMIT + 1, &mut |key, value| {
+        let item = (|| {
+            let order = u64::from_be_bytes(key.strip_prefix(b"I")?.try_into().ok()?);
+            let (&id, value) = value.split_first_chunk::<16>()?;
+            let edit = decode_edit(value)?;
+            (order > 0
+                && order <= head
+                && pending.len() < REQUEST_LIMIT
+                && pending.iter().all(|item| item.write.id != id))
+            .then_some(Pending {
+                order,
+                write: Write { id, edit },
+                offered: false,
+            })
+        })();
+        if let Some(item) = item {
+            pending.push(item);
+            true
+        } else {
+            damaged = true;
+            false
+        }
+    })?;
     if damaged {
         return Err(Error::DamagedJournal);
     }
     Ok(pending)
 }
 
-fn name(order: u64) -> Vec<u8> {
-    [b"I".as_slice(), &order.to_be_bytes()].concat()
-}
-
 impl Pending {
-    pub fn put(&self) -> Result<Operation, Error> {
+    pub fn name(&self) -> [u8; 9] {
+        let mut name = [b'I'; 9];
+        name[1..].copy_from_slice(&self.order.to_be_bytes());
+        name
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
         let edit = encode_edit(&self.write.edit).ok_or(Error::InvalidEdit)?;
-        Ok(Operation::Put(
-            name(self.order),
-            [self.write.id.as_slice(), &edit].concat(),
-        ))
-    }
-
-    pub fn retire(&self, verdict: Verdict) -> [Operation; 2] {
-        let value = match verdict {
-            Verdict::Accepted => 0,
-            Verdict::Refused(reason) => reason as u8,
-        };
-        [
-            Operation::Delete(name(self.order)),
-            Operation::Put(receipt_name(self.write.id), vec![value]),
-        ]
+        Ok([self.write.id.as_slice(), &edit].concat())
     }
 }
 
-fn receipt_name(id: WriteId) -> Vec<u8> {
-    [b"V".as_slice(), &id].concat()
+pub(crate) fn receipt_name(id: WriteId) -> [u8; 17] {
+    let mut name = [b'V'; 17];
+    name[1..].copy_from_slice(&id);
+    name
 }
 
-pub(crate) fn receipt(store: &impl Store, id: WriteId) -> Result<Option<Verdict>, Error> {
-    let bytes = store.get(&source_record_key(SOURCE, &receipt_name(id)))?;
+pub(crate) fn receipt(
+    grant: &SourceGrant<&Engine<'_, impl Store>>,
+    id: WriteId,
+) -> Result<Option<Verdict>, Error> {
+    let bytes = grant.record(&receipt_name(id))?;
     match bytes.as_deref() {
         None => Ok(None),
         Some([0]) => Ok(Some(Verdict::Accepted)),

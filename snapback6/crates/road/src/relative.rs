@@ -114,7 +114,7 @@ fn drain(road: &mut Road) {
     );
 }
 
-fn h1(road: &mut Road) {
+fn h1(road: &mut Road, torn: bool) {
     seed(road);
     road.phase("before typing");
     type_text(road, "b");
@@ -129,7 +129,18 @@ fn h1(road: &mut Road) {
     road.phase("pending window");
     let packet = request(road);
     road.phase("request");
-    let reply = install(road, &packet);
+    let bytes = road.server.respond(&packet).unwrap();
+    let mut reply = Response::decode(&bytes).unwrap();
+    let bytes = if torn {
+        // Keep the newer rows but report the frontier from before this first write.
+        reply.decided_through = 0;
+        reply.chain = snapback6_core::wire::chain_start(reply.installation, reply.incarnation);
+        reply.outcomes.clear();
+        reply.encode().unwrap()
+    } else {
+        bytes
+    };
+    road.client().install(&bytes).unwrap();
     road.committed("H1 install", 0, 1);
     expect(road, "ab", false, None, &[(handle, Status::Decided)]);
     assert_eq!(reply.decided_through, handle.number);
@@ -139,7 +150,8 @@ fn h1(road: &mut Road) {
 
 #[test]
 fn h1_rows_and_frontier_share_a_cut() {
-    both("same-cut", h1);
+    let torn = std::env::var_os("ROAD1_BAD_CUT").is_some();
+    both("same-cut", |road| h1(road, torn));
 }
 
 #[test]
@@ -443,7 +455,8 @@ fn strict_typing_certifies_the_previous_relaxed_frontier() {
 
 #[test]
 fn print_relative_accounting() {
-    for history in [h1, h4, h3] {
+    let histories: [fn(&mut Road); 3] = [|road| h1(road, false), h4, h3];
+    for history in histories {
         both("relative-accounting", |road| {
             history(road);
             road.print_relative_counts();

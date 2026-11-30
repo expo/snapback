@@ -1,5 +1,4 @@
 use super::meter::{BOTH, Counts, Fault, Kind, Location, Meter, Tally};
-use exact_store_api::Store;
 use snapback6_core::{
     Client, Error, Handle, Op, Refusal, Status,
     wire::{Edit, Outcome, Request, Response},
@@ -121,12 +120,7 @@ impl Road {
     }
 
     pub(crate) fn has_intent(&self, handle: Handle) -> bool {
-        let key = [
-            b"S\x01\0\0\0\x01record/I".as_slice(),
-            &handle.number.to_be_bytes(),
-        ]
-        .concat();
-        self.store.as_ref().unwrap().get(&key).unwrap().is_some()
+        self.client.as_ref().unwrap().has_intent(handle).unwrap()
     }
 
     pub(crate) fn phase(&mut self, name: &'static str) {
@@ -182,7 +176,8 @@ impl Road {
 fn first_sync(road: &mut Road) {
     road.open();
     road.assert_window(&[]);
-    road.committed("open & empty view", 1, 0);
+    // The first open records the layout, then the client initializes the source.
+    road.committed("open & empty view", 2, 0);
     road.seed_server();
     road.sync();
     road.committed("first sync", 0, 1);

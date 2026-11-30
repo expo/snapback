@@ -1,6 +1,6 @@
 #[cfg(test)]
 use super::Faults;
-use super::{Client, Durability, Error, Header, Operation, Store, journal, notes};
+use super::{Client, Durability, Error, Header, RecordEdit, Store, journal, notes};
 use crate::wire::{Outcome, Reply, Response};
 
 impl<S: Store> Client<S> {
@@ -54,7 +54,7 @@ impl<S: Store> Client<S> {
             };
         }
 
-        let mut records = Vec::new();
+        let mut retirements = Vec::new();
         let mut strict = false;
         let mut outcomes = response.outcomes.into_iter().peekable();
         for item in &log[..retiring] {
@@ -79,15 +79,27 @@ impl<S: Store> Client<S> {
             {
                 return Err(Error::InvalidResponse);
             }
-            records.push(Operation::Delete(journal::intent_name(item.number)));
-            if let Outcome::Refused(reason) = outcome {
+            let receipt = if let Outcome::Refused(reason) = outcome {
                 strict = true;
-                records.push(Operation::Put(
-                    journal::refusal_name(item.number),
-                    vec![reason as u8],
-                ));
-            }
+                Some((journal::refusal_name(item.number), [reason as u8]))
+            } else {
+                None
+            };
+            retirements.push((journal::intent_name(item.number), receipt));
         }
+        let records: Vec<_> = retirements
+            .iter()
+            .flat_map(|(intent, receipt)| {
+                [
+                    Some(RecordEdit::Delete { name: intent }),
+                    receipt
+                        .as_ref()
+                        .map(|(name, value)| RecordEdit::Put { name, value }),
+                ]
+                .into_iter()
+                .flatten()
+            })
+            .collect();
         #[cfg(test)]
         let chain = self.chain_to_store(chain, retiring);
         let next = Header {
@@ -114,7 +126,7 @@ impl<S: Store> Client<S> {
             .collect();
         let deltas = response.images.into_iter().map(notes::delta).collect();
         // A refusal must survive loss of a relaxed suffix once the app can see it.
-        self.apply(next, durability, deltas, records, &[])?;
+        self.apply(next, durability, deltas, &records, &[])?;
         self.pending.drain(..retiring);
         #[cfg(test)]
         if self.faults == Faults::SkipAppendReplay {

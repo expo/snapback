@@ -5,8 +5,10 @@ use crate::{
     wire::{self, Edit, Hash, Installation, RUN_LIMIT, Request, Submission, WriteId},
 };
 use exact_collection::Engine;
-use exact_collection_api::{Advance, ApplyReply, Batch, Delta, Durability, EdgeState, SourceState};
-use exact_store_api::{self as store, Operation, Store};
+use exact_collection_api::{
+    Advance, ApplyReply, Batch, Delta, Durability, EdgeState, RecordEdit, SourceState,
+};
+use exact_store_api::{self as store, Store};
 use std::cell::Cell;
 
 #[path = "client/install.rs"]
@@ -144,7 +146,7 @@ impl<S: Store> Client<S> {
         let log = if fresh {
             vec![]
         } else {
-            journal::load(engine.store(), header)?
+            journal::load(&engine.source_read_grant(SOURCE, grant), header)?
         };
         let tail = log
             .last()
@@ -169,7 +171,7 @@ impl<S: Store> Client<S> {
                 header,
                 Durability::Strict,
                 vec![notes::load_span()],
-                vec![],
+                &[],
                 &[],
             )?;
         }
@@ -207,7 +209,7 @@ impl<S: Store> Client<S> {
             self.certified_header(),
             Durability::Strict,
             vec![],
-            vec![],
+            &[],
             &[delta],
         )
     }
@@ -292,14 +294,18 @@ impl<S: Store> Client<S> {
     }
 
     fn admit(&mut self, number: u64, encoded: Vec<u8>, local: &[Delta]) -> Result<(), Error> {
-        let records = vec![Operation::Put(journal::intent_name(number), encoded)];
+        let name = journal::intent_name(number);
+        let records = [RecordEdit::Put {
+            name: &name,
+            value: &encoded,
+        }];
         #[cfg(test)]
         if self.faults == Faults::SplitSave && !local.is_empty() {
             self.apply(
                 self.certified_header(),
                 Durability::Strict,
                 vec![],
-                records,
+                &records,
                 &[],
             )?;
             let result = self.engine.apply_local(local).map_err(Error::from);
@@ -309,7 +315,7 @@ impl<S: Store> Client<S> {
             self.certified_header(),
             Durability::Strict,
             vec![],
-            records,
+            &records,
             local,
         )
     }
@@ -354,8 +360,8 @@ impl<S: Store> Client<S> {
         }
         let receipt = self.observe(
             self.engine
-                .store()
-                .get(&journal::refusal_key(handle.number))
+                .source_read_grant(SOURCE, self.grant)
+                .record(&journal::refusal_name(handle.number))
                 .map_err(Error::from),
         )?;
         let status = match receipt.as_deref() {
@@ -364,6 +370,22 @@ impl<S: Store> Client<S> {
             Some(_) => return Err(Error::DamagedJournal),
         };
         Ok(status)
+    }
+
+    /// Reports whether this installation still holds the handle's durable intent.
+    #[doc(hidden)]
+    pub fn has_intent(&self, handle: Handle) -> Result<bool, Error> {
+        self.check_authority()?;
+        if handle.installation != self.header.installation {
+            return Ok(false);
+        }
+        self.observe(
+            self.engine
+                .source_read_grant(SOURCE, self.grant)
+                .record(&journal::intent_name(handle.number))
+                .map(|record| record.is_some())
+                .map_err(Error::from),
+        )
     }
 
     pub fn window(&mut self) -> Result<Vec<Note>, Error> {
@@ -396,7 +418,10 @@ impl<S: Store> Client<S> {
     }
 
     fn load_intents(&self) -> Result<Vec<Submission>, Error> {
-        self.observe(journal::load(self.engine.store(), self.header))
+        self.observe(journal::load(
+            &self.engine.source_read_grant(SOURCE, self.grant),
+            self.header,
+        ))
     }
 
     fn observe<T>(&self, result: Result<T, Error>) -> Result<T, Error> {
@@ -429,7 +454,7 @@ impl<S: Store> Client<S> {
         next: Header,
         durability: Durability,
         deltas: Vec<Delta>,
-        records: Vec<Operation>,
+        records: &[RecordEdit<'_>],
         local: &[Delta],
     ) -> Result<(), Error> {
         let seq = self.seq.checked_add(1).ok_or(Error::Exhausted)?;
@@ -456,8 +481,8 @@ impl<S: Store> Client<S> {
         };
         let reply = self
             .engine
-            .source_grant(self.grant)
-            .apply_with_local(&batch, &records, local);
+            .source_grant_for(SOURCE, self.grant)
+            .apply_with_local(&batch, records, local);
         self.observe(match reply {
             ApplyReply::Accepted(_) => Ok(()),
             ApplyReply::Refused(error) => Err(error.into()),
