@@ -20,17 +20,25 @@ fn allowed_wire_choices() {
             server: ServerFaults::ExtraImages,
             ..Faults::default()
         },
+        // K7: further true outcomes, and a clear write bit for an unchanged row.
+        Faults {
+            server: ServerFaults::ExtraOutcome,
+            ..Faults::default()
+        },
+        Faults {
+            server: ServerFaults::SkipUnchangedWrite,
+            ..Faults::default()
+        },
     ] {
         let mut totals = Totals::default();
-        for seed in 0..64 {
-            replay(
-                seed,
-                &generated(seed, DEFAULT_DEPTH),
-                Kind::Memory,
-                faults,
-                &mut totals,
-            )
-            .unwrap_or_else(|finding| panic!("{faults:?}: {finding}"));
+        let packets = boundary_inputs()
+            .into_iter()
+            .enumerate()
+            .map(|(index, history)| (BOUNDARY_SEEDS + index as u64, history));
+        let walks = (0..64).map(|seed| (seed, generated(seed, DEFAULT_DEPTH)));
+        for (seed, history) in packets.chain(walks) {
+            replay(seed, &history, Kind::Memory, faults, &mut totals)
+                .unwrap_or_else(|finding| panic!("{faults:?}: {finding}"));
         }
         println!("{faults:?}: {totals}");
     }

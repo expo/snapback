@@ -84,6 +84,7 @@ pub(crate) struct Totals {
     boundaries: usize,
     pub reaccepted: usize,
     pub refused_rebase_cuts: usize,
+    pub unoffered: usize,
 }
 
 impl Totals {
@@ -99,6 +100,7 @@ impl Totals {
         self.boundaries += world.host.boundaries;
         self.reaccepted += world.reaccepted;
         self.refused_rebase_cuts += world.refused_rebase_cuts;
+        self.unoffered += world.unoffered;
     }
 }
 

@@ -54,6 +54,7 @@ pub(crate) struct World {
     reverted: BTreeSet<(u64, WriteId)>,
     pub reaccepted: usize,
     pub refused_rebase_cuts: usize,
+    pub unoffered: usize,
     refused_rebase: Option<u64>,
     fence_probed: bool,
 }
@@ -95,6 +96,7 @@ impl World {
             reverted: BTreeSet::new(),
             reaccepted: 0,
             refused_rebase_cuts: 0,
+            unoffered: 0,
             refused_rebase: None,
             fence_probed: false,
         };

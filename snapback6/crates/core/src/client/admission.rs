@@ -134,6 +134,10 @@ impl<S: Store> Client<S> {
             if self.faults == Faults::FullRejectsRetry && self.log_len() == RUN_LIMIT {
                 return Err(Error::IntentLimit);
             }
+            #[cfg(test)]
+            if self.faults == Faults::RetryByIdOnly {
+                return Ok(self.handle_for(existing));
+            }
             if id.is_some() && existing.digest == item.digest {
                 return Ok(self.handle_for(existing));
             }
@@ -163,6 +167,10 @@ impl<S: Store> Client<S> {
             #[cfg(test)]
             if self.faults == Faults::UnknownAsInvalidWire {
                 return Err(Error::InvalidWire);
+            }
+            #[cfg(test)]
+            if self.faults == Faults::UnknownWithoutCommit {
+                return Err(Error::AdmissionUnknown);
             }
             return Err(if self.engine.store().unknown_commit {
                 Error::AdmissionUnknown

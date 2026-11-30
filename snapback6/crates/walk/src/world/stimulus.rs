@@ -5,33 +5,35 @@ use notes_reference::{
 };
 
 impl World {
+    /// A variation whose target field is absent in this history is counted, not offered.
     pub(super) fn offer_request(&mut self, arg: u8) -> Check {
-        let original = self
-            .archived
-            .last()
-            .ok_or("request variation needs a request")?;
-        let (_, request) = Request::decode(original)?;
-        let first = request
-            .entries
-            .first()
-            .ok_or("request variation needs an entry")?;
-        let previous = self
-            .model
-            .previous_chain(first.number)
-            .ok_or("missing prior chain")?;
-        let packet = stimulus::request_variant(original, previous, arg)
-            .ok_or("request variation needs its target field")?;
-        self.deliver_request(&packet, 0)
+        let packet = self.archived.last().and_then(|original| {
+            let (_, request) = Request::decode(original).ok()?;
+            let first = request.entries.first()?;
+            let previous = self.model.previous_chain(first.number)?;
+            stimulus::request_variant(original, previous, arg)
+        });
+        match packet {
+            Some(packet) => self.deliver_request(&packet, 0),
+            None => {
+                self.unoffered += 1;
+                Ok(())
+            }
+        }
     }
 
     pub(super) fn offer_reply(&mut self, arg: u8) -> Check {
-        let bytes = self
+        let packet = self
             .last_response
             .as_ref()
-            .ok_or("reply variation needs a response")?;
-        let packet =
-            stimulus::reply_variant(bytes, arg).ok_or("reply variation needs its target field")?;
-        self.deliver_response(&packet)
+            .and_then(|bytes| stimulus::reply_variant(bytes, arg));
+        match packet {
+            Some(packet) => self.deliver_response(&packet),
+            None => {
+                self.unoffered += 1;
+                Ok(())
+            }
+        }
     }
 
     pub(super) fn offer_envelope(&mut self, arg: u8) -> Check {

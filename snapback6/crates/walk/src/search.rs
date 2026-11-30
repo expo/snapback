@@ -13,6 +13,8 @@ mod conformance;
 
 const DEFAULT_DEPTH: usize = 66;
 const MUTATION_BUDGET: u64 = 240;
+/// Seeds at and above this name the generator's independent packet and input histories.
+const BOUNDARY_SEEDS: u64 = 10_000;
 
 #[test]
 fn replay_event_list() {
@@ -65,8 +67,17 @@ fn exhaustive_prefixes() {
 fn generated_boundaries() {
     let mut totals = Totals::default();
     for (index, history) in boundary_inputs().iter().enumerate() {
-        clean(10_000 + index as u64, history, Kind::Memory, &mut totals);
+        clean(
+            BOUNDARY_SEEDS + index as u64,
+            history,
+            Kind::Memory,
+            &mut totals,
+        );
     }
+    assert_eq!(
+        totals.unoffered, 0,
+        "a packet variation found no target field"
+    );
     println!("independent packet and application histories: {totals}");
 }
 
@@ -209,6 +220,30 @@ const CLIENT_MUTATIONS: &[ClientFaults] = &[
     ClientFaults::DropSecond,
     ClientFaults::StaleAfterRefusal,
     ClientFaults::PersistRelaxedAck,
+    ClientFaults::OpenWrongCollection,
+    ClientFaults::RelaxedOpen,
+    ClientFaults::ExtraOpenCommit,
+    ClientFaults::ForeignDecided,
+    ClientFaults::ForeignNotSaved,
+    ClientFaults::TruncateMintedId,
+    ClientFaults::FullRejectsRetry,
+    ClientFaults::RejectEmptyDraft,
+    ClientFaults::SpaceForEmptyDraft,
+    ClientFaults::OversizeDraft,
+    ClientFaults::FullBeforeDraft,
+    ClientFaults::TruncateWrites,
+    ClientFaults::RotateWrites,
+    ClientFaults::InstallFutureBase,
+    ClientFaults::MissingOutcomeAccepted,
+    ClientFaults::MissingWriteImage,
+    ClientFaults::WindowLimitAsStoreError,
+    ClientFaults::Accept65Entries,
+    ClientFaults::Accept129Images,
+    ClientFaults::Accept193Outcomes,
+    ClientFaults::UnorderedImages,
+    ClientFaults::RetryByIdOnly,
+    ClientFaults::UnknownWithoutCommit,
+    ClientFaults::DismissByNumber,
 ];
 const SERVER_MUTATIONS: &[ServerFaults] = &[
     ServerFaults::DecideGap,
@@ -228,6 +263,15 @@ const SERVER_MUTATIONS: &[ServerFaults] = &[
     ServerFaults::RefuseSameWrite,
     ServerFaults::ExecuteSameWrite,
     ServerFaults::HistoricalRow,
+    ServerFaults::IgnoreRecordedProof,
+    ServerFaults::FutureAck,
+    ServerFaults::OtherInvalidId,
+    ServerFaults::ReevaluateBodyRefusal,
+    ServerFaults::OverwriteVerdict,
+    ServerFaults::SecondaryNumberOne,
+    ServerFaults::SecondaryZeroBase,
+    ServerFaults::RejectFullRequest,
+    ServerFaults::RestartLosesDecisions,
 ];
 
 fn mutations() -> impl Iterator<Item = Faults> {
@@ -249,8 +293,12 @@ fn rejects_mutations() {
     for faults in mutations() {
         let mut totals = Totals::default();
         let mut caught = None;
-        for seed in 0..MUTATION_BUDGET {
-            let history = generated(seed, DEFAULT_DEPTH);
+        let packets = boundary_inputs()
+            .into_iter()
+            .enumerate()
+            .map(|(index, history)| (BOUNDARY_SEEDS + index as u64, history));
+        let walks = (0..MUTATION_BUDGET).map(|seed| (seed, generated(seed, DEFAULT_DEPTH)));
+        for (seed, history) in packets.chain(walks) {
             if let Err(finding) = replay(seed, &history, Kind::Memory, faults, &mut totals) {
                 clean(seed, &history, Kind::Memory, &mut Totals::default());
                 caught = Some(finding);

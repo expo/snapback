@@ -65,11 +65,13 @@ impl<S: Store> Client<S> {
     /// Deletes a kept refusal belonging to this handle.
     pub fn dismiss(&mut self, handle: Handle) -> Result<(), Error> {
         self.check_writable()?;
-        let Some(index) = self
-            .refusals
-            .iter()
-            .position(|kept| self.handle_for(&kept.submission) == handle)
-        else {
+        let Some(index) = self.refusals.iter().position(|kept| {
+            #[cfg(test)]
+            if self.faults == Faults::DismissByNumber {
+                return kept.submission.number == handle.number;
+            }
+            self.handle_for(&kept.submission) == handle
+        }) else {
             return Ok(());
         };
         let name = journal::refusal_name(handle.number);

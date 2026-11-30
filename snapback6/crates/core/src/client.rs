@@ -263,6 +263,8 @@ impl<S: Store> Client<S> {
             self.engine
                 .open_for(self.grant, notes::demand())
                 .map_err(|error| match error {
+                    #[cfg(test)]
+                    error if self.faults == Faults::WindowLimitAsStoreError => Error::from(error),
                     exact_collection_api::Refusal::OversizeDemand(_) => Error::WindowLimit,
                     error => Error::from(error),
                 });
@@ -276,8 +278,6 @@ impl<S: Store> Client<S> {
             _ => pending,
         };
         let complete = receipt.high.state == EdgeState::End;
-        #[cfg(test)]
-        let complete = complete || self.faults == Faults::TruncateWindow;
         let result = if complete {
             self.engine
                 .current(receipt.lease)

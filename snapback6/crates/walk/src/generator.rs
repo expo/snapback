@@ -388,6 +388,13 @@ fn application_inputs() -> Vec<Vec<Event>> {
     retained.extend([Add(95), Dismiss(0), Add(95), Send, Request(0), Response(0)]);
     inputs.push(retained);
 
+    // A window of exactly its limit, then one over it.
+    let mut window = vec![Other(0)];
+    window.extend(EXCHANGE);
+    window.extend((0..255).map(NamedOther));
+    window.extend(EXCHANGE);
+    inputs.push(window);
+
     let mut window = vec![Other(0)];
     window.extend(EXCHANGE);
     for start in (0..=192).step_by(64) {

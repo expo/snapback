@@ -52,11 +52,14 @@ pub(crate) enum Faults {
     InstallFutureBase,
     MissingOutcomeAccepted,
     MissingWriteImage,
-    TruncateWindow,
+    WindowLimitAsStoreError,
     Accept65Entries,
     Accept129Images,
     Accept193Outcomes,
     UnorderedImages,
+    RetryByIdOnly,
+    UnknownWithoutCommit,
+    DismissByNumber,
 }
 
 thread_local! {
