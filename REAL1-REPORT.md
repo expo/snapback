@@ -200,7 +200,7 @@ and `dbstat` after three decisions on one note.
 
 The counts include transaction and existing interpreter activity. The
 new decision B-tree held 322 payload bytes and the write-ID B-tree held
-159, for **160.3 bytes of SQLite record payload per fresh decision and
+159, or 107.3 and 53.0 bytes per record respectively, for **160.3 bytes of SQLite record payload per fresh decision and
 write ID** in this run. Each of the six new B-trees occupied one 4 KiB
 page, for 24 KiB allocated, excluding SQLite catalog and WAL space.
 Repeated write IDs reuse their original record and can retain an image
@@ -244,12 +244,53 @@ cargo test --offline --locked -p snapback4-core --lib prepare_numbered_legacy_ht
 cargo test --offline --locked -p snapback4 --bin snapback4 numbered_opt_in_preserves_legacy_route_bytes -- --ignored --test-threads=1
 ```
 
-The existing controls and broader test suites are running. The
-`notes-walk` package format check and scoped rustfmt check passed.
+Thirteen existing HTTP controls passed, including both serialization
+byte tests, detached sync, four stale-generation cases, generation
+discovery, packed acquisition, historical and concurrent receipt replay,
+NUL write-ID refusal, and queued committer ordering. All three history
+filters also passed individually with the Snapback 4 workspace's SQLite
+build settings. The complete existing sync HTTP module passed its 11
+default tests.
+The complete `snapback4-core` suite passed, including 846 unit tests,
+the 20 corpus tests, both stream-receipt controls, and the serial,
+duplicate-ID and unknown-commit tests. The in-process device
+differential passed all 15 tests. The `notes-walk` suite passed 17
+tests with four default ignores. It includes its existing process
+witnesses, which record their own child PIDs before stopping them.
+
+```sh
+cd snapback4
+export CARGO_BUILD_JOBS=8 CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0
+cargo test --offline --locked -p snapback4-core --no-fail-fast
+cargo test --offline --locked -p snapback4-difftest --test devices
+cargo test --offline --locked -p snapback4 --bin snapback4 -- --test-threads=1 \
+  serve::tests::sync_generation_tests \
+  sync_snapshot_encoding_preserves_plain_values_and_explicit_nulls \
+  sync_stream_encoding_preserves_sequences_scopes_and_empty_groups \
+  rt3b_historical_replay_sqlite rt3b_replay_and_concurrent_copies_sqlite \
+  http_mutation_nul_id_is_refused_without_a_receipt_or_commit \
+  queued_http_mutations_keep_receipts_order_and_progress_with_reads_and_ephemeral
+cd ../snapback6
+cargo test --offline --locked -p notes-walk
+```
+
+The `notes-walk` package format check and scoped rustfmt check passed.
 The package-wide Snapback 4 formatting command reported drift on 864
 paths, including unchanged files. The exact starting revision's
 `snapback4-core/examples/adoption_pause.rs` independently fails
-rustfmt. `./ref-check --verbose` passed.
+rustfmt. The largest changed source file is 434 lines.
+`./ref-check --verbose` passed.
+
+Strict all-target Clippy passed for `notes-walk`. The Snapback 4 core
+and CLI commands exited 101 on inherited warnings, beginning with
+`snapback4-lang/src/release_changes.rs:57` and, for the CLI,
+additional diagnostics in unchanged core sources. Both strict
+commands were run with `-D warnings`. A supplemental check is
+running with warnings reported so it can reach the new test code.
+
+The HTTP tests above cover the touched sync module and named legacy
+controls. Other CLI suites that spawn processes or exercise device,
+browser or external-service paths were outside this run.
 
 ## Commits
 
@@ -257,4 +298,5 @@ rustfmt. `./ref-check --verbose` passed.
 - `f719fc1059` — H2.
 - `b33e64a86f` — H3 storage and fencing.
 - `70c10f9f73` — SQLite cost sample and comparison store preparation.
-- Compare legacy HTTP bytes with and without numbered Notes — routed byte comparison.
+- `2edaa2db76` — routed legacy byte comparison.
+- Isolate incarnation mismatch in the restore witness — H3 retest and repository results.

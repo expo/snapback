@@ -76,6 +76,9 @@ fn h3_numbered_restore_fences_old_incarnation() {
     let writes = doors.changes();
 
     let mut new_model = Model::new(restore.incarnation, BOB);
+    // The oracle must know this installation so that the refusal tests
+    // incarnation mismatch, independently of its registration check.
+    new_model.register_installation(ALICE);
     assert_eq!(
         new_model
             .delivered_request(&exposed, Turn::Complete, || doors.respond(&exposed))
