@@ -17,7 +17,7 @@ use packets::{Chain, Installation, Kind, Refusal, Request, Response, genesis, li
 
 type Result<T> = std::result::Result<T, RuntimeError>;
 
-struct Server {
+struct Server<const COMMIT_ONLY: bool = false> {
     store: Option<Store>,
     directory: Directory,
 }
@@ -48,7 +48,7 @@ impl Drop for Directory {
     }
 }
 
-impl Server {
+impl<const COMMIT_ONLY: bool> Server<COMMIT_ONLY> {
     fn exchange(&mut self, call: Stopped<'_>, commit: bool) -> Vec<u8> {
         // The reply and its effects share the store's existing writer snapshot.
         // @ref LLP 3000.043#4-the-wire-a-response-says-what-it-includes — hold the reply snapshot inside the authority transaction.
@@ -69,7 +69,7 @@ impl Server {
     }
 }
 
-impl Wire for Server {
+impl<const COMMIT_ONLY: bool> Wire for Server<COMMIT_ONLY> {
     fn start(incarnation: u64, limits: Limits, position: u64) -> Self {
         let directory = Directory::new();
         let mut store = directory.open();
@@ -107,8 +107,8 @@ impl Wire for Server {
         self.store = Some(self.directory.open());
     }
 
-    fn stopped(&mut self, call: Stopped<'_>, _choice: u64) {
-        self.exchange(call, true);
+    fn stopped(&mut self, call: Stopped<'_>, choice: u64) {
+        self.exchange(call, COMMIT_ONLY || choice & 1 == 0);
         self.restart();
     }
 }

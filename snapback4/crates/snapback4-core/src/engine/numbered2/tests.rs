@@ -1,8 +1,8 @@
 use std::time::Instant;
 
 use notes_reference_compare::{
-    check::hold_at,
-    wire::{self, Limits, Reply, Request},
+    check::{DEFAULT_BUDGET, Stopped, hold_at},
+    wire::{self, Limits, Reply, Request, Response},
 };
 
 use super::{Server, Wire};
@@ -11,22 +11,49 @@ use crate::round_trips::Scope;
 const INCARNATION: u64 = 5;
 const ALICE: [u8; 16] = [1; 16];
 
+mod bounds;
+mod measurements;
+
 #[test]
 #[ignore = "50,000 SQLite calls with every stopped call committed"]
 fn first_count() {
+    held::<true>(Limits::V1, 1, 50_000);
+}
+
+#[test]
+#[ignore = "1,200,000 SQLite calls with both stopped-call outcomes"]
+fn three_limits() {
+    for seed in [1, 1_001] {
+        for limits in Limits::PAGE {
+            held::<false>(limits, seed, 200_000);
+        }
+    }
+}
+
+#[test]
+#[ignore = "the comparison checker default budget, 6,000,000 SQLite calls"]
+fn default_budget() {
+    for limits in Limits::PAGE {
+        held::<false>(limits, 1, DEFAULT_BUDGET);
+    }
+}
+
+fn held<const COMMIT_ONLY: bool>(limits: Limits, seed: u64, budget: usize) {
     let start = Instant::now();
-    let passed = hold_at::<Server>(&[Limits::V1], 1, 50_000).unwrap_or_else(|failure| {
-        panic!(
-            "seed {}, {} calls before the first miss, field {}\n{}",
-            failure.seed,
-            failure.calls_until - 1,
-            failure.field,
-            failure.decoded,
-        )
-    });
+    let passed =
+        hold_at::<Server<COMMIT_ONLY>>(&[limits], seed, budget).unwrap_or_else(|failure| {
+            panic!(
+                "{limits:?}, seed {}, {} calls before the first miss, field {}\n{}",
+                failure.seed,
+                failure.calls_until - 1,
+                failure.field,
+                failure.decoded,
+            )
+        });
+    let elapsed = start.elapsed().as_secs_f64();
     println!(
-        "first count {passed:?} in {:.3}s",
-        start.elapsed().as_secs_f64()
+        "seed {seed} {passed:?} in {elapsed:.3}s ({:.0} calls/s)",
+        budget as f64 / elapsed,
     );
 }
 
@@ -42,17 +69,25 @@ fn operation(tag: u8, key: &[u8], text: Option<&[u8]>) -> Vec<u8> {
 }
 
 fn request(base: u64, ops: Vec<Vec<u8>>) -> Vec<u8> {
+    request_after(base, 0, 0, wire::chain0(&ALICE, INCARNATION), ops)
+}
+
+fn request_after(
+    base: u64,
+    acknowledged: u64,
+    predecessor: u64,
+    chain: [u8; 32],
+    ops: Vec<Vec<u8>>,
+) -> Vec<u8> {
     let chain = ops
         .iter()
-        .fold(wire::chain0(&ALICE, INCARNATION), |chain, op| {
-            wire::chain_next(&chain, op)
-        });
+        .fold(chain, |chain, op| wire::chain_next(&chain, op));
     Request {
         incarnation: INCARNATION,
         installation: ALICE,
         base,
-        acknowledged: 0,
-        first: 1,
+        acknowledged,
+        first: predecessor + 1,
         chain,
         ops,
     }
@@ -60,9 +95,82 @@ fn request(base: u64, ops: Vec<Vec<u8>>) -> Vec<u8> {
 }
 
 fn server() -> Server {
-    let mut server = Server::start(INCARNATION, Limits::V1, 0);
+    let mut server = Server::<false>::start(INCARNATION, Limits::V1, 0);
     server.register(ALICE);
     server
+}
+
+fn decoded(reply: &[u8], limits: Limits) -> Response {
+    let Reply::Response(response) = wire::read_reply(reply, limits).1.unwrap() else {
+        panic!("expected a response, got {reply:?}");
+    };
+    response
+}
+
+#[test]
+fn stopped_calls_commit_or_roll_back_the_whole_transaction() {
+    for choice in [0, 1] {
+        let commit = choice == 0;
+        let limits = Limits::SEARCH;
+        let mut server = Server::<false>::start(INCARNATION, limits, 0);
+        server.register(ALICE);
+        let initial = request(0, vec![operation(0, b"n", Some(b"one"))]);
+        let first = decoded(&server.request(&initial), limits);
+        let edit = request_after(
+            1,
+            1,
+            1,
+            first.chain,
+            vec![
+                operation(1, b"n", Some(b"two")),
+                operation(3, b"n", Some(b"body")),
+            ],
+        );
+        server.stopped(Stopped::Request(&edit), choice);
+        let after = decoded(&server.request(&initial), limits);
+        if commit {
+            assert_eq!(
+                (
+                    after.kind,
+                    after.position,
+                    after.frontier,
+                    after.acknowledged
+                ),
+                (4, 3, 3, 1)
+            );
+            assert!(after.images.is_empty() && after.outcomes.is_empty());
+        } else {
+            assert_eq!(after, first);
+        }
+
+        let probe = request_after(1, 0, 1, first.chain, vec![]);
+        let after = decoded(&server.request(&probe), limits);
+        if commit {
+            let (title, body) = after.images[0].row.as_ref().unwrap();
+            assert_eq!(title, b"two");
+            assert_eq!(body, b"body");
+            assert_eq!(
+                after.outcomes.iter().map(|o| o.number).collect::<Vec<_>>(),
+                [2, 3]
+            );
+        } else {
+            assert!(after.images.is_empty());
+            assert_eq!(after.outcomes.len(), 1);
+        }
+
+        let remove = operation(2, b"n", None);
+        server.stopped(Stopped::Other(&remove), choice);
+        let probe = request_after(after.position, 0, after.frontier, after.chain, vec![]);
+        let removed = decoded(&server.request(&probe), limits);
+        assert_eq!(removed.position, after.position + u64::from(commit));
+        if commit {
+            assert_eq!(removed.images.len(), 1);
+            assert_eq!(removed.images[0].key, b"n");
+            assert!(removed.images[0].row.is_none());
+        } else {
+            assert!(removed.images.is_empty());
+        }
+    }
 }
 
 fn measured_request(server: &mut Server, label: &str, bytes: &[u8], kind: u8, images: usize) {
