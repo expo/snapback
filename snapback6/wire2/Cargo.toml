@@ -1,0 +1,6 @@
+[workspace]
+resolver = "3"
+members = ["ref-m", "ref-s", "ref-g", "compare"]
+
+[profile.test]
+opt-level = 2
