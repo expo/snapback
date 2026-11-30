@@ -1,4 +1,4 @@
-# NOT READY
+# READY
 
 ## First count
 
@@ -111,17 +111,18 @@ core numbered2::tests::three_limits -- --ignored --nocapture
 
 ### Default budget
 
-The checker's default budget is 2,000,000 calls per limits value. One
-run started with seed 1 at 23:54 PST as PID 55022. It has passed the
-first limits value and is progressing through the remaining two.
-These rates include the generator, reference server, SQLite calls,
-setup and reopen. Output is in `snapback4/target/sql2-default.log`.
+**Passed all 6,000,000 calls** from seed 1, 2,000,000 at each limits
+value. There were 8,340 histories, 148,445 stopped calls, and up to
+eight carried reference states. Wall time was 1,253.46 s (4,787 calls/s
+overall), including the generator, reference server, SQLite calls,
+setup and reopen. PID 55022 started at 23:54 PST and completed normally
+at 00:15 PST on 2026-11-30. Output is in `snapback4/target/sql2-default.log`.
 
 | RUN / KEPT / ROWS / GONE | Calls passed | Stopped calls | Seconds | Calls/s |
 | --- | ---: | ---: | ---: | ---: |
 | 64 / 192 / 256 / 256 | 2,000,000 | 24,958 | 516.371 | 3,873 |
-| 2 / 4 / 2 / 2 | Running | — | — | — |
-| 2 / 6 / 4 / 3 | Pending | — | — | — |
+| 2 / 4 / 2 / 2 | 2,000,000 | 62,015 | 518.621 | 3,856 |
+| 2 / 6 / 4 / 3 | 2,000,000 | 61,472 | 218.466 | 9,155 |
 
 ```sh
 core numbered2::tests::default_budget -- --ignored --nocapture
@@ -281,8 +282,14 @@ a configured limit can be. The checker and adapter use four unsigned
   passed with no errors.
 - `b1bd2c2a3c` adds the measured V1 malformed verdict. The three storage
   and write measurement tests passed. PID 59084 completed normally.
-- The serial numbered suite passed all 28 enabled tests again with
-  the matched EQ1 sample. PID 67387 completed normally.
+- `d25c9c50b5` adds the matched EQ1 sample. The serial numbered suite
+  passed all 28 enabled tests again. PID 67387 completed normally.
+- The commit-only count passed again on the final server fixture.
+  The normal dependency tree has no reference packages, and the existing
+  V1 module and both Snapback 6 workspaces retain their original contents.
+- This report's final commit records the completed default-budget run.
+  The work finished about 41 minutes into the lane. All recorded runs
+  exited.
 
 ```sh
 core numbered -- --nocapture --test-threads=1
