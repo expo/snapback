@@ -274,6 +274,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "notes-server-judge-b"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+]
+
+[[package]]
 name = "notes-walk"
 version = "0.1.0"
 dependencies = [
