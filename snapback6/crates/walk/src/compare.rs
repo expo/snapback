@@ -412,3 +412,135 @@ fn records_an_honest_exchange_in_judge_b_terms() {
         world.event(event).expect("honest exchange");
     }
 }
+
+enum Call {
+    Respond(Vec<u8>),
+    RespondAt(Vec<u8>, Turn),
+    Other(Edit),
+    Restart,
+}
+
+/// A server whose stopped exchanges leave nothing behind: on a stop it is rebuilt from
+/// every completed door call, so a stopped exchange decided nothing and stored no
+/// acknowledgement. `WIRE.md` promises no atomicity either way (judge B's UNDECIDED 1);
+/// this is one of the servers it allows if it allows any prefix.
+struct Atomic {
+    server: crate::stub::Server,
+    log: Vec<Call>,
+}
+
+impl Atomic {
+    fn fresh() -> crate::stub::Server {
+        let mut server = crate::stub::Server::new(INCARNATION, INSTALLATION);
+        server.register_installation(SECOND_INSTALLATION);
+        server
+    }
+
+    fn new() -> Self {
+        Self {
+            server: Self::fresh(),
+            log: vec![],
+        }
+    }
+
+    fn rebuild(&mut self) {
+        let mut server = Self::fresh();
+        for call in &self.log {
+            match call {
+                Call::Respond(bytes) => drop(Doors::respond(&mut server, bytes)),
+                Call::RespondAt(bytes, turn) => drop(
+                    Doors::stops(&mut server)
+                        .expect("the stub stops")
+                        .respond_at(bytes, turn.clone()),
+                ),
+                Call::Other(edit) => drop(Doors::other(&mut server, edit)),
+                Call::Restart => Doors::restart(&mut server),
+            }
+        }
+        self.server = server;
+    }
+}
+
+impl Doors for Atomic {
+    fn respond(&mut self, request: &[u8]) -> Result<Vec<u8>, ServerError> {
+        self.log.push(Call::Respond(request.to_vec()));
+        Doors::respond(&mut self.server, request)
+    }
+
+    fn other(&mut self, edit: &Edit) -> Result<(), ServerError> {
+        self.log.push(Call::Other(edit.clone()));
+        Doors::other(&mut self.server, edit)
+    }
+
+    fn restart(&mut self) {
+        self.log.push(Call::Restart);
+        Doors::restart(&mut self.server);
+    }
+
+    fn stops(&mut self) -> Option<&mut dyn Stops> {
+        Some(self)
+    }
+}
+
+impl Stops for Atomic {
+    fn respond_at(&mut self, request: &[u8], turn: Turn) -> Result<Vec<u8>, ServerError> {
+        let result = Doors::stops(&mut self.server)
+            .expect("the stub stops")
+            .respond_at(request, turn.clone());
+        if result == Err(ServerError::Interrupted) {
+            self.rebuild();
+        } else {
+            self.log.push(Call::RespondAt(request.to_vec(), turn));
+        }
+        result
+    }
+}
+
+/// Every stopped exchange atomic: the same histories, a server the text also allows.
+#[test]
+#[ignore = "judge comparison: set CMP1_OUT"]
+fn atomic_stops() {
+    use crate::{
+        generator::{boundary_inputs, generated},
+        host::Kind,
+        trace::encode,
+        world::World,
+    };
+    let walks = (0..64).map(|seed| (seed, generated(seed, 66)));
+    let packets = boundary_inputs()
+        .into_iter()
+        .enumerate()
+        .map(|(index, history)| (10_000 + index as u64, history));
+    for (seed, history) in walks.chain(packets) {
+        label(Some(json!({
+            "seed": seed, "kind": "memory", "client": "None", "server": "Atomic",
+            "history": encode(&history), "depth": history.len(),
+        })));
+        let mut world =
+            World::with_server(Kind::Memory, Default::default(), Box::new(Atomic::new()))
+                .expect("world opens");
+        let judges = world.judges.clone();
+        let mut result = Ok(());
+        for event in &history {
+            result = world.event(*event);
+            if result.is_err() {
+                break;
+            }
+        }
+        let unjudged = history.iter().any(|event| {
+            matches!(
+                event,
+                crate::events::Event::RequestVariant(_) | crate::events::Event::Envelope(_)
+            )
+        });
+        if result.is_ok() && !world.forged && !unjudged {
+            result = world.drain(|_| {});
+        }
+        if let Some(judges) = judges {
+            judges
+                .borrow_mut()
+                .emit(result.as_ref().err().map(String::as_str));
+        }
+        label(None);
+    }
+}

@@ -48,7 +48,7 @@ def groups(sel, which):
     for k, v in sorted(g.items(), key=lambda kv: -len(kv[1])):
         v.sort(key=size)
         s = v[0]
-        hit = s[which if which != "both" else "b"]
+        hit = s["reference" if which == "ref" else "b"]
         tests = collections.Counter(r["test"].split("::")[-1] for r in v)
         print(f"- {len(v)} histories | {k}")
         print(f"    by test: {dict(tests)}")
