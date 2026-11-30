@@ -251,10 +251,32 @@ edited beyond the merge. Client-side stimulus and a restore handshake
 are outside the server histories. No phone, browser, external service
 or database service was used.
 
-The full numbered filter passed **20 tests, 1 ignored** in **3.43 s**
-of test execution. The command took **19.44 s** including incremental
-compilation. The ignored case prepares the separate HTTP fixtures.
-Ordinary build and HTTP controls are in progress.
+The full numbered filter passed **20 tests, 1 ignored** in **3.65 s**
+of test execution on the final warm run (**3.77 s** command wall time).
+The earlier run with incremental compilation took **19.44 s**. The
+ignored case prepares the separate HTTP fixtures.
+
+The ordinary default-feature CLI build succeeded. Its normal Cargo
+dependency tree contains no Notes judge, client or walk, and the
+binary contains none of the numbered SQLite table names, wire hash
+domains or test-profile marker. Those markers are present in the
+numbered test binary. The entry and SQLite ledger declarations both
+use `cfg(all(test, unix))`.
+
+The stopped-store preparation passed **1 test**. The routed comparison
+passed **1 test**, comparing status, selected headers and exact bodies
+for five calls per store: schema, snapshot sync, stream sync, mutation,
+and its replay. The existing HTTP control command passed **17 tests**
+in **0.89 s** with the separately exercised byte comparison ignored
+by default. This covers the sync generation and acquisition module,
+both serialization controls, both SQLite receipt replay controls,
+NUL write-ID refusal, and queued mutation ordering. Each listener
+bound to loopback and the fixture closed it on drop.
+
+`./ref-check --verbose` passed with 0 errors and 0 unchecked references.
+The package-only format check reported existing drift in 488 files.
+It reported zero differences in the numbered entry or its SQLite
+adapter. `git diff --check` passed.
 
 ## Commands and commits
 
@@ -272,7 +294,31 @@ cargo test --offline --locked --manifest-path snapback4/Cargo.toml -p snapback4-
 cargo test --offline --locked --manifest-path snapback4/Cargo.toml -p snapback4-core --lib h3_numbered
 cargo test --offline --locked --manifest-path snapback4/Cargo.toml -p snapback4-core --lib numbered
 cargo fmt --manifest-path snapback4/Cargo.toml -p snapback4-core --check
+./ref-check --verbose
+
+cargo build --offline --locked --manifest-path snapback4/Cargo.toml -p snapback4 --bin snapback4
+cargo tree --offline --locked --manifest-path snapback4/Cargo.toml -p snapback4 -e normal
+LC_ALL=C strings -a snapback4/target/debug/snapback4
+LC_ALL=C strings -a snapback4/target/debug/deps/snapback4_core-30f1aee659d499c4
+# Search the tree for notes-(reference|core|walk), and the two binaries' strings
+# for _road1_|road1/(chain|submission|write)|numbered test profile.
+
+export SB6REAL1_LEGACY_FIXTURE
+SB6REAL1_LEGACY_FIXTURE=$(mktemp -d "$PWD/snapback4/target/notes-legacy.XXXXXX")
+cargo test --offline --locked --manifest-path snapback4/Cargo.toml -p snapback4-core --lib \
+  prepare_numbered_legacy_http_fixtures -- --ignored --test-threads=1
+cargo test --offline --locked --manifest-path snapback4/Cargo.toml -p snapback4 --bin snapback4 \
+  numbered_opt_in_preserves_legacy_route_bytes -- --ignored --test-threads=1
+cargo test --offline --locked --manifest-path snapback4/Cargo.toml -p snapback4 --bin snapback4 -- --test-threads=1 \
+  serve::tests::sync_generation_tests \
+  sync_snapshot_encoding_preserves_plain_values_and_explicit_nulls \
+  sync_stream_encoding_preserves_sequences_scopes_and_empty_groups \
+  rt3b_historical_replay_sqlite rt3b_replay_and_concurrent_copies_sqlite \
+  http_mutation_nul_id_is_refused_without_a_receipt_or_commit \
+  queued_http_mutations_keep_receipts_order_and_progress_with_reads_and_ephemeral
 ```
 
 - `2da4524562` — merge `sb6/road`.
 - `400eb4c4f2` — independent packet codec and H1–H3 against the third-pass judge.
+- `e8ca9f4765` — request stimuli, envelope bounds, restart histories and the two server fixes.
+- Record the numbered server verification — ordinary build and HTTP results.
