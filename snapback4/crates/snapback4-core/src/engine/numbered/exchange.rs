@@ -140,14 +140,8 @@ fn decide(
     index: usize,
 ) -> Result<(), Error> {
     let edit = submission.edit();
-    let mut repeated_key = None;
     let verdict = match ledger.write_id(&submission.write_id)? {
-        Some((digest, verdict)) if digest == submission.digest => {
-            if verdict == 2 {
-                repeated_key = edit.as_ref().ok().map(|edit| edit.id());
-            }
-            verdict
-        }
+        Some((digest, verdict)) if digest == submission.digest => verdict,
         Some(_) => encode_outcome(Outcome::Refused(Refusal::WriteIdConflict)),
         None => {
             let outcome = match &edit {
@@ -165,6 +159,15 @@ fn decide(
             verdict
         }
     };
+    // A written outcome owes its key's image even when the request is
+    // already at that cut, or presents an acknowledged number again.
+    let image_key = match (&edit, decode_outcome(verdict)?) {
+        (Ok(edit), Outcome::Accepted { wrote: true }) => Some(edit.id()),
+        (_, Outcome::Accepted { wrote: true }) => {
+            return Err(RuntimeError::Store("recorded Notes write has no image key".into()).into());
+        }
+        _ => None,
+    };
     ledger.record(
         &request.installation,
         Decision {
@@ -176,7 +179,7 @@ fn decide(
             },
             cut,
             verdict,
-            repeated_key,
+            image_key,
         },
     )?;
     Ok(())
@@ -230,7 +233,7 @@ fn sync_packet(
     let mut outcomes = Vec::with_capacity(evidence.len());
     for item in evidence {
         outcomes.push((item.number, decode_outcome(item.verdict)?));
-        if let Some(key) = item.repeated_key
+        if let Some(key) = item.image_key
             && let Entry::Vacant(place) = images.entry(key)
         {
             let row = program::image(rows, place.key())?;

@@ -1,6 +1,5 @@
 use super::{
     Error, RefusedExchange, Server,
-    doors::{Doors, Stops},
     packets::{
         Edit, Installation, Reply, Request, Response, Submission, chain_start, default_write_id,
     },
@@ -13,6 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod conformance;
 mod legacy;
 mod restore;
 mod snapshot;
@@ -154,7 +154,7 @@ fn door_result<T>(value: Result<T, Error>) -> Result<T, ServerError> {
     }
 }
 
-impl Doors for RealDoors<'_> {
+impl RealDoors<'_> {
     fn respond(&mut self, request: &[u8]) -> Result<Vec<u8>, ServerError> {
         let hook = self.after_images.take();
         door_result(self.server().respond_v1(request, || {
@@ -188,12 +188,6 @@ impl Doors for RealDoors<'_> {
         self.server = Some(Server::open(&self.path, &self.witness).unwrap());
     }
 
-    fn stops(&mut self) -> Option<&mut dyn Stops> {
-        Some(self)
-    }
-}
-
-impl Stops for RealDoors<'_> {
     fn respond_at(&mut self, request: &[u8], turn: Turn) -> Result<Vec<u8>, ServerError> {
         // No acknowledgment or decision survives the physical rollback.
         assert_eq!(turn, Turn::BeforeAcknowledgement);
@@ -225,7 +219,7 @@ fn packet(peer: Installation, base: u64, run: impl Into<Vec<Submission>>) -> Vec
     .unwrap()
 }
 
-fn judged(model: &mut Model, doors: &mut impl Doors, request: &[u8]) -> Vec<u8> {
+fn judged(model: &mut Model, doors: &mut RealDoors<'_>, request: &[u8]) -> Vec<u8> {
     model
         .delivered_request(request, Turn::Complete, || doors.respond(request))
         .unwrap()
@@ -290,10 +284,7 @@ fn h1_numbered_send_is_atomic_once() {
     assert_eq!(
         model
             .delivered_request(&run, Turn::BeforeAcknowledgement, || {
-                doors
-                    .stops()
-                    .unwrap()
-                    .respond_at(&run, Turn::BeforeAcknowledgement)
+                doors.respond_at(&run, Turn::BeforeAcknowledgement)
             })
             .unwrap(),
         None,

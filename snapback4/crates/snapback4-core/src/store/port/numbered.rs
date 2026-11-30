@@ -26,13 +26,13 @@ pub(crate) struct Decision<'a> {
     pub proof: Proof,
     pub cut: u64,
     pub verdict: u8,
-    pub repeated_key: Option<&'a str>,
+    pub image_key: Option<&'a str>,
 }
 
 pub(crate) struct Evidence {
     pub number: u64,
     pub verdict: u8,
-    pub repeated_key: Option<String>,
+    pub image_key: Option<String>,
 }
 
 pub(crate) struct Numbered<'a>(&'a Connection);
@@ -70,7 +70,7 @@ impl Numbered<'_> {
              CREATE TABLE _road1_decisions (
                  installation BLOB NOT NULL, number INTEGER NOT NULL,
                  write_id BLOB NOT NULL, digest BLOB NOT NULL, chain BLOB NOT NULL,
-                 cut INTEGER NOT NULL, verdict INTEGER NOT NULL, repeated_key TEXT,
+                 cut INTEGER NOT NULL, verdict INTEGER NOT NULL, image_key TEXT,
                  PRIMARY KEY (installation, number)
              ) WITHOUT ROWID;
              CREATE TABLE _road1_write_ids (
@@ -178,7 +178,7 @@ impl Numbered<'_> {
                 decision.proof.chain,
                 stored_number(decision.cut)?,
                 decision.verdict,
-                decision.repeated_key,
+                decision.image_key,
             ],
         )?;
         Ok(())
@@ -236,10 +236,10 @@ impl Numbered<'_> {
         limit: usize,
     ) -> Result<Vec<Evidence>, RuntimeError> {
         let mut sql = self.0.prepare_cached(
-            "SELECT number, verdict, repeated_key FROM _road1_decisions
+            "SELECT number, verdict, image_key FROM _road1_decisions
              WHERE installation = ?1 AND number BETWEEN ?2 AND ?3
              UNION ALL
-             SELECT number, verdict, repeated_key FROM _road1_decisions
+             SELECT number, verdict, image_key FROM _road1_decisions
              WHERE installation = ?1 AND number > ?4
              ORDER BY number LIMIT ?5",
         )?;
@@ -256,7 +256,7 @@ impl Numbered<'_> {
                     Ok(Evidence {
                         number: read_number(row, 0)?,
                         verdict: row.get(1)?,
-                        repeated_key: row.get(2)?,
+                        image_key: row.get(2)?,
                     })
                 },
             )?

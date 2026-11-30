@@ -1,8 +1,6 @@
 //! In-process Notes wire v1 entry. The parent compiles it only into core's tests.
 
 mod custody;
-#[path = "../../../../../../snapback6/crates/walk/src/doors/api.rs"]
-mod doors;
 mod exchange;
 mod packets;
 mod program;
@@ -133,24 +131,20 @@ impl Server {
             .map_err(|_| RefusedExchange::InvalidPacket)?;
         let (host, store) = program::host_and_store(&mut self.engine);
         let tx = store.transaction()?;
-        let verdict = program::run(&host, &tx, edit, "other", 0)?;
-        let changed_at = match verdict {
-            Outcome::Accepted { wrote: true } => {
-                let ledger = tx.numbered()?;
-                let cut = exchange::next_cut(ledger.cut()?)?;
-                ledger.mark_change(edit.id(), cut)?;
-                ledger.set_cut(cut)?;
-                Some(cut)
-            }
-            Outcome::Accepted { wrote: false } => None,
+        let wrote = match program::run(&host, &tx, edit, "other", 0)? {
+            Outcome::Accepted { wrote } => wrote,
             Outcome::Refused(reason) => {
                 return Err(RefusedExchange::OtherWriterRefused(reason).into());
             }
         };
-        tx.commit()?;
-        if let Some(cut) = changed_at {
-            self.custody.expose(cut)?;
+        let ledger = tx.numbered()?;
+        let cut = exchange::next_cut(ledger.cut()?)?;
+        if wrote {
+            ledger.mark_change(edit.id(), cut)?;
         }
+        ledger.set_cut(cut)?;
+        tx.commit()?;
+        self.custody.expose(cut)?;
         Ok(())
     }
 }
