@@ -186,10 +186,43 @@ No released command or route invokes this procedure.
 
 ## Cost and coverage
 
-Pending.
+Ordinary builds compile out the numbered entry and its SQLite adapter.
+The disabled path adds zero bytes and executes zero statements. The
+enabled, file-backed fixture used the existing SQLite statement trace
+and `dbstat` after three decisions on one note.
+
+| Exchange | SQLite statement events |
+| --- | ---: |
+| Add, replace and append in one send | 77 |
+| Replay the same three-number send | 14 |
+| Read one changed image | 11 |
+| Read at the head | 10 |
+
+The counts include transaction and existing interpreter activity. The
+new decision B-tree held 322 payload bytes and the write-ID B-tree held
+159, for **160.3 bytes of SQLite record payload per fresh decision and
+write ID** in this run. Each of the six new B-trees occupied one 4 KiB
+page, for 24 KiB allocated, excluding SQLite catalog and WAL space.
+Repeated write IDs reuse their original record and can retain an image
+key in the per-number decision. The external record writes and syncs
+once when a response first exposes a higher cut. Polling an already
+exposed cut adds no sidecar I/O.
+
+```sh
+cd snapback4
+CARGO_BUILD_JOBS=8 CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 cargo test --offline --locked -p snapback4-core --lib numbered_cost_sample -- --nocapture
+```
+
+Coverage stops at the test-only public Notes schema and SQLite. It does
+not include a release migration, projection of concurrent legacy HTTP
+writes into a numbered cut, general authorization, uploads, pagination,
+device transport, Postgres, physical power loss, or recovery of an exposed
+suffix from an archive. ACKs stop emitting acknowledged outcomes while
+retaining their small proof and verdict rows. The opt-in ledger starts
+empty, without a backfill of existing notes or legacy receipts.
 
 ## Commits
 
 - `bec50e7dcb` — H1.
 - `f719fc1059` — H2.
-- Bind stopped Notes restores to an external incarnation record — H3 storage and fencing.
+- `b33e64a86f` — H3 storage and fencing.

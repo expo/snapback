@@ -11,6 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod legacy;
 mod restore;
 mod snapshot;
 
