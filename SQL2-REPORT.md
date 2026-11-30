@@ -148,8 +148,8 @@ and confirms its wrote verdict and image.
 The wire row length includes two 16-bit length fields. The comparison
 projects only the stored title, so its logical read is 64 bytes per
 call. Pager and filesystem I/O work in pages and are outside this
-projection count. V1 always runs its update for this replace. Its
-Quarry serialized row values for these ASCII fixtures are 237 and 462
+projection count. V1 always runs its update for this replace and spends zero statements
+on equality. Its Quarry serialized row values for these ASCII fixtures are 237 and 462
 bytes per full-row projection. The V1 statement trace counts executions
 across the request and does not attribute total byte reads. The V2
 reply is 103 bytes in both cases.
@@ -166,7 +166,7 @@ eight-byte ordered BLOBs for positions and per-peer counters.
 | --- | ---: | ---: |
 | Registered installation with no pending verdicts | 62 | 69 |
 | One kept accepted add verdict | 107 decision + 53 write-ID row = **160** | **61** |
-| One kept malformed refusal | — | **62** |
+| One kept malformed refusal | 107 decision + 53 write-ID row = **160** | **62** |
 | One live row including its indexes and change stamp | 177 row + 154 Quarry indexes + 8 change marker and index = **339** | 20 row + 12 position index = **32** |
 | One remembered removal and its indexes | 5 marker + 5 cut index = **10** | 14 row + 12 position index + 12 removal index = **38** |
 | Head, one per database | 3 clock bytes at position 1 | 40 including incarnation, floor and limits |
@@ -256,11 +256,13 @@ a configured limit can be. The checker and adapter use four unsigned
 ## Verification and commits
 
 - `0f1b22e95d` records commit-only equality and the statement table.
-- The follow-up implements and checks both stop outcomes, bounds, and
-  metrology. The serial `numbered` suite passed 28 tests with 7 ignored.
+- `f01664fa26` implements and checks both stop outcomes, bounds, and
+  storage measurements. The serial `numbered` suite passed 28 tests with 7 ignored.
   The scoped Rust format check and `git diff --check` passed. LLP ref-check
-  passed with no errors. Diagnostic and test-only unit-test warnings came
-  from existing code.
+  passed with no errors.
+- The three focused storage and write measurement tests passed after
+  adding the V1 malformed verdict measurement. PID 59084 completed
+  normally.
 - Full default comparison started at 23:54 PST as PID 55022. It runs
   2,000,000 calls per limits value from seed 1. Output is in
   `snapback4/target/sql2-default.log`.

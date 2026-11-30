@@ -1,5 +1,6 @@
 use std::sync::atomic::Ordering;
 
+use notes_reference::wire::{Entry as V1Entry, Peer as V1Peer};
 use rusqlite::Connection;
 
 use super::super::{
@@ -11,7 +12,13 @@ use super::{
     ALICE, INCARNATION, Limits, Scope, Server, Wire, decoded, operation, request, request_after,
     server,
 };
-use crate::{store::Store, store_port::AnyStore};
+use crate::{
+    store::Store,
+    store_port::{
+        AnyStore,
+        numbered::{Decision, Frontier, Proof},
+    },
+};
 
 fn store(server: &Server) -> &Store {
     server.store.as_ref().unwrap()
@@ -195,14 +202,57 @@ fn stored_bytes() {
     let tx = v1.transaction().unwrap();
     let ledger = tx.numbered().unwrap();
     ledger.initialize().unwrap();
-    let chain = notes_reference::wire::Peer(INCARNATION, ALICE).origin();
-    ledger.register(&ALICE, INCARNATION, &chain).unwrap();
+    let peer = V1Peer(INCARNATION, ALICE);
+    ledger
+        .register(&ALICE, INCARNATION, &peer.origin())
+        .unwrap();
     ledger.mark_change("n", 2).unwrap();
     ledger.set_cut(2).unwrap();
     tx.commit().unwrap();
-    let v1 = v1.test_with_sqlite(|store| dbstat(store.conn(), "_road1_*"));
-    println!("V1 fresh register and a removal marker at cut 2: {v1:?}");
-    assert_eq!(payload(&v1, "_road1_installations", 1), 62);
-    assert_eq!(payload(&v1, "_road1_changes", 1), 5);
-    assert_eq!(payload(&v1, "_road1_changes_by_cut", 1), 5);
+    let v1_empty = v1.test_with_sqlite(|store| dbstat(store.conn(), "_road1_*"));
+    println!("V1 fresh register and a removal marker at cut 2: {v1_empty:?}");
+    assert_eq!(payload(&v1_empty, "_road1_installations", 1), 62);
+    assert_eq!(payload(&v1_empty, "_road1_changes", 1), 5);
+    assert_eq!(payload(&v1_empty, "_road1_changes_by_cut", 1), 5);
+
+    let malformed = V1Entry::raw(1, peer.write_id(1), Vec::new(), peer.origin());
+    let tx = v1.transaction().unwrap();
+    let ledger = tx.numbered().unwrap();
+    // V1 encodes a refusal in storage as its reason (malformed = 4) plus 2.
+    let verdict = 4 + 2;
+    ledger
+        .record_write_id(&malformed.id, &malformed.digest, verdict)
+        .unwrap();
+    ledger
+        .record(
+            &ALICE,
+            Decision {
+                number: malformed.number,
+                proof: Proof {
+                    write_id: malformed.id,
+                    digest: malformed.digest,
+                    chain: malformed.chain,
+                },
+                cut: 3,
+                verdict,
+                image_key: None,
+            },
+        )
+        .unwrap();
+    ledger
+        .set_frontier(
+            &ALICE,
+            Frontier {
+                number: malformed.number,
+                chain: malformed.chain,
+                ack: 0,
+            },
+        )
+        .unwrap();
+    ledger.set_cut(3).unwrap();
+    tx.commit().unwrap();
+    let v1_refused = v1.test_with_sqlite(|store| dbstat(store.conn(), "_road1_*"));
+    println!("V1 one retained malformed verdict: {v1_refused:?}");
+    assert_eq!(payload(&v1_refused, "_road1_decisions", 1), 107);
+    assert_eq!(payload(&v1_refused, "_road1_write_ids", 1), 53);
 }
