@@ -31,6 +31,8 @@ pub use notes::Note;
 mod stub;
 
 #[cfg(test)]
+mod compare;
+#[cfg(test)]
 mod doors;
 #[cfg(test)]
 mod events;

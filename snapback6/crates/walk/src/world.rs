@@ -37,6 +37,7 @@ pub(crate) struct World {
     owner: Option<Client<Probe>>,
     second: Option<secondary::Secondary>,
     server: Box<dyn Doors>,
+    pub(crate) judges: crate::compare::Shared,
     model: Model,
     pub host: Host,
     grant: u64,
@@ -76,8 +77,23 @@ impl World {
         Self::with_server(kind, Faults::default(), Box::new(Plain(server)))
     }
 
-    pub fn with_server(kind: Kind, faults: Faults, server: Box<dyn Doors>) -> Check<Self> {
+    pub fn with_server(kind: Kind, faults: Faults, mut server: Box<dyn Doors>) -> Check<Self> {
+        let judges = crate::compare::ledger(format!(
+            "{:?}/{:?}{}",
+            faults.client,
+            faults.server,
+            if server.stops().is_some() {
+                ""
+            } else {
+                "/doors-only"
+            }
+        ));
+        let server = Box::new(crate::compare::Recorded {
+            inner: server,
+            ledger: judges.clone(),
+        });
         let mut world = Self {
+            judges,
             kind,
             faults,
             owner: None,
@@ -312,7 +328,9 @@ impl World {
     }
 
     fn other(&mut self, edit: &Edit) -> Check {
-        self.model.other(edit, || self.server.other(edit))
+        let judged = self.model.other(edit, || self.server.other(edit));
+        crate::compare::reference(&self.judges, &judged);
+        judged
     }
 
     pub fn blocked(&self) -> bool {
