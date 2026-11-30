@@ -68,16 +68,34 @@ impl World {
     pub fn new(kind: Kind, faults: Faults) -> Check<Self> {
         let mut server = Server::with_faults(INCARNATION, INSTALLATION, faults.server);
         server.register_installation(SECOND_INSTALLATION);
-        Self::with_server(kind, faults, Box::new(server))
+        let transcript = (faults.client == ClientFaults::None
+            && faults.server == ServerFaults::None)
+            .then(|| crate::compare::transcript::Transcript::new(false))
+            .flatten();
+        Self::with_recording(kind, faults, Box::new(server), transcript)
     }
 
     pub fn plain(kind: Kind) -> Check<Self> {
         let mut server = Server::new(INCARNATION, INSTALLATION);
         server.register_installation(SECOND_INSTALLATION);
-        Self::with_server(kind, Faults::default(), Box::new(Plain(server)))
+        Self::with_recording(
+            kind,
+            Faults::default(),
+            Box::new(Plain(server)),
+            crate::compare::transcript::Transcript::new(true),
+        )
     }
 
-    pub fn with_server(kind: Kind, faults: Faults, mut server: Box<dyn Doors>) -> Check<Self> {
+    pub fn with_server(kind: Kind, faults: Faults, server: Box<dyn Doors>) -> Check<Self> {
+        Self::with_recording(kind, faults, server, None)
+    }
+
+    fn with_recording(
+        kind: Kind,
+        faults: Faults,
+        mut server: Box<dyn Doors>,
+        transcript: Option<crate::compare::transcript::Transcript>,
+    ) -> Check<Self> {
         let judges = crate::compare::ledger(format!(
             "{:?}/{:?}{}",
             faults.client,
@@ -91,6 +109,7 @@ impl World {
         let server = Box::new(crate::compare::Recorded {
             inner: server,
             ledger: judges.clone(),
+            transcript,
         });
         let mut world = Self {
             judges,

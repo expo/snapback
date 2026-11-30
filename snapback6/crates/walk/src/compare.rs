@@ -6,6 +6,8 @@
 //! and what each judge did in the exchange after each stop. Unset, nothing is recorded and
 //! the walk runs as before. Nothing here changes what either judge decides.
 
+pub(crate) mod transcript;
+
 use crate::{
     doors::{Doors, Stops},
     world::{INCARNATION, INSTALLATION, SECOND_INSTALLATION},
@@ -349,11 +351,15 @@ impl Drop for Ledger {
 pub(crate) struct Recorded {
     pub inner: Box<dyn Doors>,
     pub ledger: Shared,
+    pub transcript: Option<transcript::Transcript>,
 }
 
 impl Doors for Recorded {
     fn respond(&mut self, request: &[u8]) -> Result<Vec<u8>, ServerError> {
         let result = self.inner.respond(request);
+        if let Some(transcript) = &mut self.transcript {
+            transcript.request(request, &Turn::Complete, &result);
+        }
         if let Some(ledger) = &self.ledger {
             ledger
                 .borrow_mut()
@@ -364,6 +370,9 @@ impl Doors for Recorded {
 
     fn other(&mut self, edit: &Edit) -> Result<(), ServerError> {
         let result = self.inner.other(edit);
+        if let Some(transcript) = &mut self.transcript {
+            transcript.other(edit, &result);
+        }
         if let Some(ledger) = &self.ledger {
             ledger.borrow_mut().other(edit, &result);
         }
@@ -372,6 +381,9 @@ impl Doors for Recorded {
 
     fn restart(&mut self) {
         self.inner.restart();
+        if let Some(transcript) = &mut self.transcript {
+            transcript.restart();
+        }
         if let Some(ledger) = &self.ledger {
             ledger.borrow_mut().restart();
         }
@@ -390,6 +402,9 @@ impl Stops for Recorded {
             .stops()
             .expect("checked by stops()")
             .respond_at(request, turn.clone());
+        if let Some(transcript) = &mut self.transcript {
+            transcript.request(request, &turn, &result);
+        }
         if let Some(ledger) = &self.ledger {
             ledger.borrow_mut().request(request, &turn, &result);
         }
