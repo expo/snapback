@@ -86,12 +86,15 @@ A stop has no reply to compare. The next-observed columns move past
 any intervening stops. The next-request column also moves past
 other-writer calls. In all, the stopped-history runs compare 12,172
 observable exchanges, including 9,642 request replies and 2,530
-other-writer results.
+other-writer results. Each policy was run with a fresh SQLite
+server for every stopped history.
 
 For the rollback comparison, 563 immediate follow-ups are other-writer
 calls and 1,183 are requests. Other-writer success can coincide with a state
-difference that becomes visible at the next request. All 78 differing
-histories first differ in the outcome tag. Across those histories, 133
+difference that becomes visible at the next request. The 93 differing
+next request replies follow 43 `AfterDecision` stops and 50
+`AfterSnapshot` stops. All 78 differing histories first differ in the
+outcome tag. Across those histories, 133
 exchanges first differ in an outcome tag and 46 later exchanges first
 differ in image count. All 133 outcome-tag changes start with stub
 `02` (wrote) versus SQLite `03 02` (refused, missing note). With the
@@ -336,20 +339,26 @@ For this run the raw default transcript is
 `snapback4/target/eq1-doors.b5TKUa`, SHA-256
 `198a1beb8f30d0ff3eac70bdeeac3f9765cd92914bb92a41488b1ee6a95c37f7`.
 The file is a local test output. Detail files retain the full input and
-both answers for every differing exchange. Byte ranges are zero-based,
-half-open positional offsets, including any unmatched suffix.
+both answers for every differing exchange. The independent
+original-stub versus rollback results are in
+`snapback4/target/eq1-independent-rollback.jsonl`. Byte ranges are
+zero-based, half-open positional offsets, including any unmatched suffix.
 
 ## Verification and commits
 
 - Release walk with capture enabled and disabled, 20 passed and 8
   ignored on the final recorder. The two focused recorder commands
   each passed.
-- SQLite numbered fixture and existing conformance cases pass in
-  serial. The first parallel numbered run hit two reopen lease
-  acquisition failures. The serial rerun passed.
+- SQLite numbered fixture and existing conformance cases, 23 passed
+  and 3 ignored in serial. The first parallel numbered run hit two
+  reopen lease acquisition failures. The serial rerun passed.
+- Each of the five independent stop comparisons replayed 1,577
+  fresh SQLite worlds and passed. The positive controls and the
+  three prefix-probe comparisons also passed.
 - `./ref-check --verbose` passed with 0 errors and 0 unchecked
   references. `git diff --check` passed.
 - `b60103c58a` merged the existing comparison recorder from `sb6/road`.
 - `b3b093e121` added the default transcript recorder.
 - `6ed9f00913` added byte replay and the first counted report.
 - `88d2d69afb` added the normalization controls and stop comparison.
+- `315dee4922` added a check that an earlier header difference wins over a malformed image order.
