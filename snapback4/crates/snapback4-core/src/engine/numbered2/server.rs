@@ -9,7 +9,7 @@ use crate::{RuntimeError, store::Store};
 type Result<T> = std::result::Result<T, RuntimeError>;
 type Open = fn(&Path) -> Result<Store>;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Limits {
     pub run: u16,
     pub kept: u16,

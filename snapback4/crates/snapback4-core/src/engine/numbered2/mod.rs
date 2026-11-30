@@ -23,24 +23,30 @@ fn target() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target"))
 }
 
-impl<const COMMIT_ONLY: bool> Wire for Server<COMMIT_ONLY> {
-    fn start(incarnation: u64, limits: Limits, position: u64) -> Self {
+impl From<Limits> for server::Limits {
+    fn from(limits: Limits) -> Self {
         let Limits {
             run,
             kept,
             rows,
             gone,
         } = limits;
+        Self {
+            run,
+            kept,
+            rows,
+            gone,
+        }
+    }
+}
+
+impl<const COMMIT_ONLY: bool> Wire for Server<COMMIT_ONLY> {
+    fn start(incarnation: u64, limits: Limits, position: u64) -> Self {
         Self(server::Server::start(
             &target(),
             Store::open,
             incarnation,
-            server::Limits {
-                run,
-                kept,
-                rows,
-                gone,
-            },
+            limits.into(),
             position,
         ))
     }

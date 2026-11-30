@@ -112,7 +112,7 @@ impl Audit {
 
     fn audit_notes(&mut self, conn: &Connection, count: usize, index: usize) {
         let head = Ledger(conn).head().unwrap();
-        assert_eq!(head.limits, self.limits, "call {index}: limits");
+        assert_eq!(head.limits, self.limits.into(), "call {index}: limits");
         assert!(
             head.floor <= head.position,
             "call {index}: floor above head"
