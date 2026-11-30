@@ -96,7 +96,21 @@ absent remove, and acknowledged replay after reopen.
 CARGO_BUILD_JOBS=8 cargo test --offline --locked --manifest-path snapback4/Cargo.toml -p snapback4-core --lib h1_numbered
 ```
 
-H2 and H3 are pending.
+### H2 — one SQLite snapshot across both interleavings
+
+Passed. A detached engine reader holds a SQLite read transaction open
+after reading the image. A second writer first replaces the title through
+`other`. In a separate interleaving installation B commits a numbered
+append while B's reader is pinned. The reference judged each reply in
+snapshot order. The first reader kept cut 1 and the earlier title. The
+second kept cut 2, the empty body, B's genesis chain and frontier zero.
+Follow-up replies contained the matching new image, cut and frontier.
+
+```sh
+CARGO_BUILD_JOBS=8 cargo test --offline --locked --manifest-path snapback4/Cargo.toml -p snapback4-core --lib h2_numbered
+```
+
+H3 is pending.
 
 ## Contract findings
 
@@ -114,4 +128,5 @@ Pending.
 
 ## Commits
 
-- Run numbered Notes decisions inside one SQLite transaction — H1.
+- `bec50e7dcb` — H1.
+- Judge numbered reads across independent SQLite commits — H2.

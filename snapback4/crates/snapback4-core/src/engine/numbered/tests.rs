@@ -11,6 +11,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod snapshot;
+
 const INCARNATION: u64 = 7;
 const ALICE: Installation = [1; 16];
 const BOB: Installation = [2; 16];
@@ -41,12 +43,13 @@ impl Drop for Directory {
     }
 }
 
-struct RealDoors {
+struct RealDoors<'a> {
     server: Option<Server>,
     path: PathBuf,
+    after_images: Option<Box<dyn FnOnce() + 'a>>,
 }
 
-impl RealDoors {
+impl RealDoors<'_> {
     fn at(directory: &Directory) -> Self {
         let path = directory.path().join(STORE_FILE);
         let bound = snapback4_lang::compile(&[("schema.q".into(), program::SOURCE.into())]);
@@ -65,6 +68,25 @@ impl RealDoors {
         Self {
             server: Some(server),
             path,
+            after_images: None,
+        }
+    }
+
+    fn detached(&self) -> RealDoors<'static> {
+        let server = self.server.as_ref().unwrap();
+        let reader = server.engine.reader().unwrap();
+        RealDoors {
+            server: Some(Server::new(reader, server.incarnation)),
+            path: self.path.clone(),
+            after_images: None,
+        }
+    }
+
+    fn during<'a>(self, after_images: impl FnOnce() + 'a) -> RealDoors<'a> {
+        RealDoors {
+            server: self.server,
+            path: self.path,
+            after_images: Some(Box::new(after_images)),
         }
     }
 
@@ -107,9 +129,14 @@ fn door_result<T>(value: Result<T, Error>) -> Result<T, ServerError> {
     }
 }
 
-impl Doors for RealDoors {
+impl Doors for RealDoors<'_> {
     fn respond(&mut self, request: &[u8]) -> Result<Vec<u8>, ServerError> {
-        door_result(self.server().respond_v1(request, || {}))
+        let hook = self.after_images.take();
+        door_result(self.server().respond_v1(request, || {
+            if let Some(hook) = hook {
+                hook();
+            }
+        }))
     }
 
     fn other(&mut self, edit: &OtherEdit) -> Result<(), ServerError> {
@@ -142,7 +169,7 @@ impl Doors for RealDoors {
     }
 }
 
-impl Stops for RealDoors {
+impl Stops for RealDoors<'_> {
     fn respond_at(&mut self, request: &[u8], turn: Turn) -> Result<Vec<u8>, ServerError> {
         // No acknowledgment or decision survives the physical rollback.
         assert_eq!(turn, Turn::BeforeAcknowledgement);
