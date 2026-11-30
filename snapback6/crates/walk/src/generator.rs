@@ -265,7 +265,9 @@ pub(super) fn generated(seed: u64, depth: usize) -> Vec<Event> {
                 ResponseVariant(arg % REPLY_VARIANTS),
                 Response(0),
             ],
-            22 => vec![Boundary(arg % 18)],
+            // The two reason-order inputs take one value in sixteen; the others keep theirs.
+            22 if arg >= 240 => vec![Boundary(16 + arg % 2)],
+            22 => vec![Boundary(arg % 16)],
             23 => vec![Second(arg % 6)],
             _ => vec![Event::from_pair(random.next() % WIDTH, arg).unwrap()],
         };
