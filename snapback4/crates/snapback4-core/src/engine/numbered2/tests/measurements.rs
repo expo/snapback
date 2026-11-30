@@ -4,9 +4,10 @@ use notes_reference::wire::{Entry as V1Entry, Peer as V1Peer};
 use rusqlite::Connection;
 
 use super::super::{
-    Directory,
     ledger::Ledger,
     packets::{BODY_MAX, TITLE_MAX},
+    server::Directory,
+    target,
 };
 use super::{
     ALICE, INCARNATION, Limits, Scope, Server, Wire, decoded, operation, request, request_after,
@@ -21,7 +22,7 @@ use crate::{
 };
 
 fn store(server: &Server) -> &Store {
-    server.store.as_ref().unwrap()
+    server.0.store.as_ref().unwrap()
 }
 
 #[test]
@@ -197,7 +198,7 @@ fn stored_bytes() {
 
     // Use the existing v1 ledger for two shapes the SQL2 note fixture
     // never writes: a pre-decision installation and a v1 tombstone marker.
-    let directory = Directory::new();
+    let directory = Directory::new(&target());
     let mut v1 = AnyStore::open(&directory.0.join("ledger.sqlite")).unwrap();
     let tx = v1.transaction().unwrap();
     let ledger = tx.numbered().unwrap();

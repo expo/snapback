@@ -238,7 +238,7 @@ fn state_bounds() {
         let mut generator = Gen::new(1, limits);
         let mut server = Server::<false>::start(generator.incarnation, limits, generator.start);
         let mut reference = Reference::start(generator.incarnation, limits, generator.start);
-        let mut audit = Audit::new(server.store.as_ref().unwrap().conn(), limits);
+        let mut audit = Audit::new(server.0.store.as_ref().unwrap().conn(), limits);
         for index in 1..=CALLS {
             generator.held = reference.held();
             let call = generator.next();
@@ -254,7 +254,7 @@ fn state_bounds() {
                     .map(|bytes| fields(&call, bytes, limits))
                     .collect::<Vec<_>>(),
             );
-            audit.observe(server.store.as_ref().unwrap().conn(), &call, index);
+            audit.observe(server.0.store.as_ref().unwrap().conn(), &call, index);
             generator.learn(&call, &reply);
         }
         println!(

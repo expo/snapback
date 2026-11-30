@@ -1,9 +1,9 @@
 //! The Notes profile's tables within the engine's SQLite store (WIRE.md §5.4).
 
-use notes_reference_compare::wire::Limits;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::packets::{BODY_MAX, Chain, Edit, Image, Installation, Outcome, Reason, TITLE_MAX};
+use super::server::Limits;
 use crate::RuntimeError;
 
 type Result<T> = std::result::Result<T, RuntimeError>;
