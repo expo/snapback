@@ -1,6 +1,6 @@
 //! Bind v1 bytes to the normal Quarry interpreter, with no protocol evaluator.
 
-use super::wire::{Content, Edit, Outcome, Refusal};
+use super::packets::{Content, Edit, Outcome, Refusal};
 use crate::{
     Engine, RuntimeError, Value,
     engine::{

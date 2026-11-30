@@ -1,8 +1,10 @@
 use super::{
-    Error, Server,
+    Error, RefusedExchange, Server,
     doors::{Doors, Stops},
+    packets::{
+        Edit, Installation, Reply, Request, Response, Submission, chain_start, default_write_id,
+    },
     program,
-    wire::{Edit, Installation, Reply, Request, Response, Submission, chain_start},
 };
 use crate::{Engine, RuntimeError, engine::program_batch::fault, store_port::AnyStore};
 use notes_reference::{Edit as OtherEdit, Model, ServerError, Turn};
@@ -135,7 +137,16 @@ fn create_engine(path: &Path) -> Engine {
 fn door_result<T>(value: Result<T, Error>) -> Result<T, ServerError> {
     match value {
         Ok(value) => Ok(value),
-        Err(Error::Protocol(error)) => Err(error),
+        Err(Error::Protocol(error)) => Err(match error {
+            RefusedExchange::InvalidPacket => ServerError::InvalidPacket,
+            RefusedExchange::WrongPeer => ServerError::WrongPeer,
+            RefusedExchange::WrongBase => ServerError::WrongBase,
+            RefusedExchange::TooManyChanges => ServerError::TooManyChanges,
+            RefusedExchange::Exhausted => ServerError::Exhausted,
+            RefusedExchange::OtherWriterRefused(reason) => {
+                ServerError::OtherWriterRefused(reason as u8)
+            }
+        }),
         Err(Error::Engine(RuntimeError::Store(message))) if message == STOPPED => {
             Err(ServerError::Interrupted)
         }
@@ -199,9 +210,7 @@ impl Stops for RealDoors<'_> {
 }
 
 fn submission(number: u64, previous: [u8; 32], edit: Edit) -> Submission {
-    let mut id = [0; 16];
-    id[8..].copy_from_slice(&number.to_be_bytes());
-    Submission::new(number, id, previous, &edit).unwrap()
+    Submission::new(number, default_write_id(ALICE, number), previous, &edit).unwrap()
 }
 
 fn packet(peer: Installation, base: u64, run: impl Into<Vec<Submission>>) -> Vec<u8> {
@@ -330,7 +339,7 @@ fn h1_numbered_send_is_atomic_once() {
 
 #[test]
 fn h1_numbered_notes_verdicts_and_retained_replay() {
-    use super::wire::{Outcome, Refusal, chain_next, submission_digest};
+    use super::packets::{Outcome, Refusal, chain_next, submission_digest};
 
     let directory = Directory::new();
     let mut doors = RealDoors::at(&directory);

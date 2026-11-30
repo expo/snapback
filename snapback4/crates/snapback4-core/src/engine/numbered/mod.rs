@@ -1,33 +1,39 @@
 //! In-process Notes wire v1 entry. The parent compiles it only into core's tests.
 
+mod custody;
 #[path = "../../../../../../snapback6/crates/walk/src/doors/api.rs"]
 mod doors;
-#[path = "../../../../../../snapback6/crates/core/src/wire.rs"]
-#[allow(dead_code)] // The shared codec also contains client prediction helpers.
-mod wire;
-
-mod custody;
 mod exchange;
+mod packets;
 mod program;
 mod tests;
 
 use self::custody::Custody;
 use crate::{Engine, RuntimeError, store_port::AnyStore};
-use notes_reference::ServerError;
+use packets::{Edit, Installation, Outcome, Request, chain_start};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use wire::{Edit, Installation, Outcome, Request, chain_start};
+
+#[derive(Debug)]
+enum RefusedExchange {
+    InvalidPacket,
+    WrongPeer,
+    WrongBase,
+    TooManyChanges,
+    Exhausted,
+    OtherWriterRefused(packets::Refusal),
+}
 
 #[derive(Debug)]
 enum Error {
-    Protocol(ServerError),
+    Protocol(RefusedExchange),
     Engine(RuntimeError),
 }
 
-impl From<ServerError> for Error {
-    fn from(value: ServerError) -> Self {
+impl From<RefusedExchange> for Error {
+    fn from(value: RefusedExchange) -> Self {
         Self::Protocol(value)
     }
 }
@@ -103,9 +109,9 @@ impl Server {
     }
 
     fn respond_v1(&mut self, bytes: &[u8], after_images: impl FnOnce()) -> Result<Vec<u8>, Error> {
-        let request = Request::decode(bytes).map_err(|_| ServerError::InvalidPacket)?;
+        let request = Request::decode(bytes).map_err(|_| RefusedExchange::InvalidPacket)?;
         if request.incarnation != self.incarnation {
-            return Err(ServerError::WrongPeer.into());
+            return Err(RefusedExchange::WrongPeer.into());
         }
         let reply = if request.run.is_empty() && request.ack == 0 {
             let tx = self.engine.store.read_transaction()?;
@@ -123,7 +129,8 @@ impl Server {
     }
 
     fn other(&mut self, edit: &Edit) -> Result<(), Error> {
-        edit.validate_id().map_err(|_| ServerError::InvalidPacket)?;
+        edit.validate_id()
+            .map_err(|_| RefusedExchange::InvalidPacket)?;
         let (host, store) = program::host_and_store(&mut self.engine);
         let tx = store.transaction()?;
         let verdict = program::run(&host, &tx, edit, "other", 0)?;
@@ -137,7 +144,7 @@ impl Server {
             }
             Outcome::Accepted { wrote: false } => None,
             Outcome::Refused(reason) => {
-                return Err(ServerError::OtherWriterRefused(reason as u8).into());
+                return Err(RefusedExchange::OtherWriterRefused(reason).into());
             }
         };
         tx.commit()?;

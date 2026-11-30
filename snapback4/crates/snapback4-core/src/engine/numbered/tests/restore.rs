@@ -18,7 +18,7 @@ pub(super) fn stopped_copy(deployment: &Path, copy: &Path) {
 
 #[test]
 fn h3_numbered_restore_fences_old_incarnation() {
-    use super::super::wire::Outcome;
+    use super::super::packets::Outcome;
 
     let directory = Directory::new();
     let mut doors = RealDoors::at(&directory);

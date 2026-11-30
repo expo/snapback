@@ -1,9 +1,10 @@
 use super::{
-    Error, program,
-    wire::{
+    Error, RefusedExchange,
+    packets::{
         EVIDENCE_LIMIT, IMAGE_LIMIT, Image, Outcome, Refusal, Reply, Request, Response, Submission,
         chain_start,
     },
+    program,
 };
 use crate::{
     RuntimeError,
@@ -14,7 +15,6 @@ use crate::{
         numbered::{Decision, Frontier, Numbered, Proof},
     },
 };
-use notes_reference::ServerError;
 use std::collections::{BTreeMap, btree_map::Entry};
 
 pub(super) struct Encoded {
@@ -88,9 +88,9 @@ pub(super) fn read(
 fn read_frontier(ledger: &Numbered<'_>, request: &Request, cut: u64) -> Result<Frontier, Error> {
     let frontier = ledger
         .frontier(&request.installation, request.incarnation)?
-        .ok_or(ServerError::WrongPeer)?;
+        .ok_or(RefusedExchange::WrongPeer)?;
     if request.base > cut || request.ack > frontier.number || request.ack > request.base {
-        return Err(ServerError::WrongBase.into());
+        return Err(RefusedExchange::WrongBase.into());
     }
     Ok(frontier)
 }
@@ -102,7 +102,7 @@ fn validate(ledger: &Numbered<'_>, frontier: Frontier, request: &Request) -> Res
     let mut previous = first
         .number
         .checked_sub(1)
-        .ok_or(ServerError::InvalidPacket)?;
+        .ok_or(RefusedExchange::InvalidPacket)?;
     let mut chain = match previous {
         n if n > frontier.number => return Ok(Reply::Gap),
         n if n == frontier.number => frontier.chain,
@@ -186,7 +186,7 @@ fn collect_images(
     rows: &impl Rows,
     ledger: &Numbered<'_>,
     base: u64,
-) -> Result<BTreeMap<String, Option<super::wire::Content>>, RuntimeError> {
+) -> Result<BTreeMap<String, Option<super::packets::Content>>, RuntimeError> {
     let keys = ledger.changed(base, IMAGE_LIMIT + 1)?;
     // Defer the overflow verdict to sync_packet, after peer validation.
     if keys.len() > IMAGE_LIMIT {
@@ -206,10 +206,10 @@ fn sync_packet(
     request: &Request,
     cut: u64,
     frontier: Frontier,
-    mut images: BTreeMap<String, Option<super::wire::Content>>,
+    mut images: BTreeMap<String, Option<super::packets::Content>>,
 ) -> Result<Encoded, Error> {
     if images.len() > IMAGE_LIMIT {
-        return Err(ServerError::TooManyChanges.into());
+        return Err(RefusedExchange::TooManyChanges.into());
     }
     let replay = request
         .run
@@ -225,7 +225,7 @@ fn sync_packet(
         EVIDENCE_LIMIT + 1,
     )?;
     if evidence.len() > EVIDENCE_LIMIT {
-        return Err(ServerError::TooManyChanges.into());
+        return Err(RefusedExchange::TooManyChanges.into());
     }
     let mut outcomes = Vec::with_capacity(evidence.len());
     for item in evidence {
@@ -238,7 +238,7 @@ fn sync_packet(
         }
     }
     if images.len() > IMAGE_LIMIT {
-        return Err(ServerError::TooManyChanges.into());
+        return Err(RefusedExchange::TooManyChanges.into());
     }
     packet(
         request,
@@ -299,5 +299,5 @@ pub(super) fn next_cut(cut: u64) -> Result<u64, Error> {
     // SQLite INTEGER is signed. Refuse before binding a value it cannot store.
     cut.checked_add(1)
         .filter(|&n| i64::try_from(n).is_ok())
-        .ok_or_else(|| ServerError::Exhausted.into())
+        .ok_or_else(|| RefusedExchange::Exhausted.into())
 }
