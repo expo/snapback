@@ -197,6 +197,18 @@ fn statement_counts() {
     measured_request(&mut single, "same request replay", &input, 0, 1);
     measured_request(&mut server(), "nothing owed", &request(0, vec![]), 0, 0);
 
+    let mut eq1 = server();
+    let three = request(
+        0,
+        vec![
+            add.clone(),
+            operation(1, b"n", Some(b"two")),
+            operation(3, b"n", Some(b"body")),
+        ],
+    );
+    measured_request(&mut eq1, "EQ1 three decisions", &three, 0, 1);
+    measured_request(&mut eq1, "EQ1 three-decision replay", &three, 0, 1);
+
     let mut batch = server();
     let ops = (0..Limits::V1.run)
         .map(|n| operation(0, format!("n{n:03}").as_bytes(), Some(b"one")))

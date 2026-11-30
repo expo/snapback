@@ -21,6 +21,8 @@ and up to eight carried reference states. Wall time was 4.551 s
 | --- | ---: | ---: | ---: | ---: |
 | Send one add | 37 | 15 | 106 | 114 |
 | Replay the same request | 12 | 11 | 106 | 114 |
+| EQ1 add, rename, append | 77 | 21 | 128 | 136 |
+| Replay the EQ1 request | 14 | 11 | 128 | 136 |
 | Send 64 distinct adds | 1,612 | 204 | 1,558 | 1,566 |
 | Refresh with no owed rows or verdicts | 10 | 8 | 86 | 94 |
 | Refresh owing ten live rows and no verdicts | 20 | 9 | 226 | 234 |
@@ -44,8 +46,7 @@ Notes fixture and maintains its managed rows and indexes. Version 2 uses
 profile-owned Notes tables and projected SQL reads. The totals therefore
 include the different Notes execution paths. EQ1's 77 statements for the
 send and 14 for replay came from **three** decisions, add/rename/append.
-The one-add counts above are from a fresh, matched run through the EQ1
-controls. Version 1 caps replies at 128 images and refuses excess.
+Both workloads above were measured with matched inputs. Version 1 caps replies at 128 images and refuses excess.
 Its typed other-writer door reports success without response bytes.
 [EQ1 cost sample](EQ1-REPORT.md#cost-against-the-first-pass-sqlite-sample)
 
@@ -106,6 +107,24 @@ PID 43566 completed normally. Output is in
 unset CMP2_LONG_EVERY CMP2_ROUND
 core numbered2::tests::stopped_calls_commit_or_roll_back_the_whole_transaction
 core numbered2::tests::three_limits -- --ignored --nocapture
+```
+
+### Default budget
+
+The checker's default budget is 2,000,000 calls per limits value. One
+run started with seed 1 at 23:54 PST as PID 55022. It has passed the
+first limits value and is progressing through the remaining two.
+These rates include the generator, reference server, SQLite calls,
+setup and reopen. Output is in `snapback4/target/sql2-default.log`.
+
+| RUN / KEPT / ROWS / GONE | Calls passed | Stopped calls | Seconds | Calls/s |
+| --- | ---: | ---: | ---: | ---: |
+| 64 / 192 / 256 / 256 | 2,000,000 | 24,958 | 516.371 | 3,873 |
+| 2 / 4 / 2 / 2 | Running | — | — | — |
+| 2 / 6 / 4 / 3 | Pending | — | — | — |
+
+```sh
+core numbered2::tests::default_budget -- --ignored --nocapture
 ```
 
 ## State bound
@@ -260,15 +279,12 @@ a configured limit can be. The checker and adapter use four unsigned
   storage measurements. The serial `numbered` suite passed 28 tests with 7 ignored.
   The scoped Rust format check and `git diff --check` passed. LLP ref-check
   passed with no errors.
-- The three focused storage and write measurement tests passed after
-  adding the V1 malformed verdict measurement. PID 59084 completed
-  normally.
-- Full default comparison started at 23:54 PST as PID 55022. It runs
-  2,000,000 calls per limits value from seed 1. Output is in
-  `snapback4/target/sql2-default.log`.
+- `b1bd2c2a3c` adds the measured V1 malformed verdict. The three storage
+  and write measurement tests passed. PID 59084 completed normally.
+- The serial numbered suite passed all 28 enabled tests again with
+  the matched EQ1 sample. PID 67387 completed normally.
 
 ```sh
 core numbered -- --nocapture --test-threads=1
 ./ref-check --verbose
-core numbered2::tests::default_budget -- --ignored --nocapture
 ```
