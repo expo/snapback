@@ -50,6 +50,11 @@ pub(crate) fn decode(trace: &str) -> Vec<Event> {
 }
 
 impl Failure {
+    /// The whole event list of the failing run, drain included.
+    pub fn events(&self) -> String {
+        encode(&self.prefix) + &encode(&self.drain)
+    }
+
     pub fn coordinates(&self) -> (u64, usize, usize) {
         (
             self.seed,
@@ -135,12 +140,12 @@ pub(crate) fn replay(
             finding,
         })?;
     }
-    if events.iter().any(|event| {
-        matches!(
-            event,
-            Event::RequestVariant(_) | Event::ResponseVariant(_) | Event::Envelope(_)
-        )
-    }) {
+    // A forged packet the subjects accepted leaves nothing to drain against.
+    if world.forged
+        || events
+            .iter()
+            .any(|event| matches!(event, Event::RequestVariant(_) | Event::Envelope(_)))
+    {
         totals.add(world, events.len());
         return Ok(());
     }

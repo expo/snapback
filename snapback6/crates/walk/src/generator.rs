@@ -1,4 +1,5 @@
 use crate::events::{Event, Event::*, WIDTH};
+use notes_reference::stimulus::REPLY_VARIANTS;
 
 pub(super) const EXCHANGE: [Event; 3] = [Send, Request(0), Response(0)];
 
@@ -170,7 +171,7 @@ pub(super) fn generated(seed: u64, depth: usize) -> Vec<Event> {
     let mut random = Random(seed);
     let mut out = family(seed);
     while out.len() < depth {
-        let choice = random.next() % 21;
+        let choice = random.next() % 24;
         let arg = random.next();
         let mut run = match choice {
             0 => vec![Other(arg % 8), Send, Request(0)],
@@ -257,6 +258,15 @@ pub(super) fn generated(seed: u64, depth: usize) -> Vec<Event> {
                 Response(0),
                 Response(0),
             ],
+            // Packets and inputs the subjects did not build, inside ordinary walks.
+            21 => vec![
+                Send,
+                Request(0),
+                ResponseVariant(arg % REPLY_VARIANTS),
+                Response(0),
+            ],
+            22 => vec![Boundary(arg % 16)],
+            23 => vec![Second(arg % 6)],
             _ => vec![Event::from_pair(random.next() % WIDTH, arg).unwrap()],
         };
         out.append(&mut run);
@@ -266,7 +276,7 @@ pub(super) fn generated(seed: u64, depth: usize) -> Vec<Event> {
 }
 
 pub(super) fn boundary_inputs() -> Vec<Vec<Event>> {
-    use notes_reference::stimulus::{ENVELOPES, REPLY_VARIANTS, REQUEST_VARIANTS};
+    use notes_reference::stimulus::{ENVELOPES, REQUEST_VARIANTS};
 
     let mut inputs = Vec::new();
     for variant in 0..REQUEST_VARIANTS {

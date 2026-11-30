@@ -101,10 +101,13 @@ impl World {
 
     pub(super) fn deliver_response(&mut self, packet: &[u8]) -> Check {
         let owner = self.owner.as_mut().unwrap();
+        let mut installed = false;
         self.model.delivered_response(packet, || {
             let result = owner.install(packet).map_err(super::client_error);
+            installed = result.is_ok();
             (self.host.take_record(), result)
         })?;
+        self.last_installed = installed;
         if self.model.refused_rebase() {
             self.refused_rebase = Some(self.model.live_cut());
         }

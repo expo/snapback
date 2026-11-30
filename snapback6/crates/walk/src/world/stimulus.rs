@@ -28,7 +28,14 @@ impl World {
             .as_ref()
             .and_then(|bytes| stimulus::reply_variant(bytes, arg));
         match packet {
-            Some(packet) => self.deliver_response(&packet),
+            Some(packet) => {
+                self.deliver_response(&packet)?;
+                // A client cannot tell a moved cut or frontier from a true one; once
+                // it has installed one, the walk cannot drain against the server.
+                self.forged |=
+                    self.last_installed && packet != *self.last_response.as_ref().unwrap();
+                Ok(())
+            }
             None => {
                 self.unoffered += 1;
                 Ok(())

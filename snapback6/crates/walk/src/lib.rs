@@ -45,6 +45,8 @@ mod search;
 #[cfg(test)]
 mod store_child;
 #[cfg(test)]
+mod surface;
+#[cfg(test)]
 mod trace;
 #[cfg(test)]
 mod world;

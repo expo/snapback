@@ -380,31 +380,36 @@ fn soak() {
 #[test]
 #[ignore = "measure every fault on the default schedules for each store"]
 fn mutation_margins() {
-    println!("fault\tfirst store/seed/depth/event\tmemory\tsqlite\tnative");
+    println!("fault\tfirst catch\tpackets\tmemory\tsqlite\tnative\truns\tdistinct event lists");
     for faults in mutations() {
         let mut first = None;
-        let mut counts = [0; 3];
-        for (index, (kind, limit, depth)) in [
+        let mut counts = [0; 4];
+        let mut lists = std::collections::BTreeSet::new();
+        let packets = boundary_inputs()
+            .into_iter()
+            .enumerate()
+            .map(|(index, history)| (Kind::Memory, BOUNDARY_SEEDS + index as u64, history));
+        let walks = [
             (Kind::Memory, 64, DEFAULT_DEPTH),
             (Kind::Child, 12, 40),
             (Kind::Native, 8, 40),
         ]
         .into_iter()
-        .enumerate()
-        {
-            for seed in 0..limit {
-                let result = replay(
-                    seed,
-                    &generated(seed, depth),
-                    kind,
-                    faults,
-                    &mut Totals::default(),
-                );
-                if let Err(finding) = result {
-                    counts[index] += 1;
-                    let (seed, depth, event) = finding.coordinates();
-                    first.get_or_insert_with(|| format!("{}/{seed}/{depth}/{event}", kind.name()));
-                }
+        .flat_map(|(kind, limit, depth)| {
+            (0..limit).map(move |seed| (kind, seed, generated(seed, depth)))
+        });
+        for (kind, seed, history) in packets.chain(walks) {
+            let column = match kind {
+                _ if seed >= BOUNDARY_SEEDS => 0,
+                Kind::Memory => 1,
+                Kind::Child => 2,
+                Kind::Native => 3,
+            };
+            if let Err(finding) = replay(seed, &history, kind, faults, &mut Totals::default()) {
+                counts[column] += 1;
+                lists.insert(finding.events());
+                let (seed, depth, event) = finding.coordinates();
+                first.get_or_insert_with(|| format!("{}/{seed}/{depth}/{event}", kind.name()));
             }
         }
         let fault = if faults.client != ClientFaults::None {
@@ -413,11 +418,14 @@ fn mutation_margins() {
             format!("server.{:?}", faults.server)
         };
         println!(
-            "{fault}\t{}\t{}\t{}\t{}",
+            "{fault}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             first.as_deref().unwrap_or("-"),
             counts[0],
             counts[1],
-            counts[2]
+            counts[2],
+            counts[3],
+            counts.iter().sum::<usize>(),
+            lists.len()
         );
     }
 }

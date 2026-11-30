@@ -67,6 +67,8 @@ pub(super) struct Control {
     pub trigger: Option<Trigger>,
     pub stopped: Option<Stopped>,
     pub witness: u64,
+    /// The Save sweep commits the client's batch as the app makes it.
+    pub unlabelled: bool,
     pub record: StoreTrace,
     pub fired: Vec<Call>,
     pub save_ops: Option<Vec<NativeOp>>,
@@ -238,12 +240,18 @@ impl Store for Probe {
     }
 
     fn commit(&mut self, batch: &Batch, durability: Durability) -> Result<(), Refusal> {
-        let witness = self.controls.borrow().witness;
+        let (witness, unlabelled) = {
+            let host = self.controls.borrow();
+            (host.witness, host.unlabelled)
+        };
         run(
             &self.controls,
             Call::Commit,
             durability == Durability::Strict,
             || {
+                if unlabelled {
+                    return self.inner.commit(batch, durability);
+                }
                 let labeled = Batch::new(
                     batch
                         .entries()

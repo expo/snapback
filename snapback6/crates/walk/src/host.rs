@@ -49,6 +49,8 @@ pub(crate) struct Host {
     pub cuts: usize,
     pub cuts_opened: usize,
     pub boundaries: usize,
+    /// File and directory syncs the native store has made.
+    pub syncs: usize,
 }
 
 impl Host {
@@ -68,6 +70,7 @@ impl Host {
             trigger: None,
             stopped: None,
             witness: 0,
+            unlabelled: false,
             record: StoreTrace::default(),
             fired: vec![],
             save_ops: None,
@@ -82,6 +85,7 @@ impl Host {
             cuts: 0,
             cuts_opened: 0,
             boundaries: 0,
+            syncs: 0,
         }
     }
 
@@ -138,7 +142,8 @@ impl Host {
 
     pub fn capture_save(&mut self) -> Medium {
         let root = self.root.as_ref().unwrap().path();
-        let baseline = Medium::at(root);
+        let baseline = Medium::at(root).with_previous_owner();
+        self.controls.borrow_mut().unlabelled = true;
         self.arm(Trigger {
             call: Call::Commit,
             skip: 0,
@@ -147,13 +152,14 @@ impl Host {
         baseline
     }
 
-    pub fn save_images(&self, baseline: Medium) -> (usize, Vec<FileImage>) {
-        let ops = self
-            .controls
-            .borrow_mut()
-            .save_ops
-            .take()
-            .expect("missing Save trace");
+    /// Returns the changing file steps, the distinct images, and the searches the
+    /// file model sampled instead of enumerating whole.
+    pub fn save_images(&self, baseline: Medium) -> (usize, Vec<FileImage>, usize) {
+        let ops = {
+            let mut host = self.controls.borrow_mut();
+            host.unlabelled = false;
+            host.save_ops.take().expect("missing Save trace")
+        };
         let changing: Vec<_> = ops.iter().filter(|op| op.changes()).collect();
         // There are two one-sector writes before their sync and a one-unit head
         // write afterwards. The content explorer visits at most 13 ordinary
@@ -168,8 +174,8 @@ impl Host {
                 && one.len() <= 512 && two.len() <= 512 && bytes.len() <= 4096),
             "the Save trace exceeded the exhaustive file shapes"
         );
-        let images = baseline.sweep(self.root.as_ref().unwrap().path(), &ops);
-        (changing.len(), images)
+        let (images, sampled) = baseline.sweep(self.root.as_ref().unwrap().path(), &ops);
+        (changing.len(), images, sampled)
     }
 
     pub fn restore_file_image(&mut self, image: &FileImage) {
@@ -227,6 +233,10 @@ impl Host {
     pub fn flush_trace(&mut self) {
         let ops = self.controls.borrow().trace();
         self.boundaries += ops.len();
+        self.syncs += ops
+            .iter()
+            .filter(|op| matches!(op, NativeOp::Sync(_) | NativeOp::Directory(_)))
+            .count();
         if let Some(medium) = &mut self.medium {
             medium.step(&ops);
         }

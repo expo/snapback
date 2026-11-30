@@ -55,6 +55,10 @@ pub(crate) struct World {
     pub reaccepted: usize,
     pub refused_rebase_cuts: usize,
     pub unoffered: usize,
+    save_sides: Option<(String, u64)>,
+    pub saved_images: usize,
+    last_installed: bool,
+    pub forged: bool,
     refused_rebase: Option<u64>,
     fence_probed: bool,
 }
@@ -97,6 +101,10 @@ impl World {
             reaccepted: 0,
             refused_rebase_cuts: 0,
             unoffered: 0,
+            save_sides: None,
+            saved_images: 0,
+            last_installed: false,
+            forged: false,
             refused_rebase: None,
             fence_probed: false,
         };
@@ -150,9 +158,9 @@ impl World {
             }
             Event::RestartServer => self.server.restart(),
             Event::RequestVariant(arg) => self.offer_request(arg)?,
-            Event::ResponseVariant(arg) => self.offer_reply(arg)?,
+            Event::ResponseVariant(arg) if self.owner.is_some() => self.offer_reply(arg)?,
             Event::Envelope(arg) => self.offer_envelope(arg)?,
-            Event::Boundary(arg) => self.boundary(arg)?,
+            Event::Boundary(arg) if self.owner.is_some() => self.boundary(arg)?,
             Event::Second(arg) => self.second(arg)?,
             Event::Add(arg) if self.owner.is_some() => {
                 self.action(Self::write_id(arg), Action::Add(actions::title(arg)))?
@@ -265,6 +273,15 @@ impl World {
             Client::open(probe, INSTALLATION, INCARNATION, self.grant)
         });
         let trace = self.host.take_record();
+        let stamp = match (&self.save_sides, &client) {
+            (Some((note, after)), Ok(client)) => {
+                let saved = matches!(client.draft(note), Ok(None));
+                self.host.take_record();
+                self.saved_images += usize::from(saved);
+                if saved { *after } else { stamp }
+            }
+            _ => stamp,
+        };
         self.model.reopen(
             stamp,
             self.power,
