@@ -113,3 +113,7 @@ pub(crate) mod tests {
 #[cfg(all(test, unix))]
 #[path = "numbered/mod.rs"]
 mod numbered;
+
+#[cfg(all(test, unix))]
+#[path = "numbered2/mod.rs"]
+mod numbered2;
