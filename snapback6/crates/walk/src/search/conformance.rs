@@ -20,17 +20,30 @@ fn allowed_wire_choices() {
             server: ServerFaults::ExtraImages,
             ..Faults::default()
         },
+        // Cuts the reference is not told about: three apart for another writer.
+        Faults {
+            server: ServerFaults::IrregularCuts,
+            ..Faults::default()
+        },
+        // K7: further true outcomes, and a clear write bit for an unchanged row.
+        Faults {
+            server: ServerFaults::ExtraOutcome,
+            ..Faults::default()
+        },
+        Faults {
+            server: ServerFaults::SkipUnchangedWrite,
+            ..Faults::default()
+        },
     ] {
         let mut totals = Totals::default();
-        for seed in 0..64 {
-            replay(
-                seed,
-                &generated(seed, DEFAULT_DEPTH),
-                Kind::Memory,
-                faults,
-                &mut totals,
-            )
-            .unwrap_or_else(|finding| panic!("{faults:?}: {finding}"));
+        let packets = boundary_inputs()
+            .into_iter()
+            .enumerate()
+            .map(|(index, history)| (BOUNDARY_SEEDS + index as u64, history));
+        let walks = (0..64).map(|seed| (seed, generated(seed, DEFAULT_DEPTH)));
+        for (seed, history) in packets.chain(walks) {
+            replay(seed, &history, Kind::Memory, faults, &mut totals)
+                .unwrap_or_else(|finding| panic!("{faults:?}: {finding}"));
         }
         println!("{faults:?}: {totals}");
     }
@@ -104,8 +117,12 @@ fn contract_bounds() {
 #[test]
 fn distinct_native_save_images() {
     let mut world = World::new(Kind::Native, Faults::default()).unwrap();
-    let (steps, images) = world.save_images().unwrap();
-    assert!(steps > 1 && images > 2);
+    let (steps, images, sampled) = world.save_images().unwrap();
+    assert_eq!(sampled, 0, "the file model sampled a search of the Save");
+    // The Save's batch carries no byte of the walk, and units a write allocates may
+    // hold a previous owner's bytes. Seventeen images: the Save is in twelve.
+    assert_eq!((images, world.saved_images), (17, 12));
+    assert!(steps > 1);
     assert_eq!(world.host.cuts, images);
     assert_eq!(world.host.cuts_opened, images);
     println!("Save: {steps} changing file steps, {images} distinct images opened and judged");
@@ -143,4 +160,51 @@ fn maintenance_and_space_reach_the_host_stops() {
         host.opened_image();
     }
     assert_eq!(host.fired(), [Call::Maintain, Call::Space]);
+}
+
+#[test]
+fn certification_cost() {
+    // A relaxed install leaves the decided frontier above the certified one, so the
+    // reopen owes certification: one strict commit that returned.
+    let history = [
+        Other(0),
+        Add(1),
+        Send,
+        Request(0),
+        Response(0),
+        Kill,
+        Reopen,
+    ];
+    for kind in [Kind::Memory, Kind::Child, Kind::Native] {
+        let mut world = World::new(kind, Faults::default()).unwrap();
+        let fresh = (world.host.boundaries, world.host.syncs);
+        let mut reopen = (0, 0);
+        for event in history {
+            let before = (world.host.boundaries, world.host.syncs);
+            world.event(event).unwrap();
+            if event == Reopen {
+                reopen = (
+                    world.host.boundaries - before.0,
+                    world.host.syncs - before.1,
+                );
+            }
+        }
+        println!(
+            "{}: a fresh open made {} file operations and {} syncs; a reopen after a relaxed install {} and {}",
+            kind.name(),
+            fresh.0,
+            fresh.1,
+            reopen.0,
+            reopen.1
+        );
+        let (operations, syncs) = (world.host.boundaries, world.host.syncs);
+        world.event(Certify).unwrap();
+        println!(
+            "{}: certification made {} file operations and {} syncs",
+            kind.name(),
+            world.host.boundaries - operations,
+            world.host.syncs - syncs
+        );
+        world.drain(|_| {}).unwrap();
+    }
 }

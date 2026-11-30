@@ -16,7 +16,7 @@ fn refused_commit_cannot_leave_a_prediction_without_its_intent() {
         road.assert_window(&[("a", "first", false), ("z", "last", false)]);
         let request = road.client().request().unwrap();
         assert!(Request::decode(&request).unwrap().run.is_empty());
-        assert_eq!(road.client().submit(op).unwrap().number, 1);
+        assert_eq!(road.client().submit(op).unwrap().number(), 1);
     }
 }
 
@@ -99,23 +99,26 @@ fn acknowledgement_waits_for_a_strict_commit_even_after_reopen() {
         let first = road.add("one");
         road.sync();
         road.status(first, Status::Decided);
-        road.reopen();
         let bytes = road.client().request().unwrap();
         assert_eq!(Request::decode(&bytes).unwrap().ack, 0);
         road.server.respond(&bytes).unwrap();
         assert_eq!(road.server.retained(), 1);
+        // Certifying the reopened image is the strict commit that may acknowledge.
+        road.reopen();
+        let bytes = road.client().request().unwrap();
+        assert_eq!(Request::decode(&bytes).unwrap().ack, first.number());
 
         let second = road.add("two");
         road.reopen();
         let request = road.client().request().unwrap();
         let decoded = Request::decode(&request).unwrap();
-        assert_eq!(decoded.ack, first.number);
-        assert_eq!(decoded.run[0].number, second.number);
+        assert_eq!(decoded.ack, first.number());
+        assert_eq!(decoded.run[0].number, second.number());
         let response = road.server.respond(&request).unwrap();
         let decoded = Response::decode(&response).unwrap();
         assert_eq!(
             decoded.outcomes.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
-            [second.number]
+            [second.number()]
         );
         assert_eq!(road.server.retained(), 1);
         road.client().install(&response).unwrap();

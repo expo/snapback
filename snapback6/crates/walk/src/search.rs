@@ -1,7 +1,7 @@
 use crate::{
     client::Faults as ClientFaults,
     events::{Event, WIDTH},
-    generator::generated,
+    generator::{boundary_inputs, generated},
     host::Kind,
     stub::Faults as ServerFaults,
     trace::{Totals, clean, decode, encode, replay},
@@ -13,6 +13,8 @@ mod conformance;
 
 const DEFAULT_DEPTH: usize = 66;
 const MUTATION_BUDGET: u64 = 240;
+/// Seeds at and above this name the generator's independent packet and input histories.
+const BOUNDARY_SEEDS: u64 = 10_000;
 
 #[test]
 fn replay_event_list() {
@@ -59,6 +61,43 @@ fn exhaustive_prefixes() {
         }
     }
     println!("depth 3, {} letters: {totals}", alphabet.len());
+}
+
+#[test]
+#[ignore = "boundary histories on the file stores"]
+fn generated_boundaries_on_files() {
+    for kind in [Kind::Native, Kind::Child] {
+        let mut totals = Totals::default();
+        for (index, history) in boundary_inputs().iter().enumerate() {
+            clean(BOUNDARY_SEEDS + index as u64, history, kind, &mut totals);
+        }
+        assert_eq!(
+            totals.unoffered, 0,
+            "a packet variation found no target field"
+        );
+        println!(
+            "{}: independent packet and application histories: {totals}",
+            kind.name()
+        );
+    }
+}
+
+#[test]
+fn generated_boundaries() {
+    let mut totals = Totals::default();
+    for (index, history) in boundary_inputs().iter().enumerate() {
+        clean(
+            BOUNDARY_SEEDS + index as u64,
+            history,
+            Kind::Memory,
+            &mut totals,
+        );
+    }
+    assert_eq!(
+        totals.unoffered, 0,
+        "a packet variation found no target field"
+    );
+    println!("independent packet and application histories: {totals}");
 }
 
 #[test]
@@ -189,11 +228,9 @@ const CLIENT_MUTATIONS: &[ClientFaults] = &[
     ClientFaults::ConstantDefaultId,
     ClientFaults::ZeroDefaultId,
     ClientFaults::PollBeforeCertification,
-    ClientFaults::IgnorePollFence,
     ClientFaults::InstallForeign,
     ClientFaults::InstallReportsError,
-    ClientFaults::RecoverySaysSaved,
-    ClientFaults::RecoverByNumber,
+    ClientFaults::UnsafeOpen,
     ClientFaults::DoubleAdmission,
     ClientFaults::NeverInstall,
     ClientFaults::KeepFrontier,
@@ -202,6 +239,30 @@ const CLIENT_MUTATIONS: &[ClientFaults] = &[
     ClientFaults::DropSecond,
     ClientFaults::StaleAfterRefusal,
     ClientFaults::PersistRelaxedAck,
+    ClientFaults::OpenWrongCollection,
+    ClientFaults::RelaxedOpen,
+    ClientFaults::ExtraOpenCommit,
+    ClientFaults::ForeignDecided,
+    ClientFaults::ForeignNotSaved,
+    ClientFaults::TruncateMintedId,
+    ClientFaults::FullRejectsRetry,
+    ClientFaults::RejectEmptyDraft,
+    ClientFaults::SpaceForEmptyDraft,
+    ClientFaults::OversizeDraft,
+    ClientFaults::FullBeforeDraft,
+    ClientFaults::TruncateWrites,
+    ClientFaults::RotateWrites,
+    ClientFaults::InstallFutureBase,
+    ClientFaults::MissingOutcomeAccepted,
+    ClientFaults::MissingWriteImage,
+    ClientFaults::WindowLimitAsStoreError,
+    ClientFaults::Accept65Entries,
+    ClientFaults::Accept129Images,
+    ClientFaults::Accept193Outcomes,
+    ClientFaults::UnorderedImages,
+    ClientFaults::RetryByIdOnly,
+    ClientFaults::UnknownWithoutCommit,
+    ClientFaults::DismissByNumber,
 ];
 const SERVER_MUTATIONS: &[ServerFaults] = &[
     ServerFaults::DecideGap,
@@ -212,7 +273,6 @@ const SERVER_MUTATIONS: &[ServerFaults] = &[
     ServerFaults::SkipRetainedChain,
     ServerFaults::AdoptIncarnation,
     ServerFaults::IgnorePeer,
-    ServerFaults::ChainOnly,
     ServerFaults::SkipDigest,
     ServerFaults::TruncateNoteId,
     ServerFaults::ExclusiveTitleLimit,
@@ -222,6 +282,17 @@ const SERVER_MUTATIONS: &[ServerFaults] = &[
     ServerFaults::RefuseSameWrite,
     ServerFaults::ExecuteSameWrite,
     ServerFaults::HistoricalRow,
+    ServerFaults::IgnoreRecordedProof,
+    ServerFaults::FutureAck,
+    ServerFaults::OtherInvalidId,
+    ServerFaults::ReevaluateBodyRefusal,
+    ServerFaults::OverwriteVerdict,
+    ServerFaults::SecondaryNumberOne,
+    ServerFaults::SecondaryZeroBase,
+    ServerFaults::RejectFullRequest,
+    ServerFaults::RestartLosesDecisions,
+    ServerFaults::RowReasonFirst,
+    ServerFaults::StaleCut,
 ];
 
 fn mutations() -> impl Iterator<Item = Faults> {
@@ -243,8 +314,12 @@ fn rejects_mutations() {
     for faults in mutations() {
         let mut totals = Totals::default();
         let mut caught = None;
-        for seed in 0..MUTATION_BUDGET {
-            let history = generated(seed, DEFAULT_DEPTH);
+        let packets = boundary_inputs()
+            .into_iter()
+            .enumerate()
+            .map(|(index, history)| (BOUNDARY_SEEDS + index as u64, history));
+        let walks = (0..MUTATION_BUDGET).map(|seed| (seed, generated(seed, DEFAULT_DEPTH)));
+        for (seed, history) in packets.chain(walks) {
             if let Err(finding) = replay(seed, &history, Kind::Memory, faults, &mut totals) {
                 clean(seed, &history, Kind::Memory, &mut Totals::default());
                 caught = Some(finding);
@@ -326,31 +401,36 @@ fn soak() {
 #[test]
 #[ignore = "measure every fault on the default schedules for each store"]
 fn mutation_margins() {
-    println!("fault\tfirst store/seed/depth/event\tmemory\tsqlite\tnative");
+    println!("fault\tfirst catch\tpackets\tmemory\tsqlite\tnative\truns\tdistinct event lists");
     for faults in mutations() {
         let mut first = None;
-        let mut counts = [0; 3];
-        for (index, (kind, limit, depth)) in [
+        let mut counts = [0; 4];
+        let mut lists = std::collections::BTreeSet::new();
+        let packets = boundary_inputs()
+            .into_iter()
+            .enumerate()
+            .map(|(index, history)| (Kind::Memory, BOUNDARY_SEEDS + index as u64, history));
+        let walks = [
             (Kind::Memory, 64, DEFAULT_DEPTH),
             (Kind::Child, 12, 40),
             (Kind::Native, 8, 40),
         ]
         .into_iter()
-        .enumerate()
-        {
-            for seed in 0..limit {
-                let result = replay(
-                    seed,
-                    &generated(seed, depth),
-                    kind,
-                    faults,
-                    &mut Totals::default(),
-                );
-                if let Err(finding) = result {
-                    counts[index] += 1;
-                    let (seed, depth, event) = finding.coordinates();
-                    first.get_or_insert_with(|| format!("{}/{seed}/{depth}/{event}", kind.name()));
-                }
+        .flat_map(|(kind, limit, depth)| {
+            (0..limit).map(move |seed| (kind, seed, generated(seed, depth)))
+        });
+        for (kind, seed, history) in packets.chain(walks) {
+            let column = match kind {
+                _ if seed >= BOUNDARY_SEEDS => 0,
+                Kind::Memory => 1,
+                Kind::Child => 2,
+                Kind::Native => 3,
+            };
+            if let Err(finding) = replay(seed, &history, kind, faults, &mut Totals::default()) {
+                counts[column] += 1;
+                lists.insert(finding.events());
+                let (seed, depth, event) = finding.coordinates();
+                first.get_or_insert_with(|| format!("{}/{seed}/{depth}/{event}", kind.name()));
             }
         }
         let fault = if faults.client != ClientFaults::None {
@@ -359,11 +439,14 @@ fn mutation_margins() {
             format!("server.{:?}", faults.server)
         };
         println!(
-            "{fault}\t{}\t{}\t{}\t{}",
+            "{fault}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             first.as_deref().unwrap_or("-"),
             counts[0],
             counts[1],
-            counts[2]
+            counts[2],
+            counts[3],
+            counts.iter().sum::<usize>(),
+            lists.len()
         );
     }
 }

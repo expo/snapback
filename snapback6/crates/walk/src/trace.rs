@@ -50,6 +50,11 @@ pub(crate) fn decode(trace: &str) -> Vec<Event> {
 }
 
 impl Failure {
+    /// The whole event list of the failing run, drain included.
+    pub fn events(&self) -> String {
+        encode(&self.prefix) + &encode(&self.drain)
+    }
+
     pub fn coordinates(&self) -> (u64, usize, usize) {
         (
             self.seed,
@@ -84,6 +89,7 @@ pub(crate) struct Totals {
     boundaries: usize,
     pub reaccepted: usize,
     pub refused_rebase_cuts: usize,
+    pub unoffered: usize,
 }
 
 impl Totals {
@@ -99,6 +105,7 @@ impl Totals {
         self.boundaries += world.host.boundaries;
         self.reaccepted += world.reaccepted;
         self.refused_rebase_cuts += world.refused_rebase_cuts;
+        self.unoffered += world.unoffered;
     }
 }
 
@@ -132,6 +139,15 @@ pub(crate) fn replay(
             drain: vec![],
             finding,
         })?;
+    }
+    // A forged packet the subjects accepted leaves nothing to drain against.
+    if world.forged
+        || events
+            .iter()
+            .any(|event| matches!(event, Event::RequestVariant(_) | Event::Envelope(_)))
+    {
+        totals.add(world, events.len());
+        return Ok(());
     }
     let mut drain = Vec::new();
     match attempt(|| world.drain(|event| drain.push(event))) {

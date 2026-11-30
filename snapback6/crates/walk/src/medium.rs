@@ -82,6 +82,13 @@ impl Medium {
         Self { cut }
     }
 
+    /// Units a write allocates may hold a previous owner's bytes until it is stable.
+    pub fn with_previous_owner(mut self) -> Self {
+        self.cut
+            .previous_owner((0..1 << 20).map(|at: u32| (at % 251) as u8 | 1).collect());
+        self
+    }
+
     pub fn step(&mut self, operations: &[NativeOp]) {
         for op in operations {
             self.cut.step(op);
@@ -101,7 +108,7 @@ impl Medium {
         count
     }
 
-    pub fn sweep(mut self, root: &Path, ops: &[NativeOp]) -> Vec<FileImage> {
+    pub fn sweep(mut self, root: &Path, ops: &[NativeOp]) -> (Vec<FileImage>, usize) {
         let mut images = BTreeSet::new();
         self.collect(root, &mut images);
         for op in ops {
@@ -110,7 +117,7 @@ impl Medium {
                 self.collect(root, &mut images);
             }
         }
-        images.into_iter().collect()
+        (images.into_iter().collect(), self.cut.sampled())
     }
 
     fn collect(&self, root: &Path, images: &mut BTreeSet<FileImage>) {

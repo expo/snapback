@@ -11,7 +11,7 @@ pub(super) struct Ledger {
     pub history: Vec<Decision>,
     pub outcomes: BTreeMap<u64, Outcome>,
     pub acknowledged: u64,
-    repeated: BTreeMap<u64, String>,
+    written: BTreeMap<u64, String>,
 }
 
 impl Ledger {
@@ -67,7 +67,7 @@ impl Ledger {
                 && !(faults == Faults::SkipRetainedChain && item.number <= self.acknowledged);
             let follows = item.follows(chain);
             #[cfg(test)]
-            let follows = if matches!(faults, Faults::ChainOnly | Faults::SkipDigest) {
+            let follows = if faults == Faults::SkipDigest {
                 item.chain == snapback6_core::wire::chain_next(chain, item.digest)
             } else {
                 follows
@@ -75,7 +75,10 @@ impl Ledger {
             if check_chain && !follows {
                 return Ok(Reply::ChainMismatch);
             }
-            if let Some(proof) = self.history.get(previous as usize)
+            let proof = self.history.get(previous as usize);
+            #[cfg(test)]
+            let proof = proof.filter(|_| faults != Faults::IgnoreRecordedProof);
+            if let Some(proof) = proof
                 && ((proof.write_id, proof.digest) != (item.write_id, item.digest)
                     || (check_chain && proof.chain != item.chain))
             {
@@ -91,13 +94,18 @@ impl Ledger {
         Ok(Reply::Sync)
     }
 
-    pub fn repeated_images<'a>(
+    #[cfg(test)]
+    pub fn written_id(&self, number: u64) -> Option<&str> {
+        self.written.get(&number).map(String::as_str)
+    }
+
+    pub fn outcome_images<'a>(
         &'a self,
         request: &'a Request,
         frontier: u64,
         ack: u64,
     ) -> impl Iterator<Item = &'a String> {
-        self.repeated
+        self.written
             .range((Excluded(ack), Unbounded))
             .take_while(move |(number, _)| **number <= frontier)
             .map(|(_, id)| id)
@@ -106,7 +114,7 @@ impl Ledger {
                     .run
                     .iter()
                     .filter(move |item| item.number <= ack.min(frontier))
-                    .filter_map(|item| self.repeated.get(&item.number)),
+                    .filter_map(|item| self.written.get(&item.number)),
             )
     }
 
@@ -185,9 +193,24 @@ impl Default for Data {
 
 impl Data {
     pub fn other(&mut self, edit: Edit) -> Result<(), Error> {
-        edit.validate_id()?;
-        edit.validate_title().map_err(Error::OtherWriterRefused)?;
-        let cut = self.cut.checked_add(self.stride).ok_or(Error::Exhausted)?;
+        #[cfg(test)]
+        let validate = self.faults != Faults::OtherInvalidId;
+        #[cfg(not(test))]
+        let validate = true;
+        if validate {
+            edit.validate_id()?;
+        }
+        self.validate_title(&edit)
+            .map_err(Error::OtherWriterRefused)?;
+        #[cfg(test)]
+        let step = match self.faults {
+            Faults::IrregularCuts => self.stride + 2,
+            Faults::StaleCut => 0,
+            _ => self.stride,
+        };
+        #[cfg(not(test))]
+        let step = self.stride;
+        let cut = self.cut.checked_add(step).ok_or(Error::Exhausted)?;
         self.execute(edit, cut).map_err(Error::OtherWriterRefused)?;
         self.cut = cut;
         Ok(())
@@ -197,21 +220,17 @@ impl Data {
         self.cut += self.stride;
         let prior = self.writes.get(&item.write_id);
         #[cfg(test)]
-        let prior = prior
-            .filter(|old| self.faults != Faults::ExecuteSameWrite || old.digest != item.digest);
+        let prior = prior.filter(|old| {
+            (self.faults != Faults::ExecuteSameWrite || old.digest != item.digest)
+                && (self.faults != Faults::ReevaluateBodyRefusal
+                    || old.verdict != Outcome::Refused(Refusal::BodyTooLong))
+        });
         let verdict = if let Some(prior) = prior {
             #[cfg(test)]
             let compatible = prior.digest == item.digest && self.faults != Faults::RefuseSameWrite;
             #[cfg(not(test))]
             let compatible = prior.digest == item.digest;
             if compatible {
-                // Returning the recorded write bit can require a current image of a key
-                // with no new change in this turn.
-                if prior.verdict == (Outcome::Accepted { wrote: true })
-                    && let Ok(edit) = item.edit()
-                {
-                    ledger.repeated.insert(item.number, edit.id().to_owned());
-                }
                 prior.verdict
             } else {
                 #[cfg(test)]
@@ -222,23 +241,42 @@ impl Data {
                 Outcome::Refused(Refusal::WriteIdConflict)
             }
         } else {
-            let result = item.edit().map_err(|_| Refusal::MalformedOperation).and_then(|edit| {
-                self.evaluations += 1;
-                #[cfg(test)]
-                if self.faults == Faults::ExclusiveTitleLimit
-                    && matches!(&edit, Edit::Add { title, .. } | Edit::Replace { title, .. } if title.len() == 64)
-                {
-                    return Err(Refusal::TitleTooLong);
-                }
-                edit.validate_title()?;
-                self.execute(edit, self.cut)
-            });
+            let result = item
+                .edit()
+                .map_err(|_| Refusal::MalformedOperation)
+                .and_then(|edit| {
+                    self.evaluations += 1;
+                    #[cfg(test)]
+                    if self.faults == Faults::RowReasonFirst {
+                        let present = self
+                            .rows
+                            .get(edit.id())
+                            .is_some_and(|(_, row)| row.is_some());
+                        match edit {
+                            Edit::Add { .. } if present => return Err(Refusal::AlreadyExists),
+                            Edit::Replace { .. } if !present => return Err(Refusal::MissingNote),
+                            _ => {}
+                        }
+                    }
+                    self.validate_title(&edit)?;
+                    self.execute(edit, self.cut)
+                });
             match result {
                 Ok(wrote) => Outcome::Accepted { wrote },
                 Err(reason) => Outcome::Refused(reason),
             }
         };
         self.record(item, ledger, verdict);
+    }
+
+    fn validate_title(&self, edit: &Edit) -> Result<(), Refusal> {
+        #[cfg(test)]
+        if self.faults == Faults::ExclusiveTitleLimit
+            && matches!(edit, Edit::Add { title, .. } | Edit::Replace { title, .. } if title.len() == 64)
+        {
+            return Err(Refusal::TitleTooLong);
+        }
+        edit.validate_title()
     }
 
     fn record(&mut self, item: &Submission, ledger: &mut Ledger, verdict: Outcome) {
@@ -249,9 +287,22 @@ impl Data {
             chain: item.chain,
             verdict,
         };
-        self.writes
-            .entry(item.write_id)
-            .or_insert_with(|| decision.clone());
+        if verdict == (Outcome::Accepted { wrote: true })
+            && let Ok(edit) = item.edit()
+        {
+            ledger.written.insert(item.number, edit.id().to_owned());
+        }
+        #[cfg(test)]
+        let overwrite = self.faults == Faults::OverwriteVerdict;
+        #[cfg(not(test))]
+        let overwrite = false;
+        if overwrite {
+            self.writes.insert(item.write_id, decision.clone());
+        } else {
+            self.writes
+                .entry(item.write_id)
+                .or_insert_with(|| decision.clone());
+        }
         ledger.history.push(decision);
         ledger.outcomes.insert(item.number, verdict);
     }
@@ -265,6 +316,16 @@ impl Data {
             key
         };
         let mut row = self.rows.get(key).and_then(|(_, row)| row.clone());
+        #[cfg(test)]
+        let skip_unchanged = self.faults == Faults::SkipUnchangedWrite;
+        #[cfg(not(test))]
+        let skip_unchanged = false;
+        if skip_unchanged
+            && let Edit::Replace { title, .. } = &edit
+            && row.as_ref().is_some_and(|row| row.title == *title)
+        {
+            return Ok(false);
+        }
         let wrote = edit.apply(&mut row)?;
         if wrote {
             #[cfg(test)]

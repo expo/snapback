@@ -1,8 +1,10 @@
 use crate::{
-    Chain, Check, Edit, Rows, Verdict, WriteId, require,
-    wire::{Entry, Peer, Reply, Request},
+    Chain, Edit, Rows, Verdict, WriteId,
+    wire::{Entry, Peer, Request},
 };
 use std::collections::{BTreeMap, BTreeSet};
+
+mod judge;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Turn {
@@ -98,7 +100,8 @@ pub(crate) struct Snapshot {
     frontier: u64,
     chain: Chain,
     required: BTreeSet<String>,
-    outcomes: Vec<(u64, Verdict)>,
+    outcomes: Vec<u64>,
+    proof: Vec<(WriteId, Verdict, Option<String>)>,
 }
 
 #[derive(Clone)]
@@ -109,7 +112,13 @@ pub(crate) struct Server {
     revision: u64,
     changed: BTreeMap<String, u64>,
     ids: BTreeMap<WriteId, (Chain, Verdict)>,
-    labels: BTreeMap<u64, u64>,
+    /// The cut each revision was served at. The server chooses its cuts; an
+    /// unserved revision's cut lies strictly between its served neighbours'.
+    cuts: BTreeMap<u64, u64>,
+    accepted_bits: BTreeMap<WriteId, bool>,
+    /// A refusal the rules also allow for this request, and the state to return
+    /// to if the server gives it.
+    may_refuse: Option<(ServerError, Box<Server>)>,
 }
 
 impl Server {
@@ -121,7 +130,9 @@ impl Server {
             revision: 0,
             changed: BTreeMap::new(),
             ids: BTreeMap::new(),
-            labels: BTreeMap::from([(0, 0)]),
+            cuts: BTreeMap::from([(0, 0)]),
+            accepted_bits: BTreeMap::new(),
+            may_refuse: None,
         }
     }
 
@@ -130,16 +141,44 @@ impl Server {
     }
 
     pub fn is_at(&self, cut: u64) -> bool {
-        self.labels.get(&cut) == Some(&self.revision)
+        self.cuts.get(&self.revision) == Some(&cut)
+    }
+
+    /// The least and greatest cut revision `at` can have been served at.
+    fn bounds(&self, at: u64) -> (u64, Option<u64>) {
+        let (below, cut) = self.cuts.range(..=at).next_back().unwrap();
+        let above = self.cuts.range(at..).next();
+        (
+            cut + (at - below),
+            above.map(|(revision, cut)| cut - (revision - at)),
+        )
+    }
+
+    /// Keys whose last change is certainly after `base`, and those that may be.
+    fn changed_after(&self, base: u64) -> (BTreeSet<&String>, usize) {
+        let mut certain = BTreeSet::new();
+        let mut possible = 0;
+        for (id, at) in &self.changed {
+            let (low, high) = self.bounds(*at);
+            if low > base {
+                certain.insert(id);
+            } else if high.is_none_or(|high| high > base) {
+                possible += 1;
+            }
+        }
+        (certain, possible)
     }
 
     pub fn other(&mut self, edit: &Edit) -> Result<(), ServerError> {
+        if edit.id().is_empty() || edit.id().len() > 128 {
+            return Err(ServerError::InvalidPacket);
+        }
         let verdict = edit.apply(&mut self.rows, true);
         if let Verdict::Refused(reason) = verdict {
             return Err(ServerError::OtherWriterRefused(reason));
         }
+        self.revision += 1;
         if verdict == Verdict::Wrote {
-            self.revision += 1;
             self.changed.insert(edit.id().into(), self.revision);
         }
         Ok(())
@@ -149,10 +188,14 @@ impl Server {
         if turn == Turn::BeforeAcknowledgement {
             return Err(ServerError::Interrupted);
         }
+        self.may_refuse = None;
+        let before = Box::new(self.clone());
         let (peer, request) = Request::decode(bytes).map_err(|_| ServerError::InvalidPacket)?;
         let mut ledger = self.peers.remove(&peer.1).ok_or(ServerError::WrongPeer)?;
-        let expected = self.expected_for(peer, &mut ledger, &request, turn);
+        let mut may_refuse = None;
+        let expected = self.expected_for(peer, &mut ledger, &request, turn, &mut may_refuse);
         self.peers.insert(peer.1, ledger);
+        self.may_refuse = may_refuse.map(|refusal| (refusal, before));
         expected
     }
 
@@ -162,17 +205,23 @@ impl Server {
         ledger: &mut Ledger,
         request: &Request,
         turn: Turn,
+        may_refuse: &mut Option<ServerError>,
     ) -> Result<Snapshot, ServerError> {
         if peer.0 != self.incarnation {
             return Err(ServerError::WrongPeer);
         }
-        let base = *self
-            .labels
-            .get(&request.base)
-            .ok_or(ServerError::WrongBase)?;
+        let (latest, served) = self.bounds(self.revision);
         if request.ack > ledger.frontier() || request.ack > request.base {
             return Err(ServerError::WrongBase);
         }
+        if request.base > latest {
+            // The latest cut is known once served; until then it is only bounded below.
+            if served.is_some() {
+                return Err(ServerError::WrongBase);
+            }
+            *may_refuse = Some(ServerError::WrongBase);
+        }
+        let base = request.base;
         let tag = ledger.validate(peer, request)?;
         if tag != 0 {
             if turn != Turn::Complete && !matches!(turn, Turn::OtherBeforeSnapshot(_)) {
@@ -192,15 +241,21 @@ impl Server {
         if prior as usize - ack as usize + fresh.clone().count() + replayed > 192 {
             return Err(ServerError::TooManyChanges);
         }
-        let existing = self.changed.iter().filter(|(_, at)| **at > base).count();
+        let (certain, uncertain) = self.changed_after(base);
+        let existing = certain.len();
         if existing > 128 {
             return Err(ServerError::TooManyChanges);
+        }
+        if existing + uncertain > 128 {
+            may_refuse.get_or_insert(ServerError::TooManyChanges);
         }
         let possible = existing
             + fresh.clone().count()
             + ledger
                 .covered(request)
-                .filter(|(_, _, repeated)| *repeated)
+                .filter(|(entry, verdict, _)| {
+                    *verdict == Verdict::Wrote || self.accepted_bits.get(&entry.id) == Some(&true)
+                })
                 .count()
             + usize::from(matches!(turn, Turn::OtherBeforeSnapshot(_)));
         if possible > 128 {
@@ -252,9 +307,7 @@ impl Server {
     fn decide(&mut self, entry: &Entry, ledger: &mut Ledger) {
         self.revision += 1;
         let (verdict, repeated) = match self.ids.get(&entry.id) {
-            Some((digest, verdict)) if *digest == entry.digest => {
-                (*verdict, *verdict == Verdict::Wrote)
-            }
+            Some((digest, verdict)) if *digest == entry.digest => (*verdict, true),
             Some(_) => (Verdict::Refused(5), false),
             None => {
                 let verdict = if let Some(edit) = entry.edit() {
@@ -284,15 +337,14 @@ impl Server {
         let mut required = BTreeSet::new();
         let mut outcomes = vec![];
         if tag == 0 {
-            required.extend(
-                self.changed
-                    .iter()
-                    .filter(|(_, at)| **at > base)
-                    .map(|(id, _)| id.clone()),
-            );
-            for (entry, verdict, repeated) in ledger.covered(request) {
-                outcomes.push((entry.number, *verdict));
-                if *repeated && let Some(edit) = entry.edit() {
+            required.extend(self.changed_after(base).0.into_iter().cloned());
+            for (entry, verdict, _) in ledger.covered(request) {
+                outcomes.push(entry.number);
+                if (*verdict == Verdict::Wrote
+                    || (*verdict == Verdict::Either
+                        && self.accepted_bits.get(&entry.id) == Some(&true)))
+                    && let Some(edit) = entry.edit()
+                {
                     required.insert(edit.id().to_owned());
                 }
             }
@@ -307,95 +359,21 @@ impl Server {
             chain: ledger.chain(frontier, peer),
             required,
             outcomes,
-        }
-    }
-
-    pub fn judge(
-        &mut self,
-        expected: Result<Snapshot, ServerError>,
-        actual: Result<Vec<u8>, ServerError>,
-    ) -> Check<Option<Vec<u8>>> {
-        let (want, bytes) = match (expected, actual) {
-            (Err(want), Err(got)) if want == got => return Ok(None),
-            (Err(want), Err(got)) => {
-                return Err(format!("expected server refusal {want:?}, got {got:?}"));
-            }
-            (Err(want), Ok(_)) => {
-                return Err(format!("expected server refusal {want:?}, got a packet"));
-            }
-            (Ok(_), Err(got)) => return Err(format!("server refused an answer with {got:?}")),
-            (Ok(want), Ok(bytes)) => (want, bytes),
-        };
-        let (peer, got) = Reply::decode(&bytes).map_err(|why| format!("server response: {why}"))?;
-        require(
-            peer == want.peer && got.tag == want.tag && got.base == want.base,
-            || {
-                format!(
-                    "server response peer, reply, or base differs: {peer:?}, tag {}, base {}",
-                    got.tag, got.base
-                )
+            proof: if tag == 0 {
+                ledger
+                    .decided
+                    .iter()
+                    .map(|(entry, verdict, _)| {
+                        (
+                            entry.id,
+                            *verdict,
+                            entry.edit().map(|edit| edit.id().to_owned()),
+                        )
+                    })
+                    .collect()
+            } else {
+                vec![]
             },
-        )?;
-        require(
-            got.frontier == want.frontier && got.chain == want.chain,
-            || {
-                format!(
-                    "server snapshot revision {} owes frontier {} and its chain, got frontier {}",
-                    want.revision, want.frontier, got.frontier
-                )
-            },
-        )?;
-        require(got.outcomes == want.outcomes, || {
-            format!(
-                "server outcomes owed {:?}, got {:?}",
-                want.outcomes, got.outcomes
-            )
-        })?;
-        for (id, row) in &got.images {
-            require(self.rows.get(id) == row.as_ref(), || {
-                format!(
-                    "image {id} does not represent snapshot revision {}",
-                    want.revision
-                )
-            })?;
         }
-        for id in &want.required {
-            require(
-                got.images
-                    .binary_search_by(|(supplied, _)| supplied.cmp(id))
-                    .is_ok(),
-                || {
-                    format!(
-                        "server omitted image {id} at snapshot revision {}",
-                        want.revision
-                    )
-                },
-            )?;
-        }
-        if let Some(&revision) = self.labels.get(&got.cut) {
-            require(revision == want.revision, || {
-                format!(
-                    "cut {} named revision {revision}, now used for revision {}",
-                    got.cut, want.revision
-                )
-            })?;
-        } else {
-            let (&last_cut, &last_revision) = self.labels.last_key_value().unwrap();
-            // Unobserved changes also need space for distinct ordered cut values.
-            let required_advance = (want.revision - last_revision).max(1);
-            require(
-                got.cut
-                    .checked_sub(last_cut)
-                    .is_some_and(|advance| advance >= required_advance),
-                || {
-                    format!(
-                        "cut {} cannot label revision {} after cut {last_cut} labeled {last_revision}",
-                        got.cut, want.revision
-                    )
-                },
-            )?;
-            self.labels.insert(got.cut, want.revision);
-        }
-        Ok(Some(bytes))
     }
 }

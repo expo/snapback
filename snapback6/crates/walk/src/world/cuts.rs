@@ -2,7 +2,9 @@ use super::{Check, Event, World};
 use crate::host::{Call, Stop, Trigger};
 
 impl World {
-    pub fn save_images(&mut self) -> Check<(usize, usize)> {
+    /// Returns the changing file steps, the distinct images opened, and the
+    /// searches the file model sampled rather than enumerated.
+    pub fn save_images(&mut self) -> Check<(usize, usize, usize)> {
         for event in [
             Event::Other(0),
             Event::Send,
@@ -16,16 +18,17 @@ impl World {
         }
         let baseline = self.host.capture_save();
         self.event(Event::Save(3))?;
-        let (steps, images) = self.host.save_images(baseline);
+        let (steps, images, sampled) = self.host.save_images(baseline);
+        // No byte of the walk is in the Save's batch, so an image is placed before
+        // or after the Save by the app's own reads; the listing then judges it.
+        self.save_sides = Some(("a".into(), self.step));
         let saved = self.model.clone();
-        let recovery = self.recovery;
         let granted = self.grant;
         let handles = self.handles.clone();
         let count = images.len();
         for (index, image) in images.iter().enumerate() {
             self.kill();
             self.model = saved.clone();
-            self.recovery = recovery;
             self.grant = granted;
             self.handles.clone_from(&handles);
             self.host.restore_file_image(image);
@@ -45,7 +48,8 @@ impl World {
             })();
             checked.map_err(|reason| format!("Save image {index}/{count}: {reason}"))?;
         }
-        Ok((steps, count))
+        self.save_sides = None;
+        Ok((steps, count, sampled))
     }
 
     pub fn provisional_reopen(&mut self) -> Check {

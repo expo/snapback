@@ -47,46 +47,10 @@ pub struct Server {
 }
 
 #[cfg(test)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-#[allow(dead_code)]
-pub(crate) enum Faults {
-    #[default]
-    None,
-    DecideGap,
-    ExecuteTwice,
-    SkipOutcomeCollection,
-    ForgetCollectedVerdict,
-    ReadFrontierBeforeDeciding,
-    SkipRetainedChain,
-    AdoptIncarnation,
-    IgnorePeer,
-    ChainOnly,
-    SkipDigest,
-    TruncateNoteId,
-    ExclusiveTitleLimit,
-    SortByWriteId,
-    InvertReplay,
-    ConflictAccepted,
-    RefuseSameWrite,
-    ExecuteSameWrite,
-    HistoricalRow,
-    SparseCuts,
-    ExtraImages,
-}
-
+#[path = "faults.rs"]
+mod faults;
 #[cfg(test)]
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[allow(dead_code)]
-pub(crate) enum Turn {
-    Complete,
-    BeforeAcknowledgement,
-    AfterAcknowledgement,
-    BetweenDecisions(u8),
-    AfterDecision,
-    OtherBeforeSnapshot(Edit),
-    AfterSnapshot,
-    BeforeExposure,
-}
+pub(crate) use faults::{Faults, Turn};
 
 impl Server {
     pub fn new(incarnation: u64, installation: Installation) -> Self {
@@ -144,7 +108,23 @@ impl Server {
         self.data.other(edit)
     }
 
+    pub fn restart(&mut self) {
+        #[cfg(test)]
+        if self.faults == Faults::RestartLosesDecisions {
+            self.peers
+                .values_mut()
+                .for_each(|ledger| *ledger = Ledger::default());
+            self.data.writes.clear();
+        }
+    }
+
     pub fn respond(&mut self, bytes: &[u8]) -> Result<Vec<u8>, Error> {
+        #[cfg(test)]
+        if self.faults == Faults::RejectFullRequest
+            && Request::decode(bytes)?.run.len() == EVIDENCE_LIMIT / 3
+        {
+            return Err(Error::TooManyChanges);
+        }
         self.respond_at(
             bytes,
             #[cfg(test)]
@@ -183,10 +163,10 @@ impl Server {
             self.installation
         };
         let ledger = self.peers.get_mut(&peer).ok_or(Error::WrongPeer)?;
-        if request.base > self.data.cut
-            || request.ack > ledger.frontier()
-            || request.ack > request.base
-        {
+        let future_ack = request.ack > ledger.frontier() || request.ack > request.base;
+        #[cfg(test)]
+        let future_ack = future_ack && faults != Faults::FutureAck;
+        if request.base > self.data.cut || future_ack {
             return Err(Error::WrongBase);
         }
 
@@ -210,6 +190,16 @@ impl Server {
             );
         }
 
+        #[cfg(test)]
+        if peer != self.installation
+            && (faults == Faults::SecondaryNumberOne
+                && request.run.iter().any(|item| item.number > 1)
+                || faults == Faults::SecondaryZeroBase
+                    && request.base > 0
+                    && !request.run.is_empty())
+        {
+            return Err(Error::WrongPeer);
+        }
         let prior = ledger.frontier();
         let ack = ledger.acknowledged.max(request.ack);
         let fresh = request
@@ -333,7 +323,7 @@ impl Data {
         possible.extend(other.map(|edit| edit.id().to_owned()));
         possible.extend(
             ledger
-                .repeated_images(request, ledger.frontier(), ack)
+                .outcome_images(request, ledger.frontier(), ack)
                 .cloned(),
         );
         if possible.len() > IMAGE_LIMIT {
@@ -357,7 +347,7 @@ impl Data {
                 .map(|(id, _)| id)
                 .chain(
                     ledger
-                        .repeated_images(request, ledger.frontier(), ack)
+                        .outcome_images(request, ledger.frontier(), ack)
                         .map(String::as_str),
                 )
                 .collect();
@@ -388,7 +378,7 @@ impl Data {
             #[cfg(not(test))]
             let base = request.base;
             images.extend(self.changed(base).map(|(id, row)| (id, row.cloned())));
-            for id in ledger.repeated_images(request, frontier, ledger.acknowledged) {
+            for id in ledger.outcome_images(request, frontier, ledger.acknowledged) {
                 images.insert(id, self.rows.get(id).and_then(|(_, row)| row.clone()));
             }
             #[cfg(test)]
@@ -409,6 +399,29 @@ impl Data {
                 #[cfg(test)]
                 self.faults,
             );
+            #[cfg(test)]
+            if self.faults == Faults::ExtraOutcome
+                && ledger.acknowledged > 0
+                && outcomes.len() < EVIDENCE_LIMIT
+                && let Err(at) =
+                    outcomes.binary_search_by_key(&ledger.acknowledged, |(number, _)| *number)
+            {
+                let number = ledger.acknowledged;
+                let decision = &ledger.history[(number - 1) as usize];
+                let include = if let Some(id) = ledger.written_id(number) {
+                    if images.len() < IMAGE_LIMIT || images.contains_key(id) {
+                        images.insert(id, self.rows.get(id).and_then(|(_, row)| row.clone()));
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    true
+                };
+                if include {
+                    outcomes.insert(at, (number, decision.verdict));
+                }
+            }
         }
         let images = images
             .into_iter()

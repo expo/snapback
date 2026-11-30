@@ -16,13 +16,16 @@ mod admission;
 mod install;
 #[path = "client/recovery.rs"]
 mod recovery;
-pub use recovery::Admission;
+#[path = "client/store_calls.rs"]
+mod store_calls;
+use store_calls::StoreCalls;
 
 #[cfg(test)]
 #[path = "client/faults.rs"]
 mod faults;
 #[cfg(test)]
-pub(crate) use faults::Faults;
+#[allow(unused_imports)] // The walk compiles these sources and selects switches with it.
+pub(crate) use faults::{Faults, selected, with_fault};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Op {
@@ -35,10 +38,8 @@ pub enum Op {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Handle {
     installation: Installation,
-    pub number: u64,
+    number: u64,
     write_id: WriteId,
-    identity: Option<u64>,
-    legacy: bool,
 }
 
 impl Handle {
@@ -46,9 +47,8 @@ impl Handle {
         self.write_id
     }
 
-    #[doc(hidden)]
-    pub fn admission_identity(self) -> Option<u64> {
-        self.identity.or(self.legacy.then_some(0))
+    pub fn number(self) -> u64 {
+        self.number
     }
 
     pub fn installation(self) -> Installation {
@@ -56,11 +56,18 @@ impl Handle {
     }
 
     pub fn note_id(self) -> String {
-        if self.legacy {
-            return format!("note-{:016x}", self.number);
+        #[cfg(test)]
+        if faults::selected() == Faults::TruncateMintedId && self.write_id[0] == 0 {
+            let mut id = self.write_id;
+            id[15] = 0;
+            return note_id(id);
         }
-        format!("note-{:032x}", u128::from_be_bytes(self.write_id))
+        note_id(self.write_id)
     }
+}
+
+fn note_id(id: WriteId) -> String {
+    format!("note-{:032x}", u128::from_be_bytes(id))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -71,6 +78,19 @@ pub enum Status {
     Refused(wire::Refusal),
     Unknown,
     NotSaved,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WriteState {
+    Pending,
+    Refused(wire::Refusal),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Write {
+    pub handle: Handle,
+    pub state: WriteState,
+    pub operation: Edit,
 }
 
 #[derive(Debug)]
@@ -91,6 +111,7 @@ pub enum Error {
     MissingDraft,
     AwaitingCertification,
     AdmissionUnknown,
+    WriteIdConflict,
 }
 
 impl From<wire::Invalid> for Error {
@@ -112,7 +133,7 @@ impl From<exact_collection_api::Refusal> for Error {
 }
 
 pub struct Client<S> {
-    engine: Engine<'static, S>,
+    engine: Engine<'static, StoreCalls<S>>,
     header: Header,
     seq: u64,
     tail: (u64, Hash),
@@ -120,7 +141,8 @@ pub struct Client<S> {
     grant: u64,
     uncertain: Cell<bool>,
     certified_open: bool,
-    handles: Vec<Handle>,
+    pending_items: Vec<Submission>,
+    refusals: Vec<journal::Kept>,
     #[cfg(test)]
     faults: Faults,
     #[cfg(test)]
@@ -137,28 +159,13 @@ impl<S: Store> Client<S> {
         incarnation: u64,
         grant: u64,
     ) -> Result<Self, Error> {
-        Self::open_inner(store, new_installation, incarnation, grant, false)
-    }
-
-    /// Use when the host guarantees the opened image already survived a barrier.
-    pub fn open_durable(
-        store: S,
-        new_installation: Installation,
-        incarnation: u64,
-        grant: u64,
-    ) -> Result<Self, Error> {
-        Self::open_inner(store, new_installation, incarnation, grant, true)
-    }
-
-    fn open_inner(
-        store: S,
-        new_installation: Installation,
-        incarnation: u64,
-        grant: u64,
-        durable: bool,
-    ) -> Result<Self, Error> {
-        let engine =
-            Engine::new_with_local_collections(&notes::SCHEMA, store).map_err(Error::Descriptor)?;
+        #[cfg(test)]
+        let faults = faults::selected();
+        let engine = Engine::new_with_local_collections(&notes::SCHEMA, StoreCalls::new(store))
+            .map_err(Error::Descriptor);
+        #[cfg(test)]
+        let engine = engine.map_err(|error| faults.open_error(error));
+        let engine = engine?;
         let resume = engine.resume(SOURCE)?;
         let fresh = resume.head == 0 && resume.tokens.is_empty();
         let header = if fresh {
@@ -176,51 +183,54 @@ impl<S: Store> Client<S> {
         if header.incarnation != incarnation {
             return Err(Error::WrongPeer);
         }
-        let log = if fresh {
-            vec![]
+        let (pending_items, refusals) = if fresh {
+            (vec![], vec![])
         } else {
-            journal::load(&engine.source_read_grant(SOURCE, grant), header)?
+            let source = engine.source_read_grant(SOURCE, grant);
+            let pending = journal::load(&source, header)?;
+            let refused = journal::load_refusals(&source, header, pending.len())?;
+            (pending, refused)
         };
-        let tail = log.last().map_or((header.decided, header.chain), |s| {
-            (s.submission.number, s.submission.chain)
-        });
+        let tail = pending_items
+            .last()
+            .map_or((header.decided, header.chain), |item| {
+                (item.number, item.chain)
+            });
+        let certified_open =
+            pending_items.is_empty() && refusals.is_empty() && header.decided == header.certified;
         let mut client = Self {
             engine,
             header,
             seq: resume.head,
             tail,
-            pending: log
+            pending: pending_items
                 .iter()
-                .map(|item| item.submission.edit())
+                .map(Submission::edit)
                 .collect::<Result<_, _>>()?,
             grant,
             uncertain: Cell::new(false),
-            certified_open: fresh || durable,
-            handles: log
-                .iter()
-                .map(|item| Handle {
-                    installation: header.installation,
-                    number: item.submission.number,
-                    write_id: item.submission.write_id,
-                    identity: item.identity,
-                    legacy: item.identity.is_none(),
-                })
-                .collect(),
+            certified_open,
+            pending_items,
+            refusals,
             #[cfg(test)]
             previous_window: None,
             #[cfg(test)]
-            faults: Faults::default(),
+            faults,
             #[cfg(test)]
             unreplayed: vec![],
         };
+        #[cfg(test)]
+        client.during_open(fresh)?;
         if fresh {
-            client.apply(
-                header,
-                Durability::Strict,
-                vec![notes::load_span()],
-                &[],
-                &[],
-            )?;
+            #[cfg(test)]
+            let durability = if faults == Faults::RelaxedOpen {
+                Durability::Relaxed
+            } else {
+                Durability::Strict
+            };
+            #[cfg(not(test))]
+            let durability = Durability::Strict;
+            client.apply(header, durability, vec![notes::load_span()], &[], &[])?;
         }
         Ok(client)
     }
@@ -247,10 +257,17 @@ impl<S: Store> Client<S> {
         if let Some(previous) = self.previous_window.take() {
             return Ok(previous);
         }
-        let receipt = self
-            .engine
-            .open_for(self.grant, notes::demand())
-            .map_err(Error::from);
+        // The engine refuses a demand whose rows exceed the window; that is this
+        // call's limit, not a store failure.
+        let receipt =
+            self.engine
+                .open_for(self.grant, notes::demand())
+                .map_err(|error| match error {
+                    #[cfg(test)]
+                    error if self.faults == Faults::WindowLimitAsStoreError => Error::from(error),
+                    exact_collection_api::Refusal::OversizeDemand(_) => Error::WindowLimit,
+                    error => Error::from(error),
+                });
         let receipt = self.observe(receipt)?;
         let pending = &self.pending;
         #[cfg(test)]
@@ -260,7 +277,8 @@ impl<S: Store> Client<S> {
             Ok(Some(edits)) => edits,
             _ => pending,
         };
-        let result = if receipt.high.state == EdgeState::End {
+        let complete = receipt.high.state == EdgeState::End;
+        let result = if complete {
             self.engine
                 .current(receipt.lease)
                 .map_err(Error::from)
@@ -279,20 +297,23 @@ impl<S: Store> Client<S> {
             &self.engine.source_read_grant(SOURCE, self.grant),
             self.header,
         ))
-        .map(|log| log.into_iter().map(|item| item.submission).collect())
     }
 
     fn observe<T>(&self, result: Result<T, Error>) -> Result<T, Error> {
         use exact_collection_api::Refusal as CollectionError;
         if matches!(
             result,
-            Err(
-                Error::Store(store::Refusal::HostFailure(_) | store::Refusal::Superseded { .. })
-                    | Error::Collection(
-                        CollectionError::HostFailure | CollectionError::LostAuthority
-                    )
-                    | Error::LostAuthority
-            )
+            Err(Error::Store(
+                store::Refusal::HostFailure(_)
+                    | store::Refusal::Superseded { .. }
+                    | store::Refusal::Busy
+                    | store::Refusal::Full
+            ) | Error::Collection(
+                CollectionError::HostFailure
+                    | CollectionError::LostAuthority
+                    | CollectionError::Busy
+                    | CollectionError::Full
+            ) | Error::LostAuthority)
         ) {
             self.uncertain.set(true);
         }

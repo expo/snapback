@@ -143,7 +143,7 @@ fn h1(road: &mut Road, torn: bool) {
     road.client().install(&bytes).unwrap();
     road.committed("H1 install", 0, 1);
     expect(road, "ab", false, None, &[(handle, Status::Decided)]);
-    assert_eq!(reply.decided_through, handle.number);
+    assert_eq!(reply.decided_through, handle.number());
     assert_eq!(reply.images[0].row.as_ref().unwrap().body, "ab");
     drain(road);
 }
@@ -166,7 +166,7 @@ fn h2_lost_reply_replays_the_run_without_applying_it_again() {
         let lost = road.server.respond(&first).unwrap();
         assert_eq!(
             Response::decode(&lost).unwrap().decided_through,
-            handle.number
+            handle.number()
         );
         assert_eq!(road.server.evaluations(), 1);
         road.server.other(append("c")).unwrap();
@@ -177,7 +177,7 @@ fn h2_lost_reply_replays_the_run_without_applying_it_again() {
         let reply = install(road, &retry);
         assert_eq!(
             reply.outcomes,
-            [(handle.number, Outcome::Accepted { wrote: true })]
+            [(handle.number(), Outcome::Accepted { wrote: true })]
         );
         assert_eq!(road.server.evaluations(), 1);
         assert_eq!(road.server.retained(), 1);
@@ -223,7 +223,7 @@ fn rebase_pending(road: &mut Road) -> Handle {
     road.phase("before rebase");
     let reply = install(road, &without_write);
     road.committed("H4 install", 0, 1);
-    assert!(reply.decided_through < handle.number);
+    assert!(reply.decided_through < handle.number());
     assert_eq!(reply.images[0].row.as_ref().unwrap().body, "ax");
     expect(road, "axb", true, None, &[(handle, Status::Pending)]);
     handle
@@ -262,7 +262,7 @@ fn h5_refusing_the_first_leaves_only_the_pending_suffix() {
         let growth = "x".repeat(253);
         road.server.other(append(&growth)).unwrap();
         let reply = install(road, &first_only);
-        assert_eq!(reply.decided_through, first.number);
+        assert_eq!(reply.decided_through, first.number());
         let refined = format!("a{growth}c");
         let refused = Status::Refused(Refusal::BodyTooLong);
         expect(
@@ -286,9 +286,9 @@ fn h5_refusing_the_first_leaves_only_the_pending_suffix() {
 #[test]
 fn h6_reopen_rebuilds_the_pending_projection() {
     both("rebase-reopen", |road| {
-        let number = rebase_pending(road).number;
+        let handle = rebase_pending(road);
         road.reopen();
-        let handle = road.client().handle(number).unwrap();
+        assert_eq!(road.client().writes().unwrap()[0].handle, handle);
         expect(road, "axb", true, None, &[(handle, Status::Pending)]);
         drain(road);
         expect(road, "axb", false, None, &[(handle, Status::Decided)]);
@@ -302,26 +302,15 @@ fn h7_save_reopens_at_either_side_of_one_commit() {
         type_text(road, "b");
         let mut before = road.copy_store("before-save");
         seed_server(&mut before.server);
-        let candidate = before.client().handle(1).unwrap();
-        expect(
-            &mut before,
-            "a",
-            false,
-            Some("b"),
-            &[(candidate, Status::NotSaved)],
-        );
+        expect(&mut before, "a", false, Some("b"), &[]);
+        assert!(before.client().writes().unwrap().is_empty());
         drain(&mut before);
 
         road.fault.set(Some(0));
         assert!(road.client().save(ID).is_err());
         road.reopen();
-        expect(
-            road,
-            "a",
-            false,
-            Some("b"),
-            &[(candidate, Status::NotSaved)],
-        );
+        expect(road, "a", false, Some("b"), &[]);
+        assert!(road.client().writes().unwrap().is_empty());
         road.phase("before Save");
         let handle = save(road);
         road.committed("Save", 1, 0);
@@ -346,11 +335,11 @@ fn copied_save_recovers_a_collected_refusal() {
         road.server.other(append(&growth)).unwrap();
         assert_eq!(
             install(road, &packet).outcomes,
-            [(handle.number, Outcome::Refused(Refusal::BodyTooLong))]
+            [(handle.number(), Outcome::Refused(Refusal::BodyTooLong))]
         );
         assert_eq!(road.server.retained(), 1);
         let ack = request(road);
-        assert_eq!(Request::decode(&ack).unwrap().ack, handle.number);
+        assert_eq!(Request::decode(&ack).unwrap().ack, handle.number());
         install(road, &ack);
         assert_eq!(road.server.retained(), 0);
         assert_eq!(
@@ -437,7 +426,6 @@ fn strict_typing_certifies_the_previous_relaxed_frontier() {
         type_text(road, "b");
         let handle = save(road);
         road.sync();
-        road.reopen();
         expect(road, "ab", false, None, &[(handle, Status::Decided)]);
         let before = request(road);
         assert_eq!(Request::decode(&before).unwrap().ack, 0);
@@ -448,7 +436,7 @@ fn strict_typing_certifies_the_previous_relaxed_frontier() {
         road.reopen();
         expect(road, "ab", false, Some("c"), &[(handle, Status::Decided)]);
         let after = request(road);
-        assert_eq!(Request::decode(&after).unwrap().ack, handle.number);
+        assert_eq!(Request::decode(&after).unwrap().ack, handle.number());
         install(road, &after);
         assert_eq!(
             road.server.retained(),

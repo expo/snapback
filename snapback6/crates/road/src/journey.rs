@@ -50,8 +50,7 @@ impl Road {
         } else {
             [99; 16]
         };
-        self.client =
-            Some(Client::open_durable(store.clone(), id, INCARNATION, self.grant).unwrap());
+        self.client = Some(Client::open(store.clone(), id, INCARNATION, self.grant).unwrap());
         self.store = Some(store);
     }
 
@@ -63,6 +62,7 @@ impl Road {
         drop(self.client.take());
         drop(self.store.take());
         self.open();
+        self.client().certify().unwrap();
     }
 
     pub(crate) fn copy_store(&mut self, name: &str) -> Self {
@@ -71,7 +71,9 @@ impl Road {
         let mut copy = Self::new(name, self.kind);
         self.location.copy_store_to(&copy.location);
         self.open();
+        self.client().certify().unwrap();
         copy.open();
+        copy.client().certify().unwrap();
         copy
     }
 
@@ -121,7 +123,15 @@ impl Road {
     }
 
     pub(crate) fn has_intent(&self, handle: Handle) -> bool {
-        self.client.as_ref().unwrap().has_intent(handle).unwrap()
+        self.client
+            .as_ref()
+            .unwrap()
+            .writes()
+            .unwrap()
+            .iter()
+            .any(|write| {
+                write.handle == handle && write.state == snapback6_core::WriteState::Pending
+            })
     }
 
     pub(crate) fn phase(&mut self, name: &'static str) {
@@ -254,7 +264,7 @@ fn refuse(road: &mut Road) {
     road.phase("reopen, view & poll");
     assert!(!road.has_intent(handle));
     let ack = Request::decode(&road.client().request().unwrap()).unwrap();
-    assert_eq!(ack.ack, handle.number);
+    assert_eq!(ack.ack, handle.number());
 }
 
 fn run_of_three(road: &mut Road) {
@@ -345,7 +355,7 @@ fn pending_reopen(road: &mut Road) {
     let request_body = Request::decode(&request).unwrap();
     let saved = &request_body.run[0];
     assert_eq!(saved.edit().unwrap().id(), id);
-    let handle = road.client().handle(saved.number).unwrap();
+    let handle = road.client().writes().unwrap()[0].handle;
     road.status(handle, Status::Pending);
     road.phase("request & recovered handle");
     let response = road.server.respond(&request).unwrap();

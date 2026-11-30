@@ -14,7 +14,7 @@ impl Doors for stub::Server {
     }
 
     fn restart(&mut self) {
-        // A completed stub decision is durable and there are no in-flight tasks.
+        Self::restart(self);
     }
 
     fn stops(&mut self) -> Option<&mut dyn Stops> {

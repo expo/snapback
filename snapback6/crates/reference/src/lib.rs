@@ -2,13 +2,15 @@
 
 mod client;
 mod image;
+mod install;
 mod observations;
 mod server;
-mod wire;
+pub mod stimulus;
+pub mod wire;
 
 pub use client::{Action, Model};
 pub use image::{Commit, CommitResult, HostFault, StoreTrace};
-pub use observations::{Admission, ClientError, Handle, Status, ViewRow};
+pub use observations::{ClientError, Handle, OpenFault, Status, ViewRow, Write};
 pub use server::{ServerError, Turn};
 
 use std::collections::BTreeMap;
@@ -33,9 +35,10 @@ pub enum Edit {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Verdict {
+pub enum Verdict {
     Wrote,
     Unchanged,
+    Either,
     Refused(u8),
 }
 
@@ -47,6 +50,11 @@ impl Edit {
         {
             return Refused(1);
         }
+        let before = if deciding {
+            rows.get(self.id()).cloned()
+        } else {
+            None
+        };
         match self {
             Self::Add(id, title) => {
                 if rows.contains_key(id) {
@@ -69,6 +77,8 @@ impl Edit {
             Self::Remove(id) => {
                 return if rows.remove(id).is_some() {
                     Wrote
+                } else if deciding {
+                    Either
                 } else {
                     Unchanged
                 };
@@ -83,10 +93,14 @@ impl Edit {
                 row.body.push_str(text);
             }
         }
-        Wrote
+        if deciding && before.as_ref() == rows.get(self.id()) {
+            Either
+        } else {
+            Wrote
+        }
     }
 
-    fn id(&self) -> &str {
+    pub fn id(&self) -> &str {
         match self {
             Self::Add(id, _) | Self::Replace(id, _) | Self::Remove(id) | Self::Append(id, _) => id,
         }
