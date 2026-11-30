@@ -324,4 +324,4 @@ python3 -I crates/walk/cmp1/tabulate.py /tmp/cmp1.jsonl stops     # after each s
 
 - `ed0142c10e` Record the walk's server doors in judge B's terms and count its first refusals
 - `d001cc6647` Tabulate both judges' first refusals and run the walk on a server whose stops are atomic
-- (this report's final revision: next commit)
+- `7dad4efaae` Report the two judges' differences by cause, the 28 switches and the stops
