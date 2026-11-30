@@ -64,6 +64,25 @@ fn exhaustive_prefixes() {
 }
 
 #[test]
+#[ignore = "boundary histories on the file stores"]
+fn generated_boundaries_on_files() {
+    for kind in [Kind::Native, Kind::Child] {
+        let mut totals = Totals::default();
+        for (index, history) in boundary_inputs().iter().enumerate() {
+            clean(BOUNDARY_SEEDS + index as u64, history, kind, &mut totals);
+        }
+        assert_eq!(
+            totals.unoffered, 0,
+            "a packet variation found no target field"
+        );
+        println!(
+            "{}: independent packet and application histories: {totals}",
+            kind.name()
+        );
+    }
+}
+
+#[test]
 fn generated_boundaries() {
     let mut totals = Totals::default();
     for (index, history) in boundary_inputs().iter().enumerate() {
