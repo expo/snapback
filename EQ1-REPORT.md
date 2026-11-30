@@ -5,11 +5,12 @@
 Started 2026-11-29 at 20:07 PST on `sb6/real` at `fdc729635c`.
 Merge `b60103c58a` brings in `sb6/road` at `007f8693c7`.
 Recorder commit `b3b093e121` passed the release walk (20 passed, 6
-ignored). The two doors are the unchanged Notes stub and the numbered
-Snapback 4 SQLite profile. [WIRE.md](snapback6/crates/core/WIRE.md) defines
-the packet fields. LLP 3000.043 §4 governs the physical transaction and
-snapshot boundaries. [CMP1's record](CMP1-REPORT.md#1-the-record) locates
-the walk's doors.
+ignored). The two doors are the Notes stub and the numbered Snapback 4
+SQLite profile. The first version of this section was committed at
+20:18 PST, 11 minutes from the start.
+[WIRE.md](snapback6/crates/core/WIRE.md) ·
+[LLP 3000.043 §4](llp/3000.043-a-client-core-designed-for-bounded-batches.rfc.md#4-the-wire-a-response-says-what-it-includes) ·
+[CMP1's record](CMP1-REPORT.md#1-the-record)
 
 `EQ1_OUT` writes one JSON line per default world, including the doors-only
 `Plain` world. Each line has two registration records and the ordered door
@@ -81,6 +82,12 @@ decision for `BetweenDecisions(1)`. Phase names are fixture inputs.
 | Commit the entire valid exchange, withhold reply | 1,577 | 1,746 | 1,746 |
 | Keep the stub's phase-dependent prefix | 1,577 | 1,746 | 1,746 |
 
+A stop has no reply to compare. The next-observed columns move past
+any intervening stops. The next-request column also moves past
+other-writer calls. In all, the stopped-history runs compare 12,172
+observable exchanges, including 9,642 request replies and 2,530
+other-writer results.
+
 For the rollback comparison, 563 immediate follow-ups are other-writer
 calls and 1,183 are requests. Other-writer success can coincide with a state
 difference that becomes visible at the next request. All 78 differing
@@ -103,18 +110,23 @@ through restart. The text never says which effects of an interrupted
 exchange become decisions or whether its acknowledgement survives.
 Neither answer violates a stated stop rule. [WIRE.md, rules 6 and 9](snapback6/crates/core/WIRE.md#the-server)
 
-The same stopped inputs were also fed to a second stub at the recorder.
-With **rollback on both sides**, 1,577 of 1,577 tails and 1,746 of 1,746
-next request replies match. With **commit on both sides**, the counts are
-the same. Alternate replies are read from the shadow stub's own execution
-of the original bytes.
+The recorder also fed the same inputs to a second stub that applied a
+shared stop rule. The alternate replies came from its own execution
+of the original bytes. The complete input and original-answer census
+matched across all three recorded files.
+
+| One rule for both servers | Equal stopped histories before → after | Equal next request replies before → after |
+| --- | ---: | ---: |
+| A stopped turn rolls back the entire exchange, including ACK | 1,499 → 1,577 | 1,653 → 1,746 |
+| A stopped turn commits the entire valid exchange and withholds its reply | 1,577 → 1,577 | 1,746 → 1,746 |
 
 An extra probe distinguishes the two policies and the original stub.
 Send two adds, stop after the first decision, and poll before retrying.
 The original stub answers at cut and frontier 1. SQLite answers at
 0 under rollback, 2 under full commit, and 1 under matching prefix
-retention. Both atomic policies first differ from the original stub at
-byte 41, the low byte of served cut. The default walk retries or
+retention. The three packets are 86, 122, and 104 bytes respectively.
+Both atomic policies first differ from the original stub at byte 41,
+the low byte of served cut. The default walk retries or
 catches up before it reveals this intermediate cut. Its full-commit
 match cannot establish that full commit is equivalent to prefix progress.
 
@@ -126,7 +138,7 @@ history, and the same request bytes at both doors. They isolate choices
 that ordinary equality would otherwise leave untested. The test runs a
 fresh SQLite server for each history at each step.
 
-| Rule added in order | Equal default histories before → after | Equal controls before → after | First field in controls |
+| Rule added in order | Equal default histories (already use the rule) | Equal controls before → after | First field in controls |
 | --- | ---: | ---: | --- |
 | Increment cut by one per decision or accepted other-writer change | 130,541 → 130,541 | 0 → 2 | Served cut |
 | Include exactly the images required by rule 8 | 130,541 → 130,541 | 2 → 3 | Image count |
@@ -134,7 +146,9 @@ fresh SQLite server for each history at each step.
 | Set the write bit on an accepted replace or append, even if its image is unchanged | 130,541 → 130,541 | 4 → 5 | Outcome tag |
 
 - **Cut.** In both the sparse and irregular variants, byte 41 differs
-  while the rest of the reply is equal. The requests use base zero, so
+  while the rest of the reply is equal. SQLite's two cuts are 1 and 2.
+  The sparse stub serves 2 and 4, and the irregular stub 3 and 4.
+  The requests use base zero, so
   dense relabeling leaves the input legal on both servers. Rule 2 allows
   the difference in “how far apart later cuts are is the server's choice.”
   [WIRE.md, rule 2](snapback6/crates/core/WIRE.md#the-server)
@@ -159,7 +173,8 @@ The send uses 77 SQL statements, identical send replay uses 14, a base-zero
 poll uses 11, and a poll at head with unacknowledged wrote outcomes also
 uses 11. Each returns 128 bytes, including the one required image.
 The counts are executed SQLite statements in the in-process scope.
-They exclude custody file operations.
+They exclude custody file operations. The three decision cells carry
+325 payload bytes, and the three write-ID cells carry 159 payload bytes.
 
 | Rule | Additional cost to the real server |
 | --- | --- |
@@ -177,7 +192,9 @@ and the next poll uses 11 and returns 106 bytes. Committing the run and
 withholding the reply executes 77 statements, and the next poll uses
 11 and returns 128 bytes. The sample counts one chosen prefix commit.
 Making an arbitrary prefix durable at every possible checkpoint would
-require intermediate commits or a separate durable progress record.
+require intermediate commits or a separate durable progress record. A
+transport status that reports the disposition would need its own encoding.
+The measurements contain no bytes for that status.
 
 ### Sentences for a unique reply on these histories
 
@@ -197,13 +214,16 @@ require intermediate commits or a separate durable progress record.
    append of an absent note are refused as missing note. Remove of
    an absent note succeeds without writing. The body-size refusal
    applies to the resulting body of a present note.
-4. An accepted first evaluation of add, replace, append, or remove of
-   a present note writes its key. This includes a same-title replace
-   and an empty append. A repeated write ID with the same digest
-   carries its recorded verdict and bit without a new row write.
-5. Serve the current cut and use one snapshot for the images, frontier
-   and chain. For a successful request, apply the run and any
-   other-writer edit scheduled before that snapshot first.
+4. An accepted first evaluation of add, replace or append writes
+   its key. This includes a same-title replace and an empty append.
+   A remove writes its key when the note was present. The same
+   choices apply to keys written by the other writer. A repeated
+   write ID with the same digest carries its recorded verdict and
+   bit without a new row write.
+5. Echo the request's peer and base. Serve the current cut and use
+   one snapshot for the images, frontier and chain. For a successful
+   request, apply the run and any other-writer edit scheduled before
+   that snapshot first.
 6. Include precisely the outcomes above the stored acknowledgement and
    those re-presented at or below it. Include precisely the union of
    keys written after the request's base and keys whose carried outcome
@@ -246,8 +266,10 @@ histories containing a lost reply.
   2–5 and 8–9 go to the client. The largest numbered operation field
   in the default record was 4,102 bytes, below the 4,229-byte envelope
   bound. The walk offered a rehashed invalid operation tag and
-  packets padded to 524,288 and 524,289 bytes. It offered no invalid
-  UTF-8 in an operation.
+  packets padded to 524,288 and 524,289 bytes. Invalid operation UTF-8
+  was outside the corpus. All 12 numbered append entries with text
+  longer than 256 bytes yielded body-too-long, so the overlong-append
+  versus missing-note compound case was also outside the corpus.
 - The other-writer door takes a typed edit and cannot be sent a
   structurally broken operation packet. It received invalid IDs and
   valid UTF-8 text, including multi-byte input. No counter was driven
@@ -304,6 +326,7 @@ done
 
 walk
 core numbered -- --test-threads=1 --nocapture
+./ref-check --verbose
 cargo fmt --manifest-path snapback6/Cargo.toml -p notes-walk
 cargo fmt --manifest-path snapback4/Cargo.toml -p snapback4-core
 git diff --check
@@ -315,3 +338,18 @@ For this run the raw default transcript is
 The file is a local test output. Detail files retain the full input and
 both answers for every differing exchange. Byte ranges are zero-based,
 half-open positional offsets, including any unmatched suffix.
+
+## Verification and commits
+
+- Release walk with capture enabled and disabled, 20 passed and 8
+  ignored on the final recorder. The two focused recorder commands
+  each passed.
+- SQLite numbered fixture and existing conformance cases pass in
+  serial. The first parallel numbered run hit two reopen lease
+  acquisition failures. The serial rerun passed.
+- `./ref-check --verbose` passed with 0 errors and 0 unchecked
+  references. `git diff --check` passed.
+- `b60103c58a` merged the existing comparison recorder from `sb6/road`.
+- `b3b093e121` added the default transcript recorder.
+- `6ed9f00913` added byte replay and the first counted report.
+- `88d2d69afb` added the normalization controls and stop comparison.

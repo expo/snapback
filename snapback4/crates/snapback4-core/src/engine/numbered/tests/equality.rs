@@ -1,7 +1,7 @@
 //! The walk records inputs and observed outputs. Each replay starts at cut zero.
 use super::super::exchange::{Schedule, StopState};
 use super::*;
-use notes_reference::wire::{Peer, Reply as WireReply};
+use notes_reference::wire::Reply as WireReply;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -139,10 +139,27 @@ type DoorResult = Result<Vec<u8>, ServerError>;
 fn compare(expected: &DoorResult, actual: &DoorResult) -> Option<&'static str> {
     match (expected, actual) {
         (Ok(expected), Ok(actual)) if expected != actual => {
+            // A malformed body must not hide an earlier difference in the fixed header.
+            let first = expected
+                .iter()
+                .zip(actual)
+                .position(|(left, right)| left != right);
+            let header = match first {
+                Some(0) => Some("packet tag"),
+                Some(1) => Some("reply tag"),
+                Some(2..=25) => Some("peer"),
+                Some(26..=33) => Some("base"),
+                Some(34..=41) => Some("served cut"),
+                Some(42..=49) => Some("frontier"),
+                Some(50..=81) => Some("chain"),
+                Some(82..=83) => Some("image count"),
+                _ => None,
+            };
+            if header.is_some() {
+                return header;
+            }
             match (WireReply::decode(expected), WireReply::decode(actual)) {
-                (Ok((expected_peer, expected)), Ok((actual_peer, actual))) => {
-                    Some(first_field(expected_peer, &expected, actual_peer, &actual))
-                }
+                (Ok((_, expected)), Ok((_, actual))) => Some(first_body_field(&expected, &actual)),
                 (Err(error), _) | (_, Err(error)) => Some(match error.as_str() {
                     "invalid response image order or id" => "image bytes or order",
                     "invalid response outcome order or number" => "outcome number or order",
@@ -158,27 +175,8 @@ fn compare(expected: &DoorResult, actual: &DoorResult) -> Option<&'static str> {
     }
 }
 
-fn first_field(
-    expected_peer: Peer,
-    expected: &WireReply,
-    actual_peer: Peer,
-    actual: &WireReply,
-) -> &'static str {
-    if expected.tag != actual.tag {
-        "reply tag"
-    } else if expected_peer != actual_peer {
-        "peer"
-    } else if expected.base != actual.base {
-        "base"
-    } else if expected.cut != actual.cut {
-        "served cut"
-    } else if expected.frontier != actual.frontier {
-        "frontier"
-    } else if expected.chain != actual.chain {
-        "chain"
-    } else if expected.images.len() != actual.images.len() {
-        "image count"
-    } else if expected.images != actual.images {
+fn first_body_field(expected: &WireReply, actual: &WireReply) -> &'static str {
+    if expected.images != actual.images {
         "image bytes or order"
     } else if expected.outcomes.len() != actual.outcomes.len() {
         "outcome count"
@@ -611,6 +609,32 @@ fn numbered_transcript_byte_offsets_cover_different_lengths() {
     assert_eq!(
         differing_bytes(&[0, 1, 2, 3, 4], &[0, 9, 8, 3]),
         [(1, 3), (4, 5)]
+    );
+}
+
+#[test]
+fn numbered_transcript_compares_header_before_body_order() {
+    let peer = notes_reference::wire::Peer(INCARNATION, ALICE);
+    let ordered = WireReply {
+        tag: 0,
+        base: 0,
+        cut: 1,
+        frontier: 0,
+        chain: peer.origin(),
+        images: vec![("a".into(), None), ("b".into(), None)],
+        outcomes: Vec::new(),
+    };
+    let mut reordered = ordered.clone();
+    reordered.images.reverse();
+    let expected = Ok(ordered.encode(peer));
+    assert_eq!(
+        compare(&expected, &Ok(reordered.encode(peer))),
+        Some("image bytes or order")
+    );
+    reordered.cut += 1;
+    assert_eq!(
+        compare(&expected, &Ok(reordered.encode(peer))),
+        Some("served cut")
     );
 }
 
