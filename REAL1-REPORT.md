@@ -221,8 +221,40 @@ suffix from an archive. ACKs stop emitting acknowledged outcomes while
 retaining their small proof and verdict rows. The opt-in ledger starts
 empty, without a backfill of existing notes or legacy receipts.
 
+## Legacy and repository checks
+
+The deterministic HTTP comparison passed. It creates two stopped stores
+from the same empty deployment and holds the viewer, clock, store ID,
+release and row ID fixed. The judged numbered entry writes the note on
+one side and the ordinary engine mutation writes it on the other.
+The actual HTTP router serves each stopped store in turn on its own
+loopback listener. The test checks status, selected headers and exact
+response bytes for `/schema`, snapshot and streaming `/sync`, and
+`/m/replaceTitle` on both its first call and replay. Both sync modes
+also assert that the legacy client can see the note written by the
+numbered entry.
+
+```sh
+cd snapback4
+export CARGO_BUILD_JOBS=8 CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0
+mkdir -p target
+export SB6REAL1_LEGACY_FIXTURE
+SB6REAL1_LEGACY_FIXTURE=$(mktemp -d "$PWD/target/notes-legacy.XXXXXX")
+cargo test --offline --locked -p snapback4-core --lib prepare_numbered_legacy_http_fixtures -- --ignored
+cargo test --offline --locked -p snapback4 --bin snapback4 numbered_opt_in_preserves_legacy_route_bytes -- --ignored --test-threads=1
+```
+
+The existing controls and broader test suites are running. The
+`notes-walk` package format check and scoped rustfmt check passed.
+The package-wide Snapback 4 formatting command reported drift on 864
+paths, including unchanged files. The exact starting revision's
+`snapback4-core/examples/adoption_pause.rs` independently fails
+rustfmt. `./ref-check --verbose` passed.
+
 ## Commits
 
 - `bec50e7dcb` — H1.
 - `f719fc1059` — H2.
 - `b33e64a86f` — H3 storage and fencing.
+- `70c10f9f73` — SQLite cost sample and comparison store preparation.
+- Compare legacy HTTP bytes with and without numbered Notes — routed byte comparison.
