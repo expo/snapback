@@ -23,6 +23,68 @@ enum Call {
     Space,
 }
 
+// A transport failure makes the result uncertain. A refusal returned by the
+// worker is an ordinary typed store result.
+#[derive(Serialize, Deserialize)]
+enum WorkerRefusal {
+    KeyOutOfBounds { bytes: usize },
+    ReservedKey,
+    BatchOutOfBounds,
+    Superseded { requested: u64, recorded: u64 },
+    Busy,
+    Full,
+    HostFailure(String),
+    NotAByteStore,
+    UnsupportedFormat { version: u32 },
+    CannotRecover(String),
+}
+
+impl From<Refusal> for WorkerRefusal {
+    fn from(error: Refusal) -> Self {
+        match error {
+            Refusal::KeyOutOfBounds { bytes } => Self::KeyOutOfBounds { bytes },
+            Refusal::ReservedKey => Self::ReservedKey,
+            Refusal::BatchOutOfBounds => Self::BatchOutOfBounds,
+            Refusal::Superseded {
+                requested,
+                recorded,
+            } => Self::Superseded {
+                requested,
+                recorded,
+            },
+            Refusal::Busy => Self::Busy,
+            Refusal::Full => Self::Full,
+            Refusal::HostFailure(reason) => Self::HostFailure(reason),
+            Refusal::NotAByteStore => Self::NotAByteStore,
+            Refusal::UnsupportedFormat { version } => Self::UnsupportedFormat { version },
+            Refusal::CannotRecover(reason) => Self::CannotRecover(reason),
+        }
+    }
+}
+
+impl From<WorkerRefusal> for Refusal {
+    fn from(error: WorkerRefusal) -> Self {
+        match error {
+            WorkerRefusal::KeyOutOfBounds { bytes } => Self::KeyOutOfBounds { bytes },
+            WorkerRefusal::ReservedKey => Self::ReservedKey,
+            WorkerRefusal::BatchOutOfBounds => Self::BatchOutOfBounds,
+            WorkerRefusal::Superseded {
+                requested,
+                recorded,
+            } => Self::Superseded {
+                requested,
+                recorded,
+            },
+            WorkerRefusal::Busy => Self::Busy,
+            WorkerRefusal::Full => Self::Full,
+            WorkerRefusal::HostFailure(reason) => Self::HostFailure(reason),
+            WorkerRefusal::NotAByteStore => Self::NotAByteStore,
+            WorkerRefusal::UnsupportedFormat { version } => Self::UnsupportedFormat { version },
+            WorkerRefusal::CannotRecover(reason) => Self::CannotRecover(reason),
+        }
+    }
+}
+
 const CHILD_TEST: &str = "store_child::worker";
 const CHILD_MARKER: &str = "--skip=store_child_marker";
 
@@ -88,8 +150,8 @@ impl Process {
                 return Err(fail("store child closed its output"));
             }
             if let Some(json) = line.split_once('\u{1e}').map(|(_, suffix)| suffix) {
-                let answer: Result<T, String> = serde_json::from_str(json).map_err(fail)?;
-                return answer.map_err(fail);
+                let answer: Result<T, WorkerRefusal> = serde_json::from_str(json).map_err(fail)?;
+                return answer.map_err(Refusal::from);
             }
         }
     }
@@ -232,7 +294,7 @@ fn worker() {
 
 fn answer(out: &mut impl Write, result: Result<impl Serialize, Refusal>) {
     out.write_all(b"\x1e").unwrap();
-    write_line(out, &result.map_err(|error| error.to_string())).unwrap();
+    write_line(out, &result.map_err(WorkerRefusal::from)).unwrap();
 }
 
 fn write_line(out: &mut impl Write, value: &impl Serialize) -> Result<(), Refusal> {

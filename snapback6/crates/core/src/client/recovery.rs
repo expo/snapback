@@ -1,13 +1,8 @@
-use super::{Client, Error, Handle, Store};
-use crate::wire::{Installation, Submission, WriteId};
-
-/// The caller keeps this identity if the next admission does not return.
-/// Its number disambiguates retries that supply an already used write ID.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Candidate {
-    handle: Handle,
-    write_id: WriteId,
-}
+#[cfg(test)]
+use super::Faults;
+use super::{
+    Client, Durability, Error, Handle, Status, Store, WriteId, journal, notes::SOURCE, wire,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Admission {
@@ -16,90 +11,191 @@ pub enum Admission {
     Saved(Handle),
 }
 
-pub(super) struct Recovery {
-    candidate: Candidate,
-    found: bool,
-    certified: bool,
-}
-
-impl Recovery {
-    pub(super) fn inspect(
-        candidate: Candidate,
-        installation: Installation,
-        log: &[Submission],
-    ) -> Self {
-        let found = installation == candidate.handle.installation
-            && log.iter().any(|item| {
-                item.number == candidate.handle.number && item.write_id == candidate.write_id
-            });
-        Self {
-            candidate,
-            found,
-            certified: false,
-        }
-    }
-}
-
 impl<S: Store> Client<S> {
-    /// Identifies the next admission. Use the same write ID in that submission or Save,
-    /// and keep the candidate only while its result is unknown.
-    pub fn candidate(&self, write_id: WriteId) -> Result<Candidate, Error> {
-        self.check_writable()?;
-        Ok(Candidate {
-            handle: self.handle(self.tail.0.checked_add(1).ok_or(Error::Exhausted)?),
-            write_id,
-        })
-    }
-
-    /// Makes the readable image available while the host arranges certification.
-    pub fn open_recovering(
-        store: S,
-        new_installation: Installation,
-        incarnation: u64,
-        grant: u64,
-        candidate: Candidate,
-    ) -> Result<Self, Error> {
-        Self::open_inner(store, new_installation, incarnation, grant, Some(candidate))
-    }
-
-    /// Call after the host certifies the image read at open and before offering new work.
+    /// Makes the readable image durable and advances the strict acknowledgement.
     pub fn certify_open(&mut self) -> Result<(), Error> {
         self.check_authority()?;
-        if let Some(recovery) = &mut self.recovery {
-            recovery.certified = true;
+        if !self.certified_open || self.header.certified < self.header.decided {
+            self.apply(
+                self.certified_header(),
+                Durability::Strict,
+                vec![],
+                &[],
+                &[],
+            )?;
+            self.certified_open = true;
         }
         Ok(())
     }
 
-    pub fn recovered_admission(&self) -> Option<Admission> {
-        let recovery = self.recovery.as_ref()?;
-        if !recovery.certified {
-            Some(Admission::Unknown)
-        } else if recovery.found {
-            Some(Admission::Saved(recovery.candidate.handle))
-        } else {
-            Some(Admission::NotSaved)
+    /// Looks up an uncertain admission by the write ID the caller kept.
+    pub fn recovered_admission(&self, id: WriteId) -> Result<Admission, Error> {
+        self.check_authority()?;
+        let Some(handle) = self.pending_handle(id) else {
+            return Ok(Admission::NotSaved);
+        };
+        #[cfg(test)]
+        if self.faults == Faults::RecoverySaysSaved {
+            return Ok(Admission::Saved(handle));
         }
+        Ok(if self.certified_open {
+            Admission::Saved(handle)
+        } else {
+            Admission::Unknown
+        })
+    }
+
+    /// The submissions still in the reopened log, in number order.
+    pub fn pending_handles(&self) -> Result<Vec<Handle>, Error> {
+        self.check_authority()?;
+        Ok(self.handles.clone())
+    }
+
+    pub(super) fn pending_handle(&self, id: WriteId) -> Option<Handle> {
+        self.handles
+            .iter()
+            .find(|handle| handle.write_id == id)
+            .copied()
     }
 
     pub(super) fn check_writable(&self) -> Result<(), Error> {
         self.check_authority()?;
-        if self.recovery.as_ref().is_some_and(|open| !open.certified) {
+        if !self.certified_open {
             return Err(Error::AwaitingCertification);
         }
         Ok(())
     }
 
-    pub(super) fn hides_candidate(&self, handle: Handle) -> bool {
-        self.recovery
-            .as_ref()
-            .is_some_and(|open| !open.certified && open.candidate.handle == handle)
+    /// Reconstructs a handle for a number and a caller-kept write ID.
+    pub fn rebuild_handle(&self, number: u64, id: WriteId) -> Result<Handle, Error> {
+        self.check_authority()?;
+        self.rebuild(number, Some(id))
     }
 
-    #[cfg(test)]
-    pub(super) fn tell_before_certification(&mut self) {
-        if let Some(recovery) = &mut self.recovery {
-            recovery.certified = true;
+    /// Resolves a number in this installation. Prefer rebuilding with the write ID
+    /// when the number comes from a call whose admission was uncertain.
+    pub fn handle(&self, number: u64) -> Result<Handle, Error> {
+        self.check_authority()?;
+        self.rebuild(number, None)
+    }
+
+    fn rebuild(&self, number: u64, id: Option<WriteId>) -> Result<Handle, Error> {
+        let absent = Handle {
+            installation: self.header.installation,
+            number,
+            write_id: id.unwrap_or_else(|| wire::write_id(self.header.installation, number)),
+            identity: None,
+            legacy: false,
+        };
+        let found = if number > self.header.decided {
+            self.handles
+                .iter()
+                .find(|handle| handle.number == number)
+                .copied()
+        } else if number > 0 {
+            Some(match self.receipt(number)? {
+                Some((Some((write_id, identity)), _)) => Handle {
+                    write_id,
+                    identity,
+                    legacy: identity.is_none(),
+                    ..absent
+                },
+                // Older images stored only refusal reasons.
+                _ if id.is_none() => Handle {
+                    legacy: true,
+                    ..absent
+                },
+                _ => absent,
+            })
+        } else {
+            None
+        };
+        let Some(found) = found else {
+            return Ok(absent);
+        };
+        #[cfg(test)]
+        if self.faults == Faults::RecoverByNumber {
+            return Ok(found);
         }
+        Ok(if id.is_none_or(|id| found.write_id == id) {
+            found
+        } else {
+            absent
+        })
+    }
+
+    pub fn poll(&self, handle: Handle) -> Result<Status, Error> {
+        self.check_authority()?;
+        if handle.installation != self.header.installation {
+            return Ok(Status::Unknown);
+        }
+        if handle.identity.is_none() && !handle.legacy {
+            return Ok(Status::NotSaved);
+        }
+        if handle.number > self.header.decided {
+            if !self.handles.contains(&handle) {
+                return Ok(Status::NotSaved);
+            }
+            #[cfg(test)]
+            if matches!(
+                self.faults,
+                Faults::PollBeforeCertification | Faults::IgnorePollFence
+            ) {
+                return Ok(Status::Pending);
+            }
+            return Ok(if self.certified_open {
+                Status::Pending
+            } else {
+                Status::Unknown
+            });
+        }
+        if !self.certified_open {
+            return Ok(Status::Unknown);
+        }
+        let receipt = self.receipt(handle.number)?;
+        let reason = match receipt {
+            Some((Some(key), reason)) if key == (handle.write_id, handle.identity) => reason,
+            Some((None, reason)) if handle.legacy => reason,
+            None if handle.legacy => None,
+            _ => return Ok(Status::NotSaved),
+        };
+        #[cfg(test)]
+        if self.faults == Faults::RefusedAsAccepted {
+            return Ok(Status::Decided);
+        }
+        Ok(reason.map_or(Status::Decided, Status::Refused))
+    }
+
+    #[doc(hidden)]
+    pub fn has_intent(&self, handle: Handle) -> Result<bool, Error> {
+        self.check_authority()?;
+        if handle.installation != self.header.installation
+            || (handle.identity.is_none() && !handle.legacy)
+        {
+            return Ok(false);
+        }
+        let record = self.observe(
+            self.engine
+                .source_read_grant(SOURCE, self.grant)
+                .record(&journal::intent_name(handle.number))
+                .map_err(Error::from),
+        )?;
+        let Some(encoded) = record else {
+            return Ok(false);
+        };
+        let intent = journal::decode_intent(&encoded)?;
+        Ok(intent.submission.write_id == handle.write_id && intent.identity == handle.identity)
+    }
+
+    fn receipt(&self, number: u64) -> Result<Option<journal::Receipt>, Error> {
+        self.observe(
+            self.engine
+                .source_read_grant(SOURCE, self.grant)
+                .record(&journal::receipt_name(number))
+                .map_err(Error::from),
+        )?
+        .as_deref()
+        .map(journal::decode_receipt)
+        .transpose()
     }
 }

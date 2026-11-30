@@ -5,11 +5,17 @@ use crate::wire::{Outcome, Reply, Response};
 
 impl<S: Store> Client<S> {
     pub fn install(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        #[cfg(test)]
+        if self.faults == Faults::NeverInstall {
+            return Ok(());
+        }
         self.check_writable()?;
         let response = Response::decode(bytes)?;
-        if response.incarnation != self.header.incarnation
-            || response.installation != self.header.installation
-        {
+        let foreign = response.incarnation != self.header.incarnation
+            || response.installation != self.header.installation;
+        #[cfg(test)]
+        let foreign = foreign && self.faults != Faults::InstallForeign;
+        if foreign {
             return Err(Error::WrongPeer);
         }
         if response.cut < self.header.cut {
@@ -55,9 +61,12 @@ impl<S: Store> Client<S> {
         }
 
         let mut retirements = Vec::new();
-        let mut strict = false;
+        let strict = response
+            .outcomes
+            .iter()
+            .any(|(_, outcome)| matches!(outcome, Outcome::Refused(_)));
         let mut outcomes = response.outcomes.into_iter().peekable();
-        for item in &log[..retiring] {
+        for (item, handle) in log[..retiring].iter().zip(&self.handles) {
             let edit = item.edit()?;
             while outcomes
                 .peek()
@@ -79,32 +88,42 @@ impl<S: Store> Client<S> {
             {
                 return Err(Error::InvalidResponse);
             }
-            let receipt = if let Outcome::Refused(reason) = outcome {
-                strict = true;
-                Some((journal::refusal_name(item.number), [reason as u8]))
+            let reason = if let Outcome::Refused(reason) = outcome {
+                Some(reason)
             } else {
                 None
             };
-            retirements.push((journal::intent_name(item.number), receipt));
+            let receipt = journal::encode_receipt(item.write_id, handle.identity, reason);
+            retirements.push((
+                journal::intent_name(item.number),
+                journal::receipt_name(item.number),
+                receipt,
+            ));
         }
         let records: Vec<_> = retirements
             .iter()
-            .flat_map(|(intent, receipt)| {
+            .flat_map(|(intent, receipt, value)| {
                 [
-                    Some(RecordEdit::Delete { name: intent }),
-                    receipt
-                        .as_ref()
-                        .map(|(name, value)| RecordEdit::Put { name, value }),
+                    RecordEdit::Delete { name: intent },
+                    RecordEdit::Put {
+                        name: receipt,
+                        value,
+                    },
                 ]
-                .into_iter()
-                .flatten()
             })
             .collect();
         #[cfg(test)]
         let chain = self.chain_to_store(chain, retiring);
+        let decided = response.decided_through;
+        #[cfg(test)]
+        let decided = if self.faults == Faults::KeepFrontier {
+            self.header.decided
+        } else {
+            decided
+        };
         let next = Header {
             cut: response.cut,
-            decided: response.decided_through,
+            decided,
             chain,
             certified: if strict {
                 response.decided_through
@@ -113,6 +132,8 @@ impl<S: Store> Client<S> {
             },
             ..self.header
         };
+        #[cfg(test)]
+        let strict = strict && self.faults != Faults::RelaxedRefusal;
         let durability = if strict {
             Durability::Strict
         } else {
@@ -126,8 +147,29 @@ impl<S: Store> Client<S> {
             .collect();
         let deltas = response.images.into_iter().map(notes::delta).collect();
         // A refusal must survive loss of a relaxed suffix once the app can see it.
-        self.apply(next, durability, deltas, &records, &[])?;
+        #[cfg(test)]
+        let previous = if strict && self.faults == Faults::StaleAfterRefusal {
+            Some(self.window()?)
+        } else {
+            None
+        };
+        let applied = self.apply(next, durability, deltas, &records, &[]);
+        #[cfg(test)]
+        if self.faults == Faults::LiveAfterLostInstall && applied.is_err() && self.uncertain.get() {
+            self.header.certified = next.decided;
+            self.uncertain.set(false);
+        }
+        applied?;
+        #[cfg(test)]
+        {
+            self.previous_window = previous;
+        }
+        self.handles.drain(..retiring);
         self.pending.drain(..retiring);
+        #[cfg(test)]
+        if self.faults == Faults::InstallReportsError {
+            return Err(Error::InvalidResponse);
+        }
         #[cfg(test)]
         if self.faults == Faults::SkipAppendReplay {
             self.unreplayed = self

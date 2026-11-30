@@ -20,7 +20,7 @@ mod notes;
 #[path = "../../core/src/wire.rs"]
 pub mod wire;
 #[cfg(test)]
-pub use client::{Admission, Candidate, Client, Error, Handle, Op, Status};
+pub use client::{Admission, Client, Error, Handle, Op, Status};
 #[cfg(test)]
 pub use drafts::Draft;
 #[cfg(test)]
@@ -31,7 +31,11 @@ pub use notes::Note;
 mod stub;
 
 #[cfg(test)]
+mod doors;
+#[cfg(test)]
 mod events;
+#[cfg(test)]
+mod generator;
 #[cfg(test)]
 mod host;
 #[cfg(test)]

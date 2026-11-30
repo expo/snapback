@@ -50,7 +50,8 @@ impl Road {
         } else {
             [99; 16]
         };
-        self.client = Some(Client::open(store.clone(), id, INCARNATION, self.grant).unwrap());
+        self.client =
+            Some(Client::open_durable(store.clone(), id, INCARNATION, self.grant).unwrap());
         self.store = Some(store);
     }
 
@@ -344,7 +345,7 @@ fn pending_reopen(road: &mut Road) {
     let request_body = Request::decode(&request).unwrap();
     let saved = &request_body.run[0];
     assert_eq!(saved.edit().unwrap().id(), id);
-    let handle = road.client().handle(saved.number);
+    let handle = road.client().handle(saved.number).unwrap();
     road.status(handle, Status::Pending);
     road.phase("request & recovered handle");
     let response = road.server.respond(&request).unwrap();

@@ -1,7 +1,7 @@
 use crate::{Chain, Check, Edit, Row, Verdict, WriteId};
 use sha2::{Digest, Sha256};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Peer(pub u64, pub [u8; 16]);
 
 impl Peer {
@@ -9,9 +9,10 @@ impl Peer {
         hash(&[b"road1/chain", &self.1, &self.0.to_be_bytes()])
     }
 
-    fn encode(self, out: &mut Vec<u8>) {
-        number(out, self.0);
-        out.extend(self.1);
+    pub fn write_id(self, number: u64) -> WriteId {
+        hash(&[b"road1/write", &self.1, &number.to_be_bytes()])[..16]
+            .try_into()
+            .unwrap()
     }
 }
 
@@ -86,31 +87,12 @@ pub(crate) struct Request {
 }
 
 impl Request {
-    pub fn encode(&self, peer: Peer) -> Vec<u8> {
-        let mut out = vec![1];
-        peer.encode(&mut out);
-        number(&mut out, self.base);
-        number(&mut out, self.ack);
-        count(&mut out, self.entries.len());
-        for item in &self.entries {
-            number(&mut out, item.number);
-            out.extend(item.id);
-            out.extend(item.digest);
-            out.extend(item.chain);
-            bytes(&mut out, &item.operation);
-        }
-        out
-    }
-
-    pub fn decode(raw: &[u8], peer: Peer) -> Check<Self> {
+    pub fn decode(raw: &[u8]) -> Check<(Peer, Self)> {
         let mut input = Input(raw);
-        if raw.len() > 512 * 1024
-            || input.one()? != 1
-            || input.number()? != peer.0
-            || input.take(16)? != peer.1
-        {
-            return Err("invalid request peer or envelope".into());
+        if raw.len() > 512 * 1024 || input.one()? != 1 {
+            return Err("invalid request envelope".into());
         }
+        let peer = input.peer()?;
         let base = input.number()?;
         let ack = input.number()?;
         let n = input.count()?;
@@ -138,11 +120,11 @@ impl Request {
         if !input.0.is_empty() {
             return Err("request has trailing bytes".into());
         }
-        Ok(Self { base, ack, entries })
+        Ok((peer, Self { base, ack, entries }))
     }
 }
 
-#[derive(Clone)]
+#[derive(Debug)]
 pub(crate) struct Reply {
     pub tag: u8,
     pub base: u64,
@@ -154,32 +136,94 @@ pub(crate) struct Reply {
 }
 
 impl Reply {
-    pub fn encode(&self, peer: Peer) -> Vec<u8> {
-        let mut out = vec![2, self.tag];
-        peer.encode(&mut out);
-        for value in [self.base, self.cut, self.frontier] {
-            number(&mut out, value);
+    pub fn decode(raw: &[u8]) -> Check<(Peer, Self)> {
+        let mut input = Input(raw);
+        if raw.len() > 512 * 1024 || input.one()? != 2 {
+            return Err("invalid response envelope".into());
         }
-        out.extend(self.chain);
-        count(&mut out, self.images.len());
-        for (id, row) in &self.images {
-            bytes(&mut out, id.as_bytes());
-            out.push(u8::from(row.is_some()));
-            if let Some(row) = row {
-                bytes(&mut out, row.title.as_bytes());
-                bytes(&mut out, row.body.as_bytes());
+        let tag = input.one()?;
+        if tag > 2 {
+            return Err(format!("unknown response tag {tag}"));
+        }
+        let peer = input.peer()?;
+        let base = input.number()?;
+        let cut = input.number()?;
+        let frontier = input.number()?;
+        let chain = input.take(32)?.try_into().unwrap();
+        if base > cut || frontier > cut {
+            return Err("response cut precedes its base or frontier".into());
+        }
+        let count = input.count()?;
+        if count > 128 {
+            return Err(format!("response exceeds image limit with {count} images"));
+        }
+        let mut images = Vec::with_capacity(count);
+        for _ in 0..count {
+            let id = input.text()?;
+            if id.is_empty()
+                || id.len() > 128
+                || images.last().is_some_and(|(prior, _)| *prior >= id)
+            {
+                return Err("invalid response image order or id".into());
             }
+            let row = match input.one()? {
+                0 => None,
+                1 => {
+                    let title = input.text()?;
+                    let body = input.text()?;
+                    if title.len() > 64 || body.len() > 256 {
+                        return Err("response image exceeds its text limit".into());
+                    }
+                    Some(Row { title, body })
+                }
+                _ => return Err("invalid image presence tag".into()),
+            };
+            images.push((id, row));
         }
-        count(&mut out, self.outcomes.len());
-        for (number_value, verdict) in &self.outcomes {
-            number(&mut out, *number_value);
-            match verdict {
-                Verdict::Unchanged => out.push(1),
-                Verdict::Wrote => out.push(2),
-                Verdict::Refused(reason) => out.extend([3, *reason]),
+        let count = input.count()?;
+        if count > 192 {
+            return Err(format!(
+                "response exceeds outcome limit with {count} outcomes"
+            ));
+        }
+        let mut outcomes = Vec::with_capacity(count);
+        for _ in 0..count {
+            let number = input.number()?;
+            if number == 0
+                || number > frontier
+                || outcomes.last().is_some_and(|(prior, _)| *prior >= number)
+            {
+                return Err("invalid response outcome order or number".into());
             }
+            let verdict = match input.one()? {
+                1 => Verdict::Unchanged,
+                2 => Verdict::Wrote,
+                3 => {
+                    let reason = input.one()?;
+                    if !(1..=6).contains(&reason) {
+                        return Err("invalid refusal reason".into());
+                    }
+                    Verdict::Refused(reason)
+                }
+                _ => return Err("invalid outcome tag".into()),
+            };
+            outcomes.push((number, verdict));
         }
-        out
+        if !input.0.is_empty() || (tag != 0 && (!images.is_empty() || !outcomes.is_empty())) {
+            return Err("trailing or unexpected response fields".into());
+        }
+        Ok((
+            peer,
+            Self {
+                tag,
+                base,
+                cut,
+                frontier,
+                chain,
+                images,
+                outcomes,
+            },
+        ))
     }
 }
 
@@ -191,6 +235,10 @@ impl<'a> Input<'a> {
         self.0 = rest;
         Ok(part)
     }
+    fn peer(&mut self) -> Check<Peer> {
+        Ok(Peer(self.number()?, self.take(16)?.try_into().unwrap()))
+    }
+
     fn one(&mut self) -> Check<u8> {
         Ok(self.take(1)?[0])
     }
@@ -209,35 +257,10 @@ impl<'a> Input<'a> {
     }
 }
 
-fn number(out: &mut Vec<u8>, n: u64) {
-    out.extend(n.to_be_bytes());
-}
 fn count(out: &mut Vec<u8>, n: usize) {
     out.extend(u16::try_from(n).unwrap().to_be_bytes());
 }
 fn bytes(out: &mut Vec<u8>, value: &[u8]) {
     count(out, value.len());
     out.extend(value);
-}
-
-pub fn describe(bytes: Option<&[u8]>) -> String {
-    let Some(bytes) = bytes else {
-        return "no packet".into();
-    };
-    let mut input = Input(bytes);
-    if let Ok((tag, base, cut, frontier)) = (|| -> Check<_> {
-        if input.one()? != 2 {
-            return Err("wrong tag".into());
-        }
-        let tag = input.one()?;
-        input.take(24)?;
-        Ok((tag, input.number()?, input.number()?, input.number()?))
-    })() {
-        format!(
-            "reply {tag}, base {base}, cut {cut}, frontier {frontier}, {} bytes",
-            bytes.len()
-        )
-    } else {
-        format!("invalid reply, {} bytes", bytes.len())
-    }
 }

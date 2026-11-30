@@ -243,6 +243,13 @@ pub fn submission_digest(write_id: WriteId, operation: &[u8]) -> Hash {
     hash(&[b"road1/submission", &write_id, operation])
 }
 
+#[cfg(test)]
+pub(crate) fn constant_write_id(installation: Installation) -> WriteId {
+    hash(&[b"road1/write", &installation])[..16]
+        .try_into()
+        .unwrap()
+}
+
 pub(crate) fn write_id(installation: Installation, number: u64) -> WriteId {
     let mut id = [0; 16];
     id.copy_from_slice(&hash(&[b"road1/write", &installation, &number.to_be_bytes()])[..16]);

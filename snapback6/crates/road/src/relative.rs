@@ -288,7 +288,7 @@ fn h6_reopen_rebuilds_the_pending_projection() {
     both("rebase-reopen", |road| {
         let number = rebase_pending(road).number;
         road.reopen();
-        let handle = road.client().handle(number);
+        let handle = road.client().handle(number).unwrap();
         expect(road, "axb", true, None, &[(handle, Status::Pending)]);
         drain(road);
         expect(road, "axb", false, None, &[(handle, Status::Decided)]);
@@ -302,20 +302,26 @@ fn h7_save_reopens_at_either_side_of_one_commit() {
         type_text(road, "b");
         let mut before = road.copy_store("before-save");
         seed_server(&mut before.server);
-        let candidate = before.client().handle(1);
+        let candidate = before.client().handle(1).unwrap();
         expect(
             &mut before,
             "a",
             false,
             Some("b"),
-            &[(candidate, Status::Unknown)],
+            &[(candidate, Status::NotSaved)],
         );
         drain(&mut before);
 
         road.fault.set(Some(0));
         assert!(road.client().save(ID).is_err());
         road.reopen();
-        expect(road, "a", false, Some("b"), &[(candidate, Status::Unknown)]);
+        expect(
+            road,
+            "a",
+            false,
+            Some("b"),
+            &[(candidate, Status::NotSaved)],
+        );
         road.phase("before Save");
         let handle = save(road);
         road.committed("Save", 1, 0);

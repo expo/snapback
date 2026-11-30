@@ -1,4 +1,4 @@
-use super::{Candidate, Client, Edit, Error, Hash, Installation, Store, Submission};
+use super::{Client, Edit, Error, Hash, Installation, Store, Submission};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[allow(dead_code)]
@@ -15,6 +15,27 @@ pub(crate) enum Faults {
     SavedBeforeReturn,
     TellBeforeCertification,
     SplitSave,
+    LiveAfterLostInstall,
+    UnknownAsInvalidWire,
+    AdmitBeforeCertification,
+    ConstantDefaultId,
+    ZeroDefaultId,
+    PollBeforeCertification,
+    IgnorePollFence,
+    InstallForeign,
+    InstallReportsError,
+    RecoverySaysSaved,
+    RecoverByNumber,
+    DoubleAdmission,
+    OneEntry,
+    ConservativeAck,
+    NeverInstall,
+    KeepFrontier,
+    RefusedAsAccepted,
+    RelaxedRefusal,
+    DropSecond,
+    StaleAfterRefusal,
+    PersistRelaxedAck,
 }
 
 impl<S: Store> Client<S> {
@@ -24,18 +45,17 @@ impl<S: Store> Client<S> {
         installation: Installation,
         incarnation: u64,
         grant: u64,
-        candidate: Option<Candidate>,
+        durable: bool,
         faults: Faults,
     ) -> Result<Self, Error> {
-        let mut client = match candidate {
-            Some(candidate) => {
-                Self::open_recovering(store, installation, incarnation, grant, candidate)
-            }
-            None => Self::open(store, installation, incarnation, grant),
-        }?;
+        let mut client = Self::open_inner(store, installation, incarnation, grant, durable)?;
         client.faults = faults;
         if faults == Faults::TellBeforeCertification {
-            client.tell_before_certification();
+            client.certified_open = true;
+        }
+        if faults == Faults::DropSecond && client.handles.len() == 2 {
+            client.handles.pop();
+            client.pending.pop();
         }
         Ok(client)
     }
@@ -52,6 +72,11 @@ impl<S: Store> Client<S> {
                 ack
             }
             Faults::AckFromRelaxedHeader => self.header.decided,
+            Faults::OneEntry => {
+                run.truncate(1);
+                ack
+            }
+            Faults::ConservativeAck if !run.is_empty() => 0,
             _ => ack,
         };
         Ok((ack, run))

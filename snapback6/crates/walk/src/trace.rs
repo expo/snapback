@@ -49,6 +49,16 @@ pub(crate) fn decode(trace: &str) -> Vec<Event> {
         .collect()
 }
 
+impl Failure {
+    pub fn coordinates(&self) -> (u64, usize, usize) {
+        (
+            self.seed,
+            self.prefix.len(),
+            self.prefix.len() + self.drain.len(),
+        )
+    }
+}
+
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -73,16 +83,22 @@ pub(crate) struct Totals {
     pub images: usize,
     boundaries: usize,
     pub reaccepted: usize,
+    pub refused_rebase_cuts: usize,
 }
 
 impl Totals {
-    fn add(&mut self, world: World, events: usize) {
+    pub(crate) fn add(&mut self, world: World, events: usize) {
         self.walks += 1;
         self.events += events;
+        assert_eq!(
+            world.host.cuts, world.host.cuts_opened,
+            "a cut must reopen before the next cut"
+        );
         self.cuts += world.host.cuts;
         self.images += world.host.images;
         self.boundaries += world.host.boundaries;
         self.reaccepted += world.reaccepted;
+        self.refused_rebase_cuts += world.refused_rebase_cuts;
     }
 }
 

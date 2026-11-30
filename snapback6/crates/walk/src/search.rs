@@ -1,101 +1,18 @@
 use crate::{
     client::Faults as ClientFaults,
     events::{Event, WIDTH},
+    generator::generated,
     host::Kind,
     stub::Faults as ServerFaults,
     trace::{Totals, clean, decode, encode, replay},
-    world::Faults,
+    world::{Faults, World},
 };
 use Event::*;
 
+mod conformance;
+
 const DEFAULT_DEPTH: usize = 66;
 const MUTATION_BUDGET: u64 = 240;
-
-struct Random(u64);
-
-impl Random {
-    fn next(&mut self) -> u8 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1);
-        (self.0 >> 32) as u8
-    }
-}
-
-fn generated(seed: u64, depth: usize) -> Vec<Event> {
-    let mut random = Random(seed);
-    let mut out = Vec::new();
-    while out.len() < depth {
-        let choice = random.next() % 17;
-        let arg = random.next();
-        let mut run = match choice {
-            0 => vec![Other(arg % 8), Send, Request(0)],
-            1 => vec![Send, Request(2), Request(0), Response(0)],
-            2 => vec![Send, Request(0), Response(arg % 7)],
-            3 => vec![Other(0), Send, Request(0), Append(arg), Response(0)],
-            4 => vec![Type(arg), Save(random.next() & !7 | (arg & 7))],
-            5 => vec![Certify, Other(0), Append(arg), Append(arg.wrapping_sub(1))],
-            6 => vec![Replay(arg % 3), Request(5)],
-            7 => vec![Send, Replay(0), Request(5), Response(0)],
-            8 => vec![Send, Request(0), Response(6), Response(0)],
-            9 => vec![Kill, Arm(arg % 2 * 5 + 1), Reopen, Reopen, Certify],
-            10 => vec![
-                Arm([0, 5, 10, 15, 20, 25, 30, 35][usize::from(arg % 8)]),
-                Type(1),
-                Save(arg & !7),
-                Reopen,
-                Certify,
-            ],
-            11 => vec![
-                Type(1),
-                Arm([5, 10, 25][usize::from(arg % 3)]),
-                Save(arg & !7),
-                Reopen,
-                Certify,
-            ],
-            12 => vec![
-                Send,
-                Request(0),
-                Response(0),
-                Power(arg % 2 * 7),
-                Reopen,
-                Certify,
-            ],
-            13 => vec![
-                Send,
-                Request(0),
-                Response(0),
-                Type(arg),
-                Send,
-                Request(0),
-                Replay(1 + arg % 2),
-                Request(5),
-                Response(0),
-            ],
-            14 => vec![
-                Send,
-                Request((1 + arg % 5) * 8),
-                Other(random.next() % 8),
-                Send,
-                Request(0),
-                Response(0),
-            ],
-            15 => vec![
-                Send,
-                Request(3),
-                Other(arg % 8),
-                Send,
-                Request(0),
-                Request(4),
-                Response(3),
-                Response(0),
-                Response(4),
-            ],
-            _ => vec![Event::from_pair(random.next() % WIDTH, arg).unwrap()],
-        };
-        out.append(&mut run);
-    }
-    out.truncate(depth);
-    out
-}
 
 #[test]
 fn replay_event_list() {
@@ -156,6 +73,16 @@ fn seeded_walks() {
             clean(seed, &generated(seed, depth), kind, &mut totals);
         }
         println!("{} seeds 0..{seeds}, depth {depth}: {totals}", kind.name());
+        if kind == Kind::Native {
+            assert!(
+                totals.refused_rebase_cuts > 0,
+                "native walks did not cut after a refused rebase"
+            );
+            println!(
+                "native cuts after a refused first write, leaving its successor pending: {}",
+                totals.refused_rebase_cuts
+            );
+        }
     }
 }
 
@@ -177,6 +104,11 @@ fn native_store_call_boundaries() {
     for site in 0..5 {
         for phase in 3..8 {
             let seed = 5 * phase + site;
+            let trigger = if (site + phase) % 2 == 0 {
+                seed
+            } else {
+                seed + 40
+            };
             let mut history = vec![
                 Other(0),
                 Send,
@@ -191,7 +123,7 @@ fn native_store_call_boundaries() {
             if site == 1 {
                 history.push(Kill);
             }
-            history.push(Arm(seed));
+            history.push(Arm(trigger));
             history.push(match site {
                 0 => Save(3),
                 1 => Reopen,
@@ -199,7 +131,16 @@ fn native_store_call_boundaries() {
             });
             history.extend([Reopen, Certify]);
             let before = all.cuts;
-            clean(u64::from(seed), &history, Kind::Native, &mut all);
+            let kind = Kind::Native;
+            let mut world = World::new(kind, Faults::default()).unwrap();
+            for event in &history {
+                world.event(*event).unwrap();
+            }
+            let fired = world.host.fired();
+            assert_eq!(fired, [crate::events::trigger(trigger, true).unwrap().call]);
+            let mut drain_events = 0;
+            world.drain(|_| drain_events += 1).unwrap();
+            all.add(world, history.len() + drain_events);
             assert_eq!(
                 all.cuts - before,
                 1,
@@ -242,6 +183,25 @@ const CLIENT_MUTATIONS: &[ClientFaults] = &[
     ClientFaults::SavedBeforeReturn,
     ClientFaults::TellBeforeCertification,
     ClientFaults::SplitSave,
+    ClientFaults::LiveAfterLostInstall,
+    ClientFaults::UnknownAsInvalidWire,
+    ClientFaults::AdmitBeforeCertification,
+    ClientFaults::ConstantDefaultId,
+    ClientFaults::ZeroDefaultId,
+    ClientFaults::PollBeforeCertification,
+    ClientFaults::IgnorePollFence,
+    ClientFaults::InstallForeign,
+    ClientFaults::InstallReportsError,
+    ClientFaults::RecoverySaysSaved,
+    ClientFaults::RecoverByNumber,
+    ClientFaults::DoubleAdmission,
+    ClientFaults::NeverInstall,
+    ClientFaults::KeepFrontier,
+    ClientFaults::RefusedAsAccepted,
+    ClientFaults::RelaxedRefusal,
+    ClientFaults::DropSecond,
+    ClientFaults::StaleAfterRefusal,
+    ClientFaults::PersistRelaxedAck,
 ];
 const SERVER_MUTATIONS: &[ServerFaults] = &[
     ServerFaults::DecideGap,
@@ -250,12 +210,22 @@ const SERVER_MUTATIONS: &[ServerFaults] = &[
     ServerFaults::ForgetCollectedVerdict,
     ServerFaults::ReadFrontierBeforeDeciding,
     ServerFaults::SkipRetainedChain,
+    ServerFaults::AdoptIncarnation,
+    ServerFaults::IgnorePeer,
+    ServerFaults::ChainOnly,
+    ServerFaults::SkipDigest,
+    ServerFaults::TruncateNoteId,
+    ServerFaults::ExclusiveTitleLimit,
+    ServerFaults::SortByWriteId,
+    ServerFaults::InvertReplay,
+    ServerFaults::ConflictAccepted,
+    ServerFaults::RefuseSameWrite,
+    ServerFaults::ExecuteSameWrite,
+    ServerFaults::HistoricalRow,
 ];
 
-#[test]
-fn rejects_mutations() {
-    let mut missing = Vec::new();
-    let mutations = CLIENT_MUTATIONS
+fn mutations() -> impl Iterator<Item = Faults> {
+    CLIENT_MUTATIONS
         .iter()
         .map(|&client| Faults {
             client,
@@ -264,8 +234,13 @@ fn rejects_mutations() {
         .chain(SERVER_MUTATIONS.iter().map(|&server| Faults {
             server,
             ..Faults::default()
-        }));
-    for faults in mutations {
+        }))
+}
+
+#[test]
+fn rejects_mutations() {
+    let mut missing = Vec::new();
+    for faults in mutations() {
         let mut totals = Totals::default();
         let mut caught = None;
         for seed in 0..MUTATION_BUDGET {
@@ -346,4 +321,49 @@ fn soak() {
         clean(seed, &generated(seed, 80), Kind::Child, &mut totals);
     }
     println!("{totals}");
+}
+
+#[test]
+#[ignore = "measure every fault on the default schedules for each store"]
+fn mutation_margins() {
+    println!("fault\tfirst store/seed/depth/event\tmemory\tsqlite\tnative");
+    for faults in mutations() {
+        let mut first = None;
+        let mut counts = [0; 3];
+        for (index, (kind, limit, depth)) in [
+            (Kind::Memory, 64, DEFAULT_DEPTH),
+            (Kind::Child, 12, 40),
+            (Kind::Native, 8, 40),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for seed in 0..limit {
+                let result = replay(
+                    seed,
+                    &generated(seed, depth),
+                    kind,
+                    faults,
+                    &mut Totals::default(),
+                );
+                if let Err(finding) = result {
+                    counts[index] += 1;
+                    let (seed, depth, event) = finding.coordinates();
+                    first.get_or_insert_with(|| format!("{}/{seed}/{depth}/{event}", kind.name()));
+                }
+            }
+        }
+        let fault = if faults.client != ClientFaults::None {
+            format!("client.{:?}", faults.client)
+        } else {
+            format!("server.{:?}", faults.server)
+        };
+        println!(
+            "{fault}\t{}\t{}\t{}\t{}",
+            first.as_deref().unwrap_or("-"),
+            counts[0],
+            counts[1],
+            counts[2]
+        );
+    }
 }

@@ -1,8 +1,61 @@
 use exact_store_faults::{NativeCut, NativeOp};
-use std::{fs, os::unix::fs::MetadataExt, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    os::unix::fs::MetadataExt,
+    path::Path,
+};
 
 pub(crate) struct Medium {
     cut: NativeCut,
+}
+
+// Log files contain a large zero-filled allocation. Retain its length without
+// keeping a separate copy of the zero tail for every torn image.
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct FileImage(BTreeMap<String, (usize, Vec<u8>)>);
+
+impl FileImage {
+    fn compact(image: BTreeMap<String, Vec<u8>>) -> Self {
+        Self(
+            image
+                .into_iter()
+                .map(|(name, mut bytes)| {
+                    let length = bytes.len();
+                    bytes.truncate(
+                        bytes
+                            .iter()
+                            .rposition(|&byte| byte != 0)
+                            .map_or(0, |at| at + 1),
+                    );
+                    (name, (length, bytes))
+                })
+                .collect(),
+        )
+    }
+
+    pub fn restore(&self, root: &Path) {
+        for entry in fs::read_dir(root).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                fs::remove_dir_all(entry.path()).unwrap();
+            } else {
+                fs::remove_file(entry.path()).unwrap();
+            }
+        }
+        for (name, (length, bytes)) in &self.0 {
+            let path = root.join(name);
+            if name.ends_with('/') {
+                fs::create_dir_all(path).unwrap();
+            } else {
+                use std::io::Write;
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let mut file = fs::File::create(path).unwrap();
+                file.write_all(bytes).unwrap();
+                file.set_len(*length as u64).unwrap();
+            }
+        }
+    }
 }
 
 impl Medium {
@@ -39,30 +92,30 @@ impl Medium {
         let mut count = 0;
         let mut picked = None;
         self.cut.images(root, |image| {
-            // Index zero tries the earliest enumerated image. Other choices sample
-            // further byte, truncate and directory histories from the same prefix.
             if picked.is_none() || count <= usize::from(selection) {
                 picked = Some(image);
             }
             count += 1;
         });
-        for entry in fs::read_dir(root).unwrap() {
-            let entry = entry.unwrap();
-            if entry.file_type().unwrap().is_dir() {
-                fs::remove_dir_all(entry.path()).unwrap();
-            } else {
-                fs::remove_file(entry.path()).unwrap();
-            }
-        }
-        for (name, bytes) in picked.unwrap() {
-            let path = root.join(&name);
-            if name.ends_with('/') {
-                fs::create_dir_all(path).unwrap();
-            } else {
-                fs::create_dir_all(path.parent().unwrap()).unwrap();
-                fs::write(path, bytes).unwrap();
-            }
-        }
+        FileImage::compact(picked.unwrap()).restore(root);
         count
+    }
+
+    pub fn sweep(mut self, root: &Path, ops: &[NativeOp]) -> Vec<FileImage> {
+        let mut images = BTreeSet::new();
+        self.collect(root, &mut images);
+        for op in ops {
+            self.cut.step(op);
+            if op.changes() {
+                self.collect(root, &mut images);
+            }
+        }
+        images.into_iter().collect()
+    }
+
+    fn collect(&self, root: &Path, images: &mut BTreeSet<FileImage>) {
+        self.cut.images(root, |image| {
+            images.insert(FileImage::compact(image));
+        });
     }
 }

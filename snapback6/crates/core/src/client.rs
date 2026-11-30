@@ -1,8 +1,7 @@
 use crate::{
-    Draft, drafts,
     journal::{self, Header},
     notes::{self, Note, SOURCE},
-    wire::{self, Edit, Hash, Installation, RUN_LIMIT, Request, Submission, WriteId},
+    wire::{self, Edit, Hash, Installation, Request, Submission, WriteId},
 };
 use exact_collection::Engine;
 use exact_collection_api::{
@@ -11,12 +10,13 @@ use exact_collection_api::{
 use exact_store_api::{self as store, Store};
 use std::cell::Cell;
 
+#[path = "client/admission.rs"]
+mod admission;
 #[path = "client/install.rs"]
 mod install;
 #[path = "client/recovery.rs"]
 mod recovery;
-use recovery::Recovery;
-pub use recovery::{Admission, Candidate};
+pub use recovery::Admission;
 
 #[cfg(test)]
 #[path = "client/faults.rs"]
@@ -36,11 +36,30 @@ pub enum Op {
 pub struct Handle {
     installation: Installation,
     pub number: u64,
+    write_id: WriteId,
+    identity: Option<u64>,
+    legacy: bool,
 }
 
 impl Handle {
+    pub fn write_id(self) -> WriteId {
+        self.write_id
+    }
+
+    #[doc(hidden)]
+    pub fn admission_identity(self) -> Option<u64> {
+        self.identity.or(self.legacy.then_some(0))
+    }
+
+    pub fn installation(self) -> Installation {
+        self.installation
+    }
+
     pub fn note_id(self) -> String {
-        format!("note-{:016x}", self.number)
+        if self.legacy {
+            return format!("note-{:016x}", self.number);
+        }
+        format!("note-{:032x}", u128::from_be_bytes(self.write_id))
     }
 }
 
@@ -51,6 +70,7 @@ pub enum Status {
     Decided,
     Refused(wire::Refusal),
     Unknown,
+    NotSaved,
 }
 
 #[derive(Debug)]
@@ -70,6 +90,7 @@ pub enum Error {
     WindowLimit,
     MissingDraft,
     AwaitingCertification,
+    AdmissionUnknown,
 }
 
 impl From<wire::Invalid> for Error {
@@ -98,23 +119,35 @@ pub struct Client<S> {
     pending: Vec<Edit>,
     grant: u64,
     uncertain: Cell<bool>,
-    recovery: Option<Recovery>,
+    certified_open: bool,
+    handles: Vec<Handle>,
     #[cfg(test)]
     faults: Faults,
     #[cfg(test)]
     unreplayed: Vec<usize>,
+    #[cfg(test)]
+    previous_window: Option<Vec<Note>>,
 }
 
 impl<S: Store> Client<S> {
-    /// The caller supplies a fresh installation id for a new store and a fresh grant for
-    /// each open. Both stores are exclusively owned by the single caller of this client.
+    /// Opens the readable image. The caller supplies a fresh grant on each open.
     pub fn open(
         store: S,
         new_installation: Installation,
         incarnation: u64,
         grant: u64,
     ) -> Result<Self, Error> {
-        Self::open_inner(store, new_installation, incarnation, grant, None)
+        Self::open_inner(store, new_installation, incarnation, grant, false)
+    }
+
+    /// Use when the host guarantees the opened image already survived a barrier.
+    pub fn open_durable(
+        store: S,
+        new_installation: Installation,
+        incarnation: u64,
+        grant: u64,
+    ) -> Result<Self, Error> {
+        Self::open_inner(store, new_installation, incarnation, grant, true)
     }
 
     fn open_inner(
@@ -122,7 +155,7 @@ impl<S: Store> Client<S> {
         new_installation: Installation,
         incarnation: u64,
         grant: u64,
-        candidate: Option<Candidate>,
+        durable: bool,
     ) -> Result<Self, Error> {
         let engine =
             Engine::new_with_local_collections(&notes::SCHEMA, store).map_err(Error::Descriptor)?;
@@ -148,19 +181,33 @@ impl<S: Store> Client<S> {
         } else {
             journal::load(&engine.source_read_grant(SOURCE, grant), header)?
         };
-        let tail = log
-            .last()
-            .map_or((header.decided, header.chain), |s| (s.number, s.chain));
+        let tail = log.last().map_or((header.decided, header.chain), |s| {
+            (s.submission.number, s.submission.chain)
+        });
         let mut client = Self {
             engine,
             header,
             seq: resume.head,
             tail,
-            pending: log.iter().map(Submission::edit).collect::<Result<_, _>>()?,
+            pending: log
+                .iter()
+                .map(|item| item.submission.edit())
+                .collect::<Result<_, _>>()?,
             grant,
             uncertain: Cell::new(false),
-            recovery: candidate
-                .map(|candidate| Recovery::inspect(candidate, header.installation, &log)),
+            certified_open: fresh || durable,
+            handles: log
+                .iter()
+                .map(|item| Handle {
+                    installation: header.installation,
+                    number: item.submission.number,
+                    write_id: item.submission.write_id,
+                    identity: item.identity,
+                    legacy: item.identity.is_none(),
+                })
+                .collect(),
+            #[cfg(test)]
+            previous_window: None,
             #[cfg(test)]
             faults: Faults::default(),
             #[cfg(test)]
@@ -176,148 +223,6 @@ impl<S: Store> Client<S> {
             )?;
         }
         Ok(client)
-    }
-
-    pub fn draft(&self, note: &str) -> Result<Option<Draft>, Error> {
-        self.check_authority()?;
-        self.observe(
-            self.engine
-                .lookup(drafts::COLLECTION, &notes::key(note))
-                .map_err(Error::from),
-        )?
-        .map(Draft::decode)
-        .transpose()
-    }
-
-    pub fn type_draft(&mut self, note: &str, text: &str) -> Result<(), Error> {
-        self.check_writable()?;
-        wire::validate_id(note)?;
-        if text.len() > wire::APPEND_LIMIT {
-            return Err(Error::InvalidWire);
-        }
-        let delta = Draft {
-            note: note.to_owned(),
-            text: text.to_owned(),
-        }
-        .put();
-        if self.header.certified == self.header.decided {
-            let result = self.engine.apply_local(&[delta]);
-            return self.observe(result.map_err(Error::from));
-        }
-        // This strict barrier also covers the earlier relaxed header.
-        self.apply(
-            self.certified_header(),
-            Durability::Strict,
-            vec![],
-            &[],
-            &[delta],
-        )
-    }
-
-    pub fn save(&mut self, note: &str) -> Result<Handle, Error> {
-        self.save_inner(note, None)
-    }
-
-    pub fn save_with_write_id(&mut self, note: &str, id: WriteId) -> Result<Handle, Error> {
-        self.save_inner(note, Some(id))
-    }
-
-    fn save_inner(&mut self, note: &str, id: Option<WriteId>) -> Result<Handle, Error> {
-        self.check_writable()?;
-        let draft = self.draft(note)?.ok_or(Error::MissingDraft)?;
-        self.submit_inner(
-            Op::Append {
-                id: draft.note,
-                text: draft.text,
-            },
-            id,
-            &[drafts::remove(note)],
-        )
-    }
-
-    fn certified_header(&self) -> Header {
-        Header {
-            certified: self.header.decided,
-            ..self.header
-        }
-    }
-
-    pub fn submit(&mut self, op: Op) -> Result<Handle, Error> {
-        self.submit_inner(op, None, &[])
-    }
-
-    pub fn submit_with_write_id(&mut self, op: Op, id: WriteId) -> Result<Handle, Error> {
-        self.submit_inner(op, Some(id), &[])
-    }
-
-    fn submit_inner(
-        &mut self,
-        op: Op,
-        id: Option<WriteId>,
-        local: &[Delta],
-    ) -> Result<Handle, Error> {
-        self.check_writable()?;
-        if self.pending.len() == RUN_LIMIT {
-            return Err(Error::IntentLimit);
-        }
-        let handle = Handle {
-            installation: self.header.installation,
-            number: self.tail.0.checked_add(1).ok_or(Error::Exhausted)?,
-        };
-        let edit = match op {
-            Op::Add { title } => Edit::Add {
-                id: handle.note_id(),
-                title,
-            },
-            Op::Replace { id, title } => Edit::Replace { id, title },
-            Op::Remove { id } => Edit::Remove { id },
-            Op::Append { id, text } => Edit::Append { id, text },
-        };
-        let item = Submission::new(
-            handle.number,
-            id.unwrap_or_else(|| wire::write_id(handle.installation, handle.number)),
-            self.tail.1,
-            &edit,
-        )?;
-        let mut encoded = Vec::new();
-        item.encode(&mut encoded)?;
-        // Only expose the new handle and projection after the strict commit returns.
-        let admission = self.admit(item.number, encoded, local);
-        #[cfg(test)]
-        if self.faults == Faults::SavedBeforeReturn && admission.is_err() {
-            return Ok(handle);
-        }
-        admission?;
-        self.pending.push(edit);
-        self.tail = (item.number, item.chain);
-        Ok(handle)
-    }
-
-    fn admit(&mut self, number: u64, encoded: Vec<u8>, local: &[Delta]) -> Result<(), Error> {
-        let name = journal::intent_name(number);
-        let records = [RecordEdit::Put {
-            name: &name,
-            value: &encoded,
-        }];
-        #[cfg(test)]
-        if self.faults == Faults::SplitSave && !local.is_empty() {
-            self.apply(
-                self.certified_header(),
-                Durability::Strict,
-                vec![],
-                &records,
-                &[],
-            )?;
-            let result = self.engine.apply_local(local).map_err(Error::from);
-            return self.observe(result);
-        }
-        self.apply(
-            self.certified_header(),
-            Durability::Strict,
-            vec![],
-            &records,
-            local,
-        )
     }
 
     pub fn request(&self) -> Result<Vec<u8>, Error> {
@@ -336,60 +241,12 @@ impl<S: Store> Client<S> {
         .encode()?)
     }
 
-    /// Reconstruct a handle by its number within the reopened installation.
-    pub fn handle(&self, number: u64) -> Handle {
-        Handle {
-            installation: self.header.installation,
-            number,
-        }
-    }
-
-    pub fn poll(&self, handle: Handle) -> Result<Status, Error> {
-        self.check_authority()?;
-        if self.hides_candidate(handle) {
-            return Ok(Status::Unknown);
-        }
-        if handle.installation != self.header.installation
-            || handle.number == 0
-            || handle.number > self.tail.0
-        {
-            return Ok(Status::Unknown);
-        }
-        if handle.number > self.header.decided {
-            return Ok(Status::Pending);
-        }
-        let receipt = self.observe(
-            self.engine
-                .source_read_grant(SOURCE, self.grant)
-                .record(&journal::refusal_name(handle.number))
-                .map_err(Error::from),
-        )?;
-        let status = match receipt.as_deref() {
-            None => Status::Decided,
-            Some([reason]) => Status::Refused(wire::Refusal::from_byte(*reason)?),
-            Some(_) => return Err(Error::DamagedJournal),
-        };
-        Ok(status)
-    }
-
-    /// Reports whether this installation still holds the handle's durable intent.
-    #[doc(hidden)]
-    pub fn has_intent(&self, handle: Handle) -> Result<bool, Error> {
-        self.check_authority()?;
-        if handle.installation != self.header.installation {
-            return Ok(false);
-        }
-        self.observe(
-            self.engine
-                .source_read_grant(SOURCE, self.grant)
-                .record(&journal::intent_name(handle.number))
-                .map(|record| record.is_some())
-                .map_err(Error::from),
-        )
-    }
-
     pub fn window(&mut self) -> Result<Vec<Note>, Error> {
         self.check_authority()?;
+        #[cfg(test)]
+        if let Some(previous) = self.previous_window.take() {
+            return Ok(previous);
+        }
         let receipt = self
             .engine
             .open_for(self.grant, notes::demand())
@@ -422,6 +279,7 @@ impl<S: Store> Client<S> {
             &self.engine.source_read_grant(SOURCE, self.grant),
             self.header,
         ))
+        .map(|log| log.into_iter().map(|item| item.submission).collect())
     }
 
     fn observe<T>(&self, result: Result<T, Error>) -> Result<T, Error> {
@@ -463,7 +321,19 @@ impl<S: Store> Client<S> {
         } else {
             self.header.encode()
         };
-        let token = next.encode();
+        #[cfg(test)]
+        let stored =
+            if self.faults == Faults::PersistRelaxedAck && durability == Durability::Relaxed {
+                Header {
+                    certified: next.decided,
+                    ..next
+                }
+            } else {
+                next
+            };
+        #[cfg(not(test))]
+        let stored = next;
+        let token = stored.encode();
         let state = if expected == token {
             SourceState::Keep
         } else {

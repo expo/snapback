@@ -18,22 +18,36 @@ envelope is a packet error.
 
 Reply tags are sync (0), gap (1) and chain mismatch (2). A gap or
 mismatch returns the current cut, frontier and chain with empty images
-and outcomes. Outcome tags are accepted without a row write (1), accepted with a
-write (2), or refused (3).
+and outcomes. If the required images or outcomes exceed their envelope,
+the exchange refuses with `TooManyChanges` before changing the ledger.
+The in-process exchange returns that refusal outside the response packet.
+Outcome tags are accepted without a row write (1), accepted with a write (2),
+or refused (3).
 Refusal reasons are title too long (1), missing note (2), ID already
 exists (3), malformed operation (4), write ID conflict (5), and body
 too long (6). The append limit applies to the resulting UTF-8 byte length.
 
 The response carries the latest image or tombstone for every ID written
-after its base and at or before its served cut. The accepted write bit
-denotes the one partition. A response also carries the unacknowledged
+after its base and at or before its served cut. Additional images must
+also describe their key at that cut. Cuts increase with each decision and
+each other-writer change. A repeated cut names the same snapshot.
+The accepted write bit denotes the one partition. A response also carries the unacknowledged
 outcomes and the verdicts of any already acknowledged submissions
 presented again. Their numbered proofs and verdicts survive collection
 of the unacknowledged outcome records. The server checks the run's
 chain before using those verdicts. It fixes the row images, frontier
-and chain together while it has its single mutable turn. The next
-request only acknowledges a frontier certified by a strict client
-commit.
+and chain together while it has its single mutable turn. A request run
+is a nonempty prefix of the still-pending log when that log is nonempty.
+An acknowledgement may be at most the frontier certified by a strict client
+commit. The final acknowledgement carries that frontier.
+
+A write ID names one operation across numbers and installations. A fresh
+number with the same ID and digest is decided with the recorded verdict
+without executing the operation again. A response includes the key's current
+image if the recorded write bit is set and that image would otherwise be
+absent. A fresh number with a different digest for that ID is refused.
+A repeat of a number must prove the same chain before it gets the kept
+verdict.
 
 SHA-256 inputs are concatenated in order.
 

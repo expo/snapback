@@ -19,9 +19,14 @@ pub(crate) enum Event {
     Power(u8),
     Arm(u8),
     Read,
+    Retry,
+    NamedOther(u8),
+    RestartServer,
+    FinalAck,
+    ReopenDurable,
 }
 
-pub(crate) const WIDTH: u8 = 17;
+pub(crate) const WIDTH: u8 = 20;
 
 impl Event {
     pub fn from_pair(op: u8, arg: u8) -> Option<Self> {
@@ -43,6 +48,11 @@ impl Event {
             14 => Self::Power(arg),
             15 => Self::Arm(arg),
             16 => Self::Read,
+            17 => Self::Retry,
+            18 => Self::NamedOther(arg),
+            19 => Self::RestartServer,
+            20 => Self::FinalAck,
+            21 => Self::ReopenDurable,
             _ => return None,
         })
     }
@@ -66,6 +76,11 @@ impl Event {
             Self::Power(x) => (14, x),
             Self::Arm(x) => (15, x),
             Self::Read => (16, 0),
+            Self::Retry => (17, 0),
+            Self::NamedOther(x) => (18, x),
+            Self::RestartServer => (19, 0),
+            Self::FinalAck => (20, 0),
+            Self::ReopenDurable => (21, 0),
         }
     }
 }

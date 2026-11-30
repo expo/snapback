@@ -1,11 +1,15 @@
 #![forbid(unsafe_code)]
 
 mod client;
+mod image;
+mod observations;
 mod server;
 mod wire;
 
-pub use client::{Action, Commit, Model, Status, ViewRow};
-pub use server::Turn;
+pub use client::{Action, Model};
+pub use image::{Commit, CommitResult, HostFault, StoreTrace};
+pub use observations::{Admission, ClientError, Handle, Status, ViewRow};
+pub use server::{ServerError, Turn};
 
 use std::collections::BTreeMap;
 

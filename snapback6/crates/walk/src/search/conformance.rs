@@ -1,0 +1,146 @@
+use super::*;
+use crate::generator::full_log;
+
+#[test]
+fn allowed_wire_choices() {
+    for faults in [
+        Faults {
+            client: ClientFaults::OneEntry,
+            ..Faults::default()
+        },
+        Faults {
+            client: ClientFaults::ConservativeAck,
+            ..Faults::default()
+        },
+        Faults {
+            server: ServerFaults::SparseCuts,
+            ..Faults::default()
+        },
+        Faults {
+            server: ServerFaults::ExtraImages,
+            ..Faults::default()
+        },
+    ] {
+        let mut totals = Totals::default();
+        for seed in 0..64 {
+            replay(
+                seed,
+                &generated(seed, DEFAULT_DEPTH),
+                Kind::Memory,
+                faults,
+                &mut totals,
+            )
+            .unwrap_or_else(|finding| panic!("{faults:?}: {finding}"));
+        }
+        println!("{faults:?}: {totals}");
+    }
+    replay(
+        0,
+        &full_log(0),
+        Kind::Memory,
+        Faults {
+            client: ClientFaults::OneEntry,
+            ..Faults::default()
+        },
+        &mut Totals::default(),
+    )
+    .expect("a one-entry request budget must drain a full log");
+    for seed in 0..64 {
+        let mut world = World::plain(Kind::Memory).unwrap();
+        for step in generated(seed, DEFAULT_DEPTH) {
+            world
+                .event(step)
+                .unwrap_or_else(|why| panic!("doors-only seed {seed}: {why}"));
+        }
+        world
+            .drain(|_| {})
+            .unwrap_or_else(|why| panic!("doors-only seed {seed}: {why}"));
+    }
+    println!("doors-only server: 64 complete walks");
+}
+
+#[test]
+fn contract_bounds() {
+    let mut totals = Totals::default();
+    for seed in 0..4 {
+        clean(u64::from(seed), &full_log(seed), Kind::Memory, &mut totals);
+    }
+    for size in [128, 129] {
+        let mut world = World::new(Kind::Memory, Faults::default()).unwrap();
+        for row in 0..size {
+            world.event(NamedOther(row)).unwrap();
+        }
+        world.event(Append(7)).unwrap(); // The missing key must not consume an image slot.
+        for step in [Send, Request(0), Response(0)] {
+            world.event(step).unwrap();
+        }
+        let actual = world.blocked();
+        assert_eq!(actual, size == 129);
+        world.drain(|_| {}).unwrap();
+    }
+
+    let mut world = World::new(
+        Kind::Memory,
+        Faults {
+            client: ClientFaults::ConservativeAck,
+            ..Faults::default()
+        },
+    )
+    .unwrap();
+    for group in 0..4 {
+        let size = if group == 3 { 1 } else { 64 };
+        for arg in 0..size {
+            world.event(Remove(arg)).unwrap();
+        }
+        for step in [Send, Request(0), Response(0)] {
+            world.event(step).unwrap();
+        }
+        assert_eq!(world.blocked(), group == 3);
+    }
+    world.drain(|_| {}).unwrap();
+    println!("4 capacity walks and response boundaries at 128/129 images and 192/193 outcomes");
+}
+
+#[test]
+fn distinct_native_save_images() {
+    let mut world = World::new(Kind::Native, Faults::default()).unwrap();
+    let (steps, images) = world.save_images().unwrap();
+    assert!(steps > 1 && images > 2);
+    assert_eq!(world.host.cuts, images);
+    assert_eq!(world.host.cuts_opened, images);
+    println!("Save: {steps} changing file steps, {images} distinct images opened and judged");
+}
+
+#[test]
+fn provisional_reopen_retracts_before_certification() {
+    let mut world = World::new(Kind::Memory, Faults::default()).unwrap();
+    world.provisional_reopen().unwrap();
+    assert_eq!(world.host.cuts, 1);
+}
+
+#[test]
+fn maintenance_and_space_reach_the_host_stops() {
+    use crate::host::{Boundary, Call, Host, Stop, Trigger};
+    use exact_store_api::Store;
+    let mut host = Host::new(Kind::Native);
+    let (mut probe, _) = host.open().unwrap();
+    host.opened_image();
+    for call in [Call::Maintain, Call::Space] {
+        host.arm(Trigger {
+            call,
+            skip: 0,
+            stop: Stop::Power(Boundary::Return, 1),
+        });
+        let failed = if call == Call::Maintain {
+            probe.maintain().is_err()
+        } else {
+            probe.space().is_err()
+        };
+        assert!(failed && host.power_pending());
+        drop(probe);
+        host.stop();
+        (probe, _) = host.open().unwrap();
+        host.opened_image();
+    }
+    assert_eq!(host.fired(), [Call::Maintain, Call::Space]);
+}

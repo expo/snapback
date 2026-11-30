@@ -1,19 +1,25 @@
 use crate::{
-    Admission, Candidate, Client, Handle, Op,
+    Client, Handle,
     client::Faults as ClientFaults,
+    doors::{Doors, Plain},
     events::{Event, trigger},
     host::{Host, Kind, Probe},
-    stub::{Faults as ServerFaults, Server, Turn as ServerTurn},
-    wire,
+    stub::{Faults as ServerFaults, Server},
 };
-use notes_reference::{Action, Commit, Edit, Model, Turn};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use notes_reference::{Action, Edit, Model, WriteId};
+use std::collections::BTreeSet;
 
+mod actions;
+mod cuts;
 mod observations;
+mod transport;
 
-const PEER: u64 = 7;
-const INSTALLATION: [u8; 16] = [45; 16];
-const NOTES: [&str; 2] = ["a", "b"];
+use observations::client_error;
+use transport::{Packet, Queue};
+
+pub(crate) const INCARNATION: u64 = 7;
+pub(crate) const INSTALLATION: [u8; 16] = [45; 16];
+pub(crate) const SECOND_INSTALLATION: [u8; 16] = [46; 16];
 
 pub type Check<T = ()> = Result<T, String>;
 
@@ -23,87 +29,82 @@ pub(crate) struct Faults {
     pub server: ServerFaults,
 }
 
-type Packet = Vec<u8>;
-
-#[derive(Default)]
-struct Queue {
-    ready: VecDeque<Packet>,
-    late: VecDeque<Packet>,
-}
-
-impl Queue {
-    fn event(&mut self, arg: u8) -> Option<Packet> {
-        match (arg % 8) % 6 {
-            0 => self.ready.pop_front(),
-            1 => {
-                self.ready.pop_front();
-                None
-            }
-            2 => {
-                let copy = self.ready.front()?.clone();
-                self.ready.push_back(copy);
-                None
-            }
-            3 => {
-                let packet = self.ready.pop_front()?;
-                self.late.push_back(packet);
-                None
-            }
-            4 => self.late.pop_front(),
-            _ => self.ready.pop_back(),
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
-enum AppHandle {
-    Saved(Handle),
-    Unknown,
-    NotSaved,
+struct RecoveryProbe {
+    id: WriteId,
+    number: u64,
 }
 
 pub(crate) struct World {
     kind: Kind,
     faults: Faults,
     owner: Option<Client<Probe>>,
-    server: Server,
+    server: Box<dyn Doors>,
     model: Model,
     pub host: Host,
     grant: u64,
     step: u64,
     power: bool,
-    recovery: Option<(u64, Candidate)>,
-    handles: BTreeMap<u64, AppHandle>,
+    recovery: Option<RecoveryProbe>,
+    handles: Vec<Handle>,
+    drafts: BTreeSet<String>,
+    last_note: Option<String>,
+    last_explicit: Option<(WriteId, Action)>,
     requests: Queue,
     responses: Queue,
     archived: Vec<Packet>,
-    previously_accepted: BTreeSet<u64>,
-    reverted: BTreeSet<u64>,
+    last_response: Option<Packet>,
+    previously_accepted: BTreeSet<(u64, WriteId, u64)>,
+    reverted: BTreeSet<(u64, WriteId, u64)>,
     pub reaccepted: usize,
+    pub refused_rebase_cuts: usize,
+    refused_rebase: Option<u64>,
+    fence_probed: bool,
 }
 
 impl World {
     pub fn new(kind: Kind, faults: Faults) -> Check<Self> {
+        let mut server = Server::with_faults(INCARNATION, INSTALLATION, faults.server);
+        server.register_installation(SECOND_INSTALLATION);
+        Self::with_server(kind, faults, Box::new(server))
+    }
+
+    pub fn plain(kind: Kind) -> Check<Self> {
+        let mut server = Server::new(INCARNATION, INSTALLATION);
+        server.register_installation(SECOND_INSTALLATION);
+        Self::with_server(kind, Faults::default(), Box::new(Plain(server)))
+    }
+
+    pub fn with_server(kind: Kind, faults: Faults, server: Box<dyn Doors>) -> Check<Self> {
         let mut world = Self {
             kind,
             faults,
             owner: None,
-            server: Server::with_faults(PEER, INSTALLATION, faults.server),
-            model: Model::new(PEER, INSTALLATION),
+            server,
+            model: Model::new(INCARNATION, INSTALLATION),
             host: Host::new(kind),
             grant: 0,
             step: 0,
             power: false,
             recovery: None,
-            handles: BTreeMap::new(),
+            handles: vec![],
+            drafts: BTreeSet::from(["a".to_owned(), "b".to_owned()]),
+            last_note: None,
+            last_explicit: None,
             requests: Queue::default(),
             responses: Queue::default(),
             archived: vec![],
+            last_response: None,
             previously_accepted: BTreeSet::new(),
             reverted: BTreeSet::new(),
             reaccepted: 0,
+            refused_rebase_cuts: 0,
+            refused_rebase: None,
+            fence_probed: false,
         };
-        world.open()?;
+        world.model.register_installation(SECOND_INSTALLATION);
+        world.open(false)?;
+        world.rebuild(1, world.model.default_id(1))?;
         world.observe()?;
         Ok(world)
     }
@@ -112,54 +113,72 @@ impl World {
         self.step += 1;
         self.host.begin(self.step);
         match event {
-            Event::Kill => {
-                self.owner = None;
-            }
-            Event::Reopen => self.open()?,
+            Event::Kill => self.kill(),
+            Event::Reopen | Event::ReopenDurable => self.open(event == Event::ReopenDurable)?,
             Event::Certify => self.certify()?,
             Event::Power(selection) if self.kind == Kind::Native => {
-                self.owner = None;
-                self.host.power_cut(selection);
-                self.power = true;
+                self.kill();
+                self.cut(selection)?;
             }
-            Event::Send if self.owner.is_some() => self.send()?,
+            Event::Send | Event::FinalAck if self.owner.is_some() => {
+                self.send(event == Event::FinalAck)?
+            }
             Event::Request(arg) => {
                 if let Some(packet) = self.requests.event(arg) {
-                    self.deliver_request(packet, arg / 8)?;
+                    self.deliver_request(&packet, arg / 8)?;
                 }
             }
-            Event::Response(arg) if arg % 8 == 6 => self.corrupt_response(),
+            Event::Response(arg) if arg % 8 == 6 => self.corrupt_response(arg / 8),
             Event::Response(arg) => {
-                if self.writable()
+                if self.owner.is_some()
                     && let Some(packet) = self.responses.event(arg % 8)
                 {
                     self.deliver_response(&packet)?;
                 }
             }
             Event::Replay(arg) => self.replay_packet(arg),
-            Event::Other(arg) => self.other(arg)?,
-            Event::Add(arg) if self.writable() => self.action(arg, Action::Add(title(arg)))?,
-            Event::Replace(arg) if self.writable() => self.action(
-                arg,
-                Action::Edit(Edit::Replace(note(arg).into(), title(arg))),
+            Event::Other(arg) => {
+                let edit = self.other_edit(arg);
+                self.other(&edit)?;
+            }
+            Event::NamedOther(arg) => {
+                self.other(&Edit::Add(format!("row-{arg:03}"), "note".into()))?;
+            }
+            Event::RestartServer => self.server.restart(),
+            Event::Add(arg) if self.owner.is_some() => {
+                self.action(Self::write_id(arg), Action::Add(actions::title(arg)))?
+            }
+            Event::Replace(arg) if self.owner.is_some() => self.action(
+                Self::write_id(arg),
+                Action::Edit(Edit::Replace(self.note(arg), actions::title(arg))),
             )?,
-            Event::Remove(arg) if self.writable() => {
-                self.action(arg, Action::Edit(Edit::Remove(note(arg).into())))?
+            Event::Remove(arg) if self.owner.is_some() => {
+                self.action(
+                    Self::write_id(arg),
+                    Action::Edit(Edit::Remove(self.note(arg))),
+                )?;
             }
-            Event::Append(arg) if self.writable() => {
-                self.action(arg, Action::Edit(Edit::Append(note(arg).into(), text(arg))))?
+            Event::Append(arg) if self.owner.is_some() => {
+                self.action(
+                    Self::write_id(arg),
+                    Action::Edit(Edit::Append(self.note(arg), actions::text(arg))),
+                )?;
             }
-            Event::Type(arg) if self.writable() => {
-                self.action(arg, Action::Type(note(arg).into(), text(arg)))?
+            Event::Type(arg) if self.owner.is_some() => {
+                self.action(None, Action::Type(self.note(arg), actions::text(arg)))?;
             }
-            Event::Save(arg) if self.writable() => {
-                self.action(arg, Action::Save(note(arg).into()))?
+            Event::Save(arg) if self.owner.is_some() => {
+                self.action(Self::write_id(arg), Action::Save(self.note(arg)))?
+            }
+            Event::Retry if self.owner.is_some() => {
+                if let Some((id, action)) = self.last_explicit.clone() {
+                    self.action(Some(id), action)?;
+                }
             }
             _ => {}
         }
-        self.process_stop();
         self.observe()?;
-        self.process_stop();
+        self.process_stop()?;
         self.host.flush_trace();
         if let Event::Arm(arg) = event
             && let Some(trigger) = trigger(arg, self.kind == Kind::Native)
@@ -169,319 +188,181 @@ impl World {
         Ok(())
     }
 
-    fn writable(&self) -> bool {
-        self.owner.is_some() && self.recovery.is_none()
+    fn kill(&mut self) {
+        self.owner = None;
     }
 
-    fn open(&mut self) -> Check {
-        if self.owner.is_some() {
+    fn cut(&mut self, selection: u8) -> Check {
+        self.host.power_cut(selection);
+        self.recover_cut()
+    }
+
+    fn process_stop(&mut self) -> Check {
+        if self.host.power_pending() {
+            self.kill();
+            self.host.stop();
+            self.recover_cut()?;
+        } else if self.host.stopped() {
+            self.host.stop();
+        }
+        Ok(())
+    }
+
+    fn recover_cut(&mut self) -> Check {
+        self.power = true;
+        let rebased = self.refused_rebase.take();
+        let next_fault = self.host.pause();
+        self.open(false)?;
+        if self.owner.is_none() {
+            return Err("power-cut image did not reopen".into());
+        }
+        self.observe()?;
+        self.host.cuts_opened += 1;
+        if rebased == Some(self.model.live_cut()) && self.model.pending_count() == 1 {
+            self.refused_rebase_cuts += 1;
+        }
+        if let Some(trigger) = next_fault {
+            self.host.arm(trigger);
+        }
+        Ok(())
+    }
+
+    fn open(&mut self, known_durable: bool) -> Check {
+        if self.owner.is_some() && !self.model.fenced() {
             return Ok(());
         }
+        self.kill();
         let (probe, stamp) = match self.host.open() {
             Ok(answer) => answer,
-            Err(_) if self.host.stopped() || self.host.refused() => return Ok(()),
-            Err(error) => return Err(format!("host open failed: {error}")),
+            Err(error) => {
+                return self.model.observe_open_failure(
+                    &self.host.take_record(),
+                    client_error(crate::Error::Store(error)),
+                    true,
+                );
+            }
         };
-        let candidate = self.recovery.map(|(_, candidate)| candidate);
         self.grant += 1;
-        let client = Client::open_with_faults(
+        let durable = self.kind == Kind::Native || (self.kind == Kind::Memory && known_durable);
+        let client = match Client::open_with_faults(
             probe,
             INSTALLATION,
-            PEER,
+            INCARNATION,
             self.grant,
-            candidate,
+            durable,
             self.faults.client,
-        );
-        match client {
-            Ok(client) => {
-                self.model.reopen(stamp, self.power)?;
-                self.host.certified_image();
-                self.power = false;
-                self.owner = Some(client);
-                Ok(())
+        ) {
+            Ok(client) => client,
+            Err(error) => {
+                return self.model.observe_open_failure(
+                    &self.host.take_record(),
+                    client_error(error),
+                    false,
+                );
             }
-            Err(_) if self.host.stopped() || self.host.refused() => Ok(()),
-            Err(error) => Err(format!("client open failed: {error:?}")),
+        };
+        let trace = self.host.take_record();
+        if self.grant > 1 && !trace.commits.is_empty() {
+            return Err(format!("open issued commits: {:?}", trace.commits));
         }
+        self.model.reopen(stamp, self.power, durable, self.grant)?;
+        self.host.opened_image();
+        self.power = false;
+        self.owner = Some(client);
+        self.fence_probed = false;
+        if !self.model.certified() {
+            self.probe_fence()?;
+        }
+        Ok(())
     }
 
     fn certify(&mut self) -> Check {
-        let (Some(client), Some((attempt, _))) = (&mut self.owner, self.recovery) else {
-            return Ok(());
-        };
-        client
-            .certify_open()
-            .map_err(|error| format!("certify: {error:?}"))?;
-        let admission = client.recovered_admission();
-        let handle = match admission {
-            Some(Admission::Saved(handle)) => AppHandle::Saved(handle),
-            Some(Admission::NotSaved) => AppHandle::NotSaved,
-            _ => return Err(format!("certification did not resolve attempt {attempt}")),
-        };
-        self.handles.insert(attempt, handle);
-        self.recovery = None;
-        self.model.certify();
-        Ok(())
-    }
-
-    fn process_stop(&mut self) {
-        if self.host.stopped() {
-            self.owner = None;
-            self.power |= self.host.stop();
-        }
-    }
-
-    fn other(&mut self, arg: u8) -> Check {
-        let row = note(arg).into();
-        let edit = match arg % 4 {
-            0 => Edit::Add(row, "note".into()),
-            1 => Edit::Append(row, text(arg)),
-            2 => Edit::Replace(row, title(arg)),
-            _ => Edit::Remove(row),
-        };
-        let expected = self.model.other(&edit);
-        let actual = self.server.other(wire_edit(&edit)).is_ok();
-        if actual != expected {
-            return Err(format!("other writer verdict for {edit:?}"));
+        if let Some(client) = self.owner.as_mut() {
+            let actual = client.certify_open().map_err(client_error);
+            self.model.certify(&self.host.take_record(), actual)?;
         }
         Ok(())
     }
 
-    fn action(&mut self, arg: u8, action: Action) -> Check {
-        let client = self.owner.as_mut().unwrap();
-        let id = [arg; 16];
-        let candidate = client
-            .candidate(id)
-            .map_err(|error| format!("candidate: {error:?}"))?;
-        let actual = match &action {
-            Action::Type(note, text) => client.type_draft(note, text).map(|()| None),
-            Action::Add(title) => client
-                .submit_with_write_id(
-                    Op::Add {
-                        title: title.clone(),
-                    },
-                    id,
-                )
-                .map(Some),
-            Action::Edit(edit) => client.submit_with_write_id(op(edit), id).map(Some),
-            Action::Save(note) => client.save_with_write_id(note, id).map(Some),
-        };
-        let (host, _) = self.host.result();
-        let stamp = self.step;
-        let host = if self.host.stopped() && host == Commit::NoCall {
-            Commit::Lost {
-                image: stamp,
-                barrier: false,
-            }
-        } else if self.host.refused() && host == Commit::NoCall {
-            Commit::Refused
-        } else {
-            host
-        };
-        let typing = matches!(action, Action::Type(..));
-        self.model.action(stamp, id, action.clone(), host)?;
-        if typing {
-            if actual.is_ok() != matches!(host, Commit::Returned { .. }) {
-                return Err(format!("typing result {actual:?} disagrees with {host:?}"));
-            }
-        } else {
-            let got = actual.ok().flatten();
-            self.model.check_admission(stamp, got.is_some(), host)?;
-            let handle = if let Some(handle) = got {
-                AppHandle::Saved(handle)
-            } else if matches!(host, Commit::Lost { .. }) {
-                self.recovery = Some((stamp, candidate));
-                AppHandle::Unknown
-            } else {
-                AppHandle::NotSaved
-            };
-            self.handles.insert(stamp, handle);
-        }
-        Ok(())
+    fn other(&mut self, edit: &Edit) -> Check {
+        self.model.other(edit, || self.server.other(edit))
     }
 
-    fn send(&mut self) -> Check {
-        let packet = self.owner.as_ref().unwrap().request();
-        if self.recovery.is_some() {
-            return if packet.is_ok() {
-                Err("request sent before certification".into())
-            } else {
-                Ok(())
-            };
-        }
-        if self.host.stopped() || self.host.refused() {
-            return Ok(());
-        }
-        self.model.sent_request(packet.as_deref().ok())?;
-        let packet = packet.unwrap();
-        self.archived.push(packet.clone());
-        self.requests.ready.push_back(packet);
-        Ok(())
-    }
-
-    fn replay_packet(&mut self, arg: u8) {
-        let variant = self
-            .archived
-            .iter()
-            .rev()
-            .filter_map(|bytes| request_variant(bytes, arg.is_multiple_of(4), arg % 4 == 1))
-            .nth(usize::from(arg / 16));
-        if let Some(packet) = variant {
-            self.requests.ready.push_back(packet);
-        }
-    }
-
-    fn deliver_request(&mut self, packet: Packet, stop: u8) -> Check {
-        let (turn, site) = match stop % 6 {
-            0 => (Turn::Complete, ServerTurn::Complete),
-            1 => (
-                Turn::BeforeAcknowledgement,
-                ServerTurn::BeforeAcknowledgement,
-            ),
-            2 => (Turn::AfterAcknowledgement, ServerTurn::AfterAcknowledgement),
-            3 => (Turn::AfterDecision, ServerTurn::AfterDecision),
-            4 => (Turn::AfterSnapshot, ServerTurn::AfterSnapshot),
-            _ => (Turn::BeforeExposure, ServerTurn::BeforeExposure),
-        };
-        if let Some(reply) = self.model.delivered_request(&packet, turn, || {
-            if site == ServerTurn::Complete {
-                self.server.respond(&packet).ok()
-            } else {
-                self.server.respond_at(&packet, site).ok()
-            }
-        })? {
-            self.responses.ready.push_back(reply);
-        }
-        Ok(())
-    }
-
-    fn deliver_response(&mut self, packet: &[u8]) -> Check {
-        let result = self.owner.as_mut().unwrap().install(packet);
-        let (host, calls) = self.host.result();
-        let host = if (self.host.stopped() || self.host.refused()) && host == Commit::NoCall {
-            Commit::Refused
-        } else {
-            host
-        };
-        self.model.delivered_response(packet, host)?;
-        if calls > 1 {
-            return Err(format!("one install issued {calls} store commits"));
-        }
-        // Install's result does not select an expected view. It may refuse stale or
-        // mismatched input; the decoded traffic and host boundary select the image.
-        let _ = result;
-        Ok(())
+    pub fn blocked(&self) -> bool {
+        self.model.blocked()
     }
 
     pub fn drain(&mut self, mut record: impl FnMut(Event)) -> Check {
         self.host.disarm();
         self.draining(&mut record, Event::Reopen)?;
+        if self.owner.is_none() {
+            return Err("drain could not reopen the client".into());
+        }
         self.draining(&mut record, Event::Certify)?;
-        while !self.requests.ready.is_empty() {
-            self.draining(&mut record, Event::Request(0))?;
-        }
-        while !self.requests.late.is_empty() {
-            self.draining(&mut record, Event::Request(4))?;
-        }
-        while !self.responses.ready.is_empty() {
-            self.draining(&mut record, Event::Response(0))?;
-        }
-        while !self.responses.late.is_empty() {
-            self.draining(&mut record, Event::Response(4))?;
-        }
-        for _ in 0..3 {
-            for event in [Event::Send, Event::Request(0), Event::Response(0)] {
+        for (request, ready) in [(true, true), (true, false), (false, true), (false, false)] {
+            let arg = if ready { 0 } else { 4 };
+            let event = if request {
+                Event::Request(arg)
+            } else {
+                Event::Response(arg)
+            };
+            while {
+                let queue = if request {
+                    &self.requests
+                } else {
+                    &self.responses
+                };
+                !(if ready { &queue.ready } else { &queue.late }).is_empty()
+            } {
                 self.draining(&mut record, event)?;
             }
         }
-        self.model.quiet()
+        let limit = self.model.pending_count() + 2;
+        let mut bounded = false;
+        for _ in 0..limit {
+            if self.model.settled() {
+                break;
+            }
+            let before = (self.model.pending_count(), self.model.live_cut());
+            self.exchange(&mut record, Event::Send)?;
+            if self.model.blocked() {
+                bounded = true;
+                break;
+            }
+            let after = (self.model.pending_count(), self.model.live_cut());
+            if after.0 >= before.0 && after.1 <= before.1 {
+                return Err(format!("drain made no progress at pending/cut {before:?}"));
+            }
+        }
+        if !bounded {
+            self.model.quiet()?;
+            if self.model.needs_final_ack() {
+                self.draining(&mut record, Event::Certify)?;
+            }
+            self.exchange(&mut record, Event::FinalAck)?;
+            self.model.quiet()?;
+        }
+        self.draining(&mut record, Event::Kill)?;
+        self.draining(&mut record, Event::Reopen)?;
+        if self.owner.is_none() {
+            return Err("drain could not reopen the client".into());
+        }
+        self.draining(&mut record, Event::Certify)?;
+        if !bounded {
+            self.model.quiet()?;
+        }
+        Ok(())
+    }
+
+    fn exchange(&mut self, record: &mut impl FnMut(Event), send: Event) -> Check {
+        for event in [send, Event::Request(0), Event::Response(0)] {
+            self.draining(record, event)?;
+        }
+        Ok(())
     }
 
     fn draining(&mut self, record: &mut impl FnMut(Event), event: Event) -> Check {
         record(event);
         self.event(event)
     }
-
-    pub fn corrupt_response(&mut self) {
-        if let Some(packet) = self.responses.ready.pop_front() {
-            let mut packet = packet;
-            packet[50] ^= 1;
-            self.responses.ready.push_front(packet);
-        }
-    }
-}
-
-fn note(arg: u8) -> &'static str {
-    NOTES[usize::from(usize::from(arg) % 8 == 7)]
-}
-fn text(arg: u8) -> String {
-    if arg.is_multiple_of(19) {
-        "é".repeat(128)
-    } else {
-        ['a', 'b', 'c', 'd'][usize::from(arg % 4)].into()
-    }
-}
-fn title(arg: u8) -> String {
-    if arg.is_multiple_of(7) {
-        "é".repeat(33)
-    } else {
-        format!("title {arg}")
-    }
-}
-
-fn wire_edit(edit: &Edit) -> wire::Edit {
-    match edit {
-        Edit::Add(id, title) => wire::Edit::Add {
-            id: id.clone(),
-            title: title.clone(),
-        },
-        Edit::Replace(id, title) => wire::Edit::Replace {
-            id: id.clone(),
-            title: title.clone(),
-        },
-        Edit::Remove(id) => wire::Edit::Remove { id: id.clone() },
-        Edit::Append(id, text) => wire::Edit::Append {
-            id: id.clone(),
-            text: text.clone(),
-        },
-    }
-}
-
-fn op(edit: &Edit) -> Op {
-    match edit {
-        Edit::Add(_, title) => Op::Add {
-            title: title.clone(),
-        },
-        Edit::Replace(id, title) => Op::Replace {
-            id: id.clone(),
-            title: title.clone(),
-        },
-        Edit::Remove(id) => Op::Remove { id: id.clone() },
-        Edit::Append(id, text) => Op::Append {
-            id: id.clone(),
-            text: text.clone(),
-        },
-    }
-}
-
-// Change only the on-wire run or chain. The reference and stub both see the
-// altered packet as a network input, independently of how it was produced.
-fn request_variant(packet: &[u8], later_only: bool, wrong_chain: bool) -> Option<Vec<u8>> {
-    let mut output = packet.to_vec();
-    let count = u16::from_be_bytes(output[41..43].try_into().unwrap());
-    if later_only {
-        if count < 2 {
-            return None;
-        }
-        let first_len = usize::from(u16::from_be_bytes(output[131..133].try_into().unwrap()));
-        output.drain(43..133 + first_len);
-        output[41..43].copy_from_slice(&(count - 1).to_be_bytes());
-    }
-    if wrong_chain {
-        if count == 0 {
-            return None;
-        }
-        output[99] ^= 1;
-    }
-    Some(output)
 }
