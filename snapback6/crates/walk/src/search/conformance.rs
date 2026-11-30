@@ -20,6 +20,11 @@ fn allowed_wire_choices() {
             server: ServerFaults::ExtraImages,
             ..Faults::default()
         },
+        // Cuts the reference is not told about: three apart for another writer.
+        Faults {
+            server: ServerFaults::IrregularCuts,
+            ..Faults::default()
+        },
         // K7: further true outcomes, and a clear write bit for an unchanged row.
         Faults {
             server: ServerFaults::ExtraOutcome,

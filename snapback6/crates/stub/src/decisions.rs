@@ -202,7 +202,15 @@ impl Data {
         }
         self.validate_title(&edit)
             .map_err(Error::OtherWriterRefused)?;
-        let cut = self.cut.checked_add(self.stride).ok_or(Error::Exhausted)?;
+        #[cfg(test)]
+        let step = match self.faults {
+            Faults::IrregularCuts => self.stride + 2,
+            Faults::StaleCut => 0,
+            _ => self.stride,
+        };
+        #[cfg(not(test))]
+        let step = self.stride;
+        let cut = self.cut.checked_add(step).ok_or(Error::Exhausted)?;
         self.execute(edit, cut).map_err(Error::OtherWriterRefused)?;
         self.cut = cut;
         Ok(())

@@ -109,9 +109,6 @@ impl World {
             fence_probed: false,
         };
         world.model.register_installation(SECOND_INSTALLATION);
-        if faults.server == ServerFaults::SparseCuts {
-            world.model.cut_spacing(2);
-        }
         world.open(false)?;
         world.observe()?;
         Ok(world)

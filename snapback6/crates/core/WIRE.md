@@ -58,7 +58,8 @@ session negotiation, transport authentication or replacement frames.
    frontier or above the request's base, is refused as a wrong base and
    changes nothing. A cut names one snapshot: cuts increase with each
    decision and each other-writer change, and a repeated cut names the same
-   snapshot. How far apart cuts are is the server's choice.
+   snapshot. A fresh server is at cut 0; how far apart later cuts are is the
+   server's choice.
 3. **The run.** An empty run is legal. A run's first number is not zero
    (a packet error). If it is above the frontier plus one, or the numbers are
    not consecutive, the reply is a gap. Each submission's digest must be the

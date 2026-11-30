@@ -273,6 +273,7 @@ const SERVER_MUTATIONS: &[ServerFaults] = &[
     ServerFaults::RejectFullRequest,
     ServerFaults::RestartLosesDecisions,
     ServerFaults::RowReasonFirst,
+    ServerFaults::StaleCut,
 ];
 
 fn mutations() -> impl Iterator<Item = Faults> {

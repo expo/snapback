@@ -319,10 +319,6 @@ impl Model {
         ))
     }
 
-    pub fn cut_spacing(&mut self, spacing: u64) {
-        self.server.cut_spacing(spacing);
-    }
-
     pub fn delivered_request(
         &mut self,
         packet: &[u8],
