@@ -351,6 +351,18 @@ fn application_inputs() -> Vec<Vec<Event>> {
         ],
         vec![Arm(7), Add(1)],
         vec![Arm(12), Add(1)],
+        // Two write IDs replace one note with the same title; the second changes nothing.
+        vec![
+            Other(0),
+            Replace(9),
+            Send,
+            Request(0),
+            Response(0),
+            Replace(137),
+            Send,
+            Request(0),
+            Response(0),
+        ],
     ];
     let mut multiple = vec![Other(0), Other(76), Add(1), Append(2)];
     multiple.extend(EXCHANGE);
@@ -367,20 +379,63 @@ fn application_inputs() -> Vec<Vec<Event>> {
         Second(5),
     ]);
     inputs.push(multiple);
+    // The same two clients in other orders, one across a reopen of the first.
+    let orders: [&[Event]; 3] = [
+        &[
+            Second(0),
+            Second(4),
+            Second(3),
+            Second(2),
+            Second(5),
+            Other(3),
+            Second(2),
+        ],
+        &[
+            Second(0),
+            Second(1),
+            Second(2),
+            Second(4),
+            Second(2),
+            Second(3),
+            Second(2),
+            Second(5),
+        ],
+        &[
+            Kill,
+            Reopen,
+            Certify,
+            Second(0),
+            Second(3),
+            Second(2),
+            Second(4),
+            Second(2),
+            Second(5),
+        ],
+    ];
+    for order in orders {
+        let mut multiple = vec![Other(0), Other(76), Add(1), Append(2)];
+        multiple.extend(EXCHANGE);
+        multiple.extend(order);
+        multiple.extend(EXCHANGE);
+        inputs.push(multiple);
+    }
 
-    let mut full = vec![Other(0), Add(127)];
-    full.extend(EXCHANGE);
-    full.extend(full_log(0)[..64].iter().copied());
-    full.extend([
-        Retry,
-        Save(1),
-        Type(1),
-        Save(1),
-        Send,
-        Request(0),
-        Response(0),
-    ]);
-    inputs.push(full);
+    // A full log: a retry of a pending id, Save with and without a draft, in
+    // several orders and fills, one across a reopen.
+    let tails: [&[Event]; 4] = [
+        &[Retry, Save(1), Type(1), Save(1)],
+        &[Type(1), Save(1), Retry, Save(1)],
+        &[Kill, Reopen, Certify, Retry, Save(1), Type(1), Save(1)],
+        &[Save(1), Retry, Type(1), Retry, Save(1)],
+    ];
+    for (seed, tail) in [0, 5, 9, 17].into_iter().zip(tails) {
+        let mut full = vec![Other(0), Add(127)];
+        full.extend(EXCHANGE);
+        full.extend(full_log(seed)[..64].iter().copied());
+        full.extend(tail);
+        full.extend([Send, Request(0), Response(0)]);
+        inputs.push(full);
+    }
 
     // A kept refusal holds its operation after reopening and takes one slot.
     let mut retained = vec![

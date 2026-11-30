@@ -238,6 +238,18 @@ impl Data {
                 .map_err(|_| Refusal::MalformedOperation)
                 .and_then(|edit| {
                     self.evaluations += 1;
+                    #[cfg(test)]
+                    if self.faults == Faults::RowReasonFirst {
+                        let present = self
+                            .rows
+                            .get(edit.id())
+                            .is_some_and(|(_, row)| row.is_some());
+                        match edit {
+                            Edit::Add { .. } if present => return Err(Refusal::AlreadyExists),
+                            Edit::Replace { .. } if !present => return Err(Refusal::MissingNote),
+                            _ => {}
+                        }
+                    }
                     self.validate_title(&edit)?;
                     self.execute(edit, self.cut)
                 });

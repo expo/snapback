@@ -82,6 +82,7 @@ pub(crate) enum Faults {
     SecondaryZeroBase,
     RejectFullRequest,
     RestartLosesDecisions,
+    RowReasonFirst,
 }
 
 #[cfg(test)]
