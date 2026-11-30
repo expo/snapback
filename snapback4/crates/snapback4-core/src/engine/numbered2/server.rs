@@ -1,4 +1,4 @@
-//! The same Notes server for the engine tests and standalone conformance harness.
+//! The Notes server shared by the engine tests, conformance harness, and development carriage.
 
 use std::path::{Path, PathBuf};
 
@@ -24,7 +24,8 @@ pub(super) enum Exchange<'a> {
 
 pub(super) struct Server {
     pub(super) store: Option<Store>,
-    directory: Directory,
+    path: PathBuf,
+    _temporary: Option<Directory>,
     open: Open,
 }
 
@@ -40,10 +41,6 @@ impl Directory {
         ));
         std::fs::create_dir(&path).unwrap();
         Self(path)
-    }
-
-    fn open(&self, open: Open) -> Store {
-        open(&self.0.join("notes.sqlite")).unwrap()
     }
 }
 
@@ -64,7 +61,8 @@ impl Server {
         position: u64,
     ) -> Self {
         let directory = Directory::new(parent);
-        let mut store = directory.open(open);
+        let path = directory.0.join("notes.sqlite");
+        let mut store = open(&path).unwrap();
         let tx = store.transaction().unwrap();
         Ledger(tx.test_support_conn())
             .initialize(incarnation, limits, position)
@@ -72,43 +70,107 @@ impl Server {
         tx.commit().unwrap();
         Self {
             store: Some(store),
-            directory,
+            path,
+            _temporary: Some(directory),
             open,
         }
     }
 
+    pub(super) fn open_persistent(
+        directory: &Path,
+        open: Open,
+        incarnation: u64,
+        limits: Limits,
+    ) -> Result<Self> {
+        let path = directory.join("notes.sqlite");
+        if !path
+            .try_exists()
+            .map_err(|error| RuntimeError::Store(format!("{}: {error}", path.display())))?
+        {
+            let mut entries = std::fs::read_dir(directory).map_err(|error| {
+                RuntimeError::Store(format!("{}: {error}", directory.display()))
+            })?;
+            if entries.next().is_some() {
+                return Err(RuntimeError::Store(format!(
+                    "{} contains files but no notes.sqlite ledger",
+                    directory.display()
+                )));
+            }
+        }
+
+        let mut store = open(&path)?;
+        let tx = store.transaction()?;
+        let conn = tx.test_support_conn();
+        let ledger = Ledger(conn);
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = '_road2_head')",
+            [],
+            |row| row.get(0),
+        )?;
+        if exists {
+            let saved = ledger.head()?;
+            for (name, stored, supplied) in [
+                ("incarnation", saved.incarnation, incarnation),
+                ("run", saved.limits.run.into(), limits.run.into()),
+                ("kept", saved.limits.kept.into(), limits.kept.into()),
+                ("rows", saved.limits.rows.into(), limits.rows.into()),
+                ("gone", saved.limits.gone.into(), limits.gone.into()),
+            ] {
+                if stored != supplied {
+                    return Err(RuntimeError::Store(format!(
+                        "ledger {name} differs: stored {stored}, supplied {supplied}"
+                    )));
+                }
+            }
+        } else {
+            ledger.initialize(incarnation, limits, 0)?;
+        }
+        tx.commit()?;
+        Ok(Self {
+            store: Some(store),
+            path,
+            _temporary: None,
+            open,
+        })
+    }
+
     pub(super) fn register(&mut self, installation: Installation) {
-        let tx = self.store.as_mut().unwrap().transaction().unwrap();
+        self.try_register(installation).unwrap();
+    }
+
+    pub(super) fn try_register(&mut self, installation: Installation) -> Result<()> {
+        let tx = self.store.as_mut().unwrap().transaction()?;
         let ledger = Ledger(tx.test_support_conn());
-        let incarnation = ledger.head().unwrap().incarnation;
-        ledger
-            .register(installation, genesis(installation, incarnation))
-            .unwrap();
-        tx.commit().unwrap();
+        let incarnation = ledger.head()?.incarnation;
+        ledger.register(installation, genesis(installation, incarnation))?;
+        tx.commit()
     }
 
     pub(super) fn exchange(&mut self, call: Exchange<'_>, commit: bool) -> Vec<u8> {
+        self.try_exchange(call, commit).unwrap()
+    }
+
+    pub(super) fn try_exchange(&mut self, call: Exchange<'_>, commit: bool) -> Result<Vec<u8>> {
         // The reply and its effects share the store's existing writer snapshot.
         // @ref LLP 3000.043#4-the-wire-a-response-says-what-it-includes — hold the reply snapshot inside the authority transaction.
-        let tx = self.store.as_mut().unwrap().transaction().unwrap();
+        let tx = self.store.as_mut().unwrap().transaction()?;
         let ledger = Ledger(tx.test_support_conn());
-        let head = ledger.head().unwrap();
+        let head = ledger.head()?;
         let reply = match call {
             Exchange::Request(bytes) => request(&ledger, head, bytes),
             Exchange::Other(bytes) => other(&ledger, head, bytes),
-        }
-        .unwrap();
+        }?;
         if commit {
-            tx.commit().unwrap();
+            tx.commit()?;
         } else {
-            tx.rollback().unwrap();
+            tx.rollback()?;
         }
-        reply
+        Ok(reply)
     }
 
     pub(super) fn restart(&mut self) {
         drop(self.store.take());
-        self.store = Some(self.directory.open(self.open));
+        self.store = Some((self.open)(&self.path).unwrap());
     }
 }
 

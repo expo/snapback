@@ -6,6 +6,7 @@ pub(super) type Installation = [u8; 16];
 pub(super) type Chain = [u8; 32];
 pub(super) const TITLE_MAX: usize = 64;
 pub(super) const BODY_MAX: usize = 256;
+const OP_MAX: usize = 1 + 2 + 128 + 2 + 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -82,6 +83,11 @@ pub(super) struct Request<'a> {
 }
 
 impl<'a> Request<'a> {
+    pub(super) fn max_encoded_len(run: u16) -> usize {
+        let header = 1 + 8 + 16 + 8 + 8 + 8 + 32 + 2;
+        header + usize::from(run) * (2 + OP_MAX)
+    }
+
     pub(super) fn decode(bytes: &'a [u8], run: u16) -> Option<Self> {
         let mut reader = Reader(bytes);
         if reader.byte()? != 1 {
@@ -100,7 +106,7 @@ impl<'a> Request<'a> {
         let last = predecessor.checked_add(u64::from(count))?;
         let mut ops = Vec::new();
         for _ in 0..count {
-            ops.push(reader.blob(4229)?);
+            ops.push(reader.blob(OP_MAX)?);
         }
         reader.0.is_empty().then_some(Self {
             incarnation,
