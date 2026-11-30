@@ -22,12 +22,26 @@ pub(super) struct Encoded {
     pub bytes: Vec<u8>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Schedule<'a> {
+    Complete,
+    OtherBeforeSnapshot(&'a Edit),
+    Stop(StopState),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum StopState {
+    Rollback,
+    CommitPrefix(u8),
+    CommitAll,
+}
+
 // @ref LLP 3000.043#4-the-wire-a-response-says-what-it-includes — the physical writer commits the numbered run and all of its evidence together.
 pub(super) fn send(
     host: ProgramHost<'_>,
     store: &mut AnyStore,
     request: &Request,
-    other_before_snapshot: Option<&Edit>,
+    schedule: Schedule<'_>,
 ) -> Result<Encoded, Error> {
     let tx = store.transaction()?;
     let ledger = tx.numbered()?;
@@ -41,7 +55,16 @@ pub(super) fn send(
     let before = frontier;
     let prior_cut = cut;
     frontier.ack = frontier.ack.max(request.ack);
+    let through = match schedule {
+        Schedule::Stop(StopState::CommitPrefix(count)) => {
+            before.number.saturating_add(u64::from(count))
+        }
+        _ => u64::MAX,
+    };
     for (index, submission) in request.run.iter().enumerate() {
+        if submission.number > through {
+            break;
+        }
         if submission.number > before.number {
             cut = next_cut(cut)?;
             decide(&host, &tx, &ledger, request, submission, cut, index)?;
@@ -49,7 +72,7 @@ pub(super) fn send(
             frontier.chain = submission.chain;
         }
     }
-    if let Some(edit) = other_before_snapshot
+    if let Schedule::OtherBeforeSnapshot(edit) = schedule
         && edit.validate_id().is_ok()
         && let Outcome::Accepted { wrote } = program::run(&host, &tx, edit, "other", 0)?
     {
@@ -67,12 +90,18 @@ pub(super) fn send(
 
     // Bounds are checked on the exact owed reply, against the tentative
     // writes. Returning an error here drops and rolls back the SQLite writer.
-    let images = collect_images(&tx, &ledger, request.base)?;
-    let bytes = sync_packet(&tx, &ledger, request, cut, frontier, images)?;
-    if frontier != before || cut != prior_cut {
+    let bytes = if matches!(schedule, Schedule::Stop(StopState::CommitPrefix(_))) {
+        None
+    } else {
+        let images = collect_images(&tx, &ledger, request.base)?;
+        Some(sync_packet(&tx, &ledger, request, cut, frontier, images)?)
+    };
+    if (frontier != before || cut != prior_cut)
+        && !matches!(schedule, Schedule::Stop(StopState::Rollback))
+    {
         tx.commit()?;
     }
-    Ok(bytes)
+    bytes.ok_or(Error::Interrupted)
 }
 
 pub(super) fn read(

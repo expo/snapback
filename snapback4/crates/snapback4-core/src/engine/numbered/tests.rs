@@ -155,6 +155,7 @@ fn door_result<T>(value: Result<T, Error>) -> Result<T, ServerError> {
         Err(Error::Engine(RuntimeError::Store(message))) if message == STOPPED => {
             Err(ServerError::Interrupted)
         }
+        Err(Error::Interrupted) => Err(ServerError::Interrupted),
         Err(Error::Engine(error)) => panic!("numbered door engine error: {error}"),
     }
 }

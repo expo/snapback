@@ -1,24 +1,36 @@
 //! The walk records inputs and observed outputs. Each replay starts at cut zero.
+use super::super::exchange::{Schedule, StopState};
 use super::*;
 use notes_reference::wire::{Peer, Reply as WireReply};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     io::{BufRead, BufReader},
     sync::Mutex,
 };
 
+mod choices;
+
 #[derive(Deserialize)]
 struct History {
-    test: String,
-    label: Option<Value>,
-    doors_only: bool,
+    #[serde(flatten)]
+    occurrence: Occurrence,
+    comparison_policy: Option<String>,
     events: Vec<Event>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
+struct Occurrence {
+    #[serde(skip_deserializing)]
+    line: usize,
+    test: String,
+    label: Option<Value>,
+    doors_only: bool,
+}
+
+#[derive(Deserialize, Eq, Hash, PartialEq)]
 #[serde(tag = "door", rename_all = "snake_case")]
 enum Event {
     Register {
@@ -30,15 +42,17 @@ enum Event {
         turn: String,
         inside: Option<String>,
         answer: Answer,
+        comparison_answer: Option<Answer>,
     },
     Other {
         bytes: String,
         answer: Answer,
+        comparison_answer: Option<Answer>,
     },
     Restart,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Eq, Hash, PartialEq)]
 #[serde(untagged)]
 enum Answer {
     Response { bytes: String },
@@ -48,6 +62,10 @@ enum Answer {
 }
 
 impl Answer {
+    fn is_stop(&self) -> bool {
+        matches!(self, Self::Signal(value) if value == "stopped")
+    }
+
     fn result(self) -> Result<Vec<u8>, ServerError> {
         match self {
             Self::Response { bytes } => Ok(unhex(&bytes)),
@@ -121,12 +139,18 @@ type DoorResult = Result<Vec<u8>, ServerError>;
 fn compare(expected: &DoorResult, actual: &DoorResult) -> Option<&'static str> {
     match (expected, actual) {
         (Ok(expected), Ok(actual)) if expected != actual => {
-            let (Ok((expected_peer, expected)), Ok((actual_peer, actual))) =
-                (WireReply::decode(expected), WireReply::decode(actual))
-            else {
-                return Some("invalid response encoding");
-            };
-            Some(first_field(expected_peer, &expected, actual_peer, &actual))
+            match (WireReply::decode(expected), WireReply::decode(actual)) {
+                (Ok((expected_peer, expected)), Ok((actual_peer, actual))) => {
+                    Some(first_field(expected_peer, &expected, actual_peer, &actual))
+                }
+                (Err(error), _) | (_, Err(error)) => Some(match error.as_str() {
+                    "invalid response image order or id" => "image bytes or order",
+                    "invalid response outcome order or number" => "outcome number or order",
+                    "invalid refusal reason" => "outcome reason",
+                    "invalid outcome tag" => "outcome tag",
+                    _ => "invalid response encoding",
+                }),
+            }
         }
         (Err(expected), Err(actual)) if expected != actual => Some("refusal kind"),
         (Ok(_), Err(_)) | (Err(_), Ok(_)) => Some("response versus refusal"),
@@ -188,9 +212,11 @@ struct Finding {
     field: &'static str,
     turn: String,
     first_byte: Option<usize>,
+    byte_ranges: Vec<(usize, usize)>,
     stub: String,
     real: String,
     input: String,
+    inside: Option<String>,
 }
 
 fn evidence(answer: &DoorResult) -> String {
@@ -200,71 +226,171 @@ fn evidence(answer: &DoorResult) -> String {
     }
 }
 
-fn finding(
-    exchange: usize,
-    field: &'static str,
-    turn: String,
-    input: String,
-    expected: &DoorResult,
-    actual: &DoorResult,
-) -> Finding {
-    let first_byte = match (expected, actual) {
-        (Ok(left), Ok(right)) => Some(
-            left.iter()
-                .zip(right)
-                .position(|(a, b)| a != b)
-                .unwrap_or(left.len().min(right.len())),
-        ),
-        _ => None,
-    };
-    Finding {
-        exchange,
-        field,
-        turn,
-        first_byte,
-        stub: evidence(expected),
-        real: evidence(actual),
-        input,
+fn differing_bytes(left: &[u8], right: &[u8]) -> Vec<(usize, usize)> {
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for offset in 0..left.len().max(right.len()) {
+        if left.get(offset) == right.get(offset) {
+            continue;
+        }
+        if let Some((_, end)) = ranges.last_mut()
+            && *end == offset
+        {
+            *end += 1;
+        } else {
+            ranges.push((offset, offset + 1));
+        }
+    }
+    ranges
+}
+
+impl Finding {
+    fn new(
+        exchange: usize,
+        field: &'static str,
+        turn: String,
+        input: String,
+        inside: Option<String>,
+        expected: &DoorResult,
+        actual: &DoorResult,
+    ) -> Self {
+        let byte_ranges = match (expected, actual) {
+            (Ok(left), Ok(right)) => differing_bytes(left, right),
+            _ => Vec::new(),
+        };
+        Self {
+            exchange,
+            field,
+            turn,
+            first_byte: byte_ranges.first().map(|&(start, _)| start),
+            byte_ranges,
+            stub: evidence(expected),
+            real: evidence(actual),
+            input,
+            inside,
+        }
     }
 }
+
+type Groups = BTreeMap<&'static str, usize>;
+type Follows = BTreeMap<String, BTreeMap<String, usize>>;
 
 #[derive(Default)]
 struct Counts {
     histories: usize,
+    fresh_servers: usize,
     equal: usize,
-    exchanged: usize,
     requests: usize,
     others: usize,
     restarts: usize,
     stopped: usize,
+    stop_exchanges: usize,
     equal_prefix: usize,
+    equal_through_end: usize,
     inline_edit: usize,
-    first: BTreeMap<&'static str, usize>,
-    first_before_stop: BTreeMap<&'static str, usize>,
+    first: Groups,
+    first_before_stop: Groups,
+    first_after_stop: Groups,
+    next_exchange: Follows,
+    next_request: Follows,
+}
+
+fn merge<K: Ord>(into: &mut BTreeMap<K, usize>, from: BTreeMap<K, usize>) {
+    for (key, count) in from {
+        *into.entry(key).or_default() += count;
+    }
 }
 
 impl Counts {
     fn add(&mut self, other: Self) {
         self.histories += other.histories;
+        self.fresh_servers += other.fresh_servers;
         self.equal += other.equal;
-        self.exchanged += other.exchanged;
         self.requests += other.requests;
         self.others += other.others;
         self.restarts += other.restarts;
         self.stopped += other.stopped;
+        self.stop_exchanges += other.stop_exchanges;
         self.equal_prefix += other.equal_prefix;
+        self.equal_through_end += other.equal_through_end;
         self.inline_edit += other.inline_edit;
-        for (field, count) in other.first {
-            *self.first.entry(field).or_default() += count;
+        merge(&mut self.first, other.first);
+        merge(&mut self.first_before_stop, other.first_before_stop);
+        merge(&mut self.first_after_stop, other.first_after_stop);
+        for (turn, followed) in other.next_exchange {
+            merge(self.next_exchange.entry(turn).or_default(), followed);
         }
-        for (field, count) in other.first_before_stop {
-            *self.first_before_stop.entry(field).or_default() += count;
+        for (turn, followed) in other.next_request {
+            merge(self.next_request.entry(turn).or_default(), followed);
         }
     }
 }
 
-fn replay(history: History, differences: Option<&Mutex<fs::File>>) -> Counts {
-    let mut events = history.events.into_iter();
+fn following(follows: &mut Follows, waiting: &mut Vec<String>, key: &str, weight: usize) {
+    for turn in waiting.drain(..) {
+        *follows
+            .entry(turn)
+            .or_default()
+            .entry(key.to_owned())
+            .or_default() += weight;
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Mode {
+    BeforeStop,
+    Rollback,
+    Commit,
+    StubPrefix,
+}
+
+impl Mode {
+    fn read() -> Self {
+        match std::env::var("EQ1_MODE").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("before-stop") => Self::BeforeStop,
+            Ok("rollback") => Self::Rollback,
+            Ok("commit") => Self::Commit,
+            Ok("stub-prefix") => Self::StubPrefix,
+            _ => panic!("EQ1_MODE must be before-stop, rollback, commit, or stub-prefix"),
+        }
+    }
+
+    fn stop(self, real: &mut RealDoors<'_>, turn: &str, request: &[u8]) {
+        let state = match (self, turn) {
+            (Self::BeforeStop, _) => unreachable!(),
+            (Self::Rollback | Self::StubPrefix, "BeforeAcknowledgement") => return,
+            (Self::Rollback, _) => StopState::Rollback,
+            (Self::Commit, _) => StopState::CommitAll,
+            (Self::StubPrefix, "AfterAcknowledgement") => StopState::CommitPrefix(0),
+            (Self::StubPrefix, "BetweenDecisions(1)") => StopState::CommitPrefix(1),
+            (Self::StubPrefix, "AfterDecision" | "AfterSnapshot" | "BeforeExposure") => {
+                StopState::CommitAll
+            }
+            (Self::StubPrefix, _) => panic!("unrecognized stopped turn {turn}"),
+        };
+        let answer = door_result(real.server().respond_v1_at(
+            request,
+            || {},
+            Schedule::Stop(state),
+        ));
+        assert!(answer.is_err(), "SQLite exposed a stopped reply");
+    }
+}
+
+struct Case {
+    events: Vec<Event>,
+    occurrences: Vec<Occurrence>,
+}
+
+fn replay(
+    Case {
+        events,
+        occurrences,
+    }: Case,
+    mode: Mode,
+    shadow: bool,
+    differences: Option<&Mutex<fs::File>>,
+) -> Counts {
+    let mut events = events.into_iter();
     let Some(Event::Register {
         incarnation,
         installation,
@@ -272,8 +398,10 @@ fn replay(history: History, differences: Option<&Mutex<fs::File>>) -> Counts {
     else {
         panic!("history must register its first installation");
     };
+    let weight = occurrences.len();
     let mut counts = Counts {
-        histories: 1,
+        histories: weight,
+        fresh_servers: 1,
         ..Counts::default()
     };
     let directory = Directory::new();
@@ -283,9 +411,14 @@ fn replay(history: History, differences: Option<&Mutex<fs::File>>) -> Counts {
         unhex(&installation).try_into().unwrap(),
     );
     let mut findings = Vec::new();
-    let mut first = None;
+    let mut next_exchange = Vec::new();
+    let mut next_request = Vec::new();
+    let mut first_before = None;
+    let mut first_after = None;
+    let mut exchange = 0;
+
     for event in events {
-        let (input, turn, expected, actual) = match event {
+        let (input, turn, inside, door, expected, actual) = match event {
             Event::Register {
                 incarnation: later,
                 installation,
@@ -298,7 +431,7 @@ fn replay(history: History, differences: Option<&Mutex<fs::File>>) -> Counts {
             }
             Event::Restart => {
                 real.restart();
-                counts.restarts += 1;
+                counts.restarts += weight;
                 continue;
             }
             Event::Request {
@@ -306,63 +439,130 @@ fn replay(history: History, differences: Option<&Mutex<fs::File>>) -> Counts {
                 turn,
                 inside,
                 answer,
+                comparison_answer,
             } => {
-                let expected = answer.result();
-                if expected == Err(ServerError::Interrupted) {
-                    counts.stopped = 1;
-                    break;
+                if answer.is_stop() {
+                    counts.stopped = weight;
+                    counts.stop_exchanges += weight;
+                    if mode == Mode::BeforeStop {
+                        break;
+                    }
+                    exchange += 1;
+                    mode.stop(&mut real, &turn, &unhex(&bytes));
+                    next_request.push(turn.clone());
+                    next_exchange.push(turn);
+                    continue;
                 }
-                counts.requests += 1;
+                counts.requests += weight;
                 let request = unhex(&bytes);
-                let actual = if let Some(inside) = inside {
+                let actual = if let Some(edit_hex) = &inside {
                     assert_eq!(turn, "OtherBeforeSnapshot");
-                    counts.inline_edit += 1;
-                    door_result(
-                        real.server()
-                            .respond_v1_at(&request, || {}, Some(&edit(&inside))),
-                    )
+                    counts.inline_edit += weight;
+                    door_result(real.server().respond_v1_at(
+                        &request,
+                        || {},
+                        Schedule::OtherBeforeSnapshot(&edit(edit_hex)),
+                    ))
                 } else {
                     real.respond(&request)
                 };
-                (bytes, turn, expected, actual)
+                let expected = if shadow {
+                    comparison_answer.unwrap()
+                } else {
+                    answer
+                };
+                (bytes, turn, inside, "request", expected.result(), actual)
             }
-            Event::Other { bytes, answer } => {
-                let expected = answer.result();
-                if expected == Err(ServerError::Interrupted) {
-                    counts.stopped = 1;
+            Event::Other {
+                bytes,
+                answer,
+                comparison_answer,
+            } => {
+                if answer.is_stop() {
+                    assert!(mode == Mode::BeforeStop, "other-writer stop is unmodeled");
+                    counts.stopped = weight;
+                    counts.stop_exchanges += weight;
                     break;
                 }
-                counts.others += 1;
+                counts.others += weight;
                 let actual = door_result(real.server().other(&edit(&bytes))).map(|()| Vec::new());
-                (bytes, "Other".into(), expected, actual)
+                let expected = if shadow {
+                    comparison_answer.unwrap()
+                } else {
+                    answer
+                };
+                (
+                    bytes,
+                    "Other".into(),
+                    None,
+                    "other",
+                    expected.result(),
+                    actual,
+                )
             }
         };
-        counts.exchanged += 1;
-        if let Some(field) = compare(&expected, &actual) {
+        exchange += 1;
+        let field = compare(&expected, &actual);
+        if let Some(field) = field {
+            let first = if counts.stopped == 0 {
+                &mut first_before
+            } else {
+                &mut first_after
+            };
             first.get_or_insert(field);
             if differences.is_some() {
-                findings.push(finding(
-                    counts.exchanged,
-                    field,
-                    turn,
-                    input,
-                    &expected,
-                    &actual,
+                findings.push(Finding::new(
+                    exchange, field, turn, input, inside, &expected, &actual,
                 ));
             }
         }
+        if !next_exchange.is_empty() {
+            let result = format!("{door}: {}", field.unwrap_or("equal"));
+            following(
+                &mut counts.next_exchange,
+                &mut next_exchange,
+                &result,
+                weight,
+            );
+        }
+        if door == "request" {
+            following(
+                &mut counts.next_request,
+                &mut next_request,
+                field.unwrap_or("equal"),
+                weight,
+            );
+        }
     }
-    if let Some(first) = first {
-        let groups = if counts.stopped == 1 {
-            &mut counts.first_before_stop
-        } else {
-            &mut counts.first
-        };
-        *groups.entry(first).or_default() += 1;
-    } else if counts.stopped == 1 {
-        counts.equal_prefix = 1;
+    if counts.stopped != 0 {
+        match first_before {
+            Some(field) => {
+                counts.first_before_stop.insert(field, weight);
+            }
+            None => counts.equal_prefix = weight,
+        }
+        if let Some(field) = first_after {
+            counts.first_after_stop.insert(field, weight);
+        }
+        if first_before.is_none() && first_after.is_none() && mode != Mode::BeforeStop {
+            counts.equal_through_end = weight;
+        }
+        following(
+            &mut counts.next_exchange,
+            &mut next_exchange,
+            "unobserved",
+            weight,
+        );
+        following(
+            &mut counts.next_request,
+            &mut next_request,
+            "unobserved",
+            weight,
+        );
+    } else if let Some(field) = first_before {
+        counts.first.insert(field, weight);
     } else {
-        counts.equal = 1;
+        counts.equal = weight;
     }
     if let Some(output) = differences.filter(|_| !findings.is_empty()) {
         use std::io::Write;
@@ -370,7 +570,7 @@ fn replay(history: History, differences: Option<&Mutex<fs::File>>) -> Counts {
         serde_json::to_writer(
             &mut *output,
             &serde_json::json!({
-                "test": history.test, "label": history.label, "doors_only": history.doors_only,
+                "occurrences": occurrences,
                 "stopped": counts.stopped != 0, "differences": findings,
             }),
         )
@@ -378,6 +578,40 @@ fn replay(history: History, differences: Option<&Mutex<fs::File>>) -> Counts {
         output.write_all(b"\n").unwrap();
     }
     counts
+}
+
+fn cases<'a>(
+    input: impl Iterator<Item = History> + Send + 'a,
+    fold: bool,
+) -> Box<dyn Iterator<Item = Case> + Send + 'a> {
+    if fold {
+        let mut groups: HashMap<Vec<Event>, Vec<Occurrence>> = HashMap::new();
+        for history in input {
+            // Hashing indexes the map. It still checks the complete event
+            // sequence for equality before adding a history to a group.
+            groups
+                .entry(history.events)
+                .or_default()
+                .push(history.occurrence);
+        }
+        Box::new(groups.into_iter().map(|(events, occurrences)| Case {
+            events,
+            occurrences,
+        }))
+    } else {
+        Box::new(input.map(|history| Case {
+            events: history.events,
+            occurrences: vec![history.occurrence],
+        }))
+    }
+}
+
+#[test]
+fn numbered_transcript_byte_offsets_cover_different_lengths() {
+    assert_eq!(
+        differing_bytes(&[0, 1, 2, 3, 4], &[0, 9, 8, 3]),
+        [(1, 3), (4, 5)]
+    );
 }
 
 #[test]
@@ -395,27 +629,43 @@ fn numbered_transcript_equality() {
         .ok()
         .map(|value| value.parse().unwrap())
         .unwrap_or(4);
+    let mode = Mode::read();
+    let shadow = std::env::var("EQ1_COMPARE").as_deref() == Ok("shadow");
+    let fold = std::env::var("EQ1_FOLD").as_deref() == Ok("1");
+    let histories = input
+        .lines()
+        .take(limit)
+        .enumerate()
+        .filter_map(|(index, line)| {
+            let mut history: History = serde_json::from_str(&line.unwrap())
+                .unwrap_or_else(|error| panic!("transcript line {}: {error}", index + 1));
+            if shadow {
+                assert!(matches!(
+                    history.comparison_policy.as_deref(),
+                    Some("commit" | "rollback")
+                ));
+            }
+            history.occurrence.line = index + 1;
+            let stopped = history.events.iter().any(|event| match event {
+                Event::Request { answer, .. } | Event::Other { answer, .. } => answer.is_stop(),
+                _ => false,
+            });
+            (mode == Mode::BeforeStop || stopped).then_some(history)
+        });
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .build()
         .unwrap();
     let counts = pool.install(|| {
-        input
-            .lines()
-            .take(limit)
+        cases(histories, fold)
             .par_bridge()
-            .map(|line| {
-                replay(
-                    serde_json::from_str(&line.unwrap()).unwrap(),
-                    output.as_ref(),
-                )
-            })
+            .map(|case| replay(case, mode, shadow, output.as_ref()))
             .reduce(Counts::default, |mut total, counts| {
                 total.add(counts);
                 total
             })
     });
-    assert!(counts.histories > 0, "empty transcript");
+    assert!(counts.histories > 0, "empty transcript selection");
     assert_eq!(
         counts.histories,
         counts.equal + counts.stopped + counts.first.values().sum::<usize>()
@@ -425,20 +675,35 @@ fn numbered_transcript_equality() {
         counts.equal_prefix + counts.first_before_stop.values().sum::<usize>()
     );
     println!(
-        "histories={} equal={} stopped={} equal_prefix={} exchanges={} requests={} others={} restarts={} inline_edit={}",
+        "histories={} fresh_servers={} equal={} stopped={} equal_prefix={} equal_through_end={} exchanges={} requests={} others={} restarts={} inline_edit={} stops_seen={}",
         counts.histories,
+        counts.fresh_servers,
         counts.equal,
         counts.stopped,
         counts.equal_prefix,
-        counts.exchanged,
+        counts.equal_through_end,
+        counts.requests + counts.others,
         counts.requests,
         counts.others,
         counts.restarts,
-        counts.inline_edit
+        counts.inline_edit,
+        counts.stop_exchanges,
     );
     println!("first differences by field: {:?}", counts.first);
     println!(
         "first differences before stop: {:?}",
         counts.first_before_stop
+    );
+    println!(
+        "first differences after stop: {:?}",
+        counts.first_after_stop
+    );
+    println!(
+        "next observed exchange by stop: {}",
+        serde_json::to_string(&counts.next_exchange).unwrap()
+    );
+    println!(
+        "next observed request by stop: {}",
+        serde_json::to_string(&counts.next_request).unwrap()
     );
 }

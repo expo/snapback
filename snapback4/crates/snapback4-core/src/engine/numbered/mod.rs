@@ -6,7 +6,7 @@ mod packets;
 mod program;
 mod tests;
 
-use self::custody::Custody;
+use self::{custody::Custody, exchange::Schedule};
 use crate::{Engine, RuntimeError, store_port::AnyStore};
 use packets::{Edit, Installation, Outcome, Request, chain_start};
 use std::{
@@ -28,6 +28,7 @@ enum RefusedExchange {
 enum Error {
     Protocol(RefusedExchange),
     Engine(RuntimeError),
+    Interrupted,
 }
 
 impl From<RefusedExchange> for Error {
@@ -107,32 +108,36 @@ impl Server {
     }
 
     fn respond_v1(&mut self, bytes: &[u8], after_images: impl FnOnce()) -> Result<Vec<u8>, Error> {
-        self.respond_v1_at(bytes, after_images, None)
+        self.respond_v1_at(bytes, after_images, Schedule::Complete)
     }
 
-    // The walk can schedule a typed edit between decisions and the response snapshot.
+    // The walk can place an edit before the reply snapshot or stop before exposure.
     fn respond_v1_at(
         &mut self,
         bytes: &[u8],
         after_images: impl FnOnce(),
-        other_before_snapshot: Option<&Edit>,
+        schedule: Schedule<'_>,
     ) -> Result<Vec<u8>, Error> {
         let request = Request::decode(bytes).map_err(|_| RefusedExchange::InvalidPacket)?;
         if request.incarnation != self.incarnation {
             return Err(RefusedExchange::WrongPeer.into());
         }
-        let reply = if request.run.is_empty() && request.ack == 0 && other_before_snapshot.is_none()
-        {
-            let tx = self.engine.store.read_transaction()?;
-            let reply = exchange::read(&tx, &request, after_images)?;
-            tx.rollback()?;
-            reply
-        } else {
-            let (host, store) = program::host_and_store(&mut self.engine);
-            // The host needs only the evaluator's fields. Borrow the writer
-            // separately, with the same admission fence as a serial batch.
-            exchange::send(host, store, &request, other_before_snapshot)?
-        };
+        let reply =
+            if request.run.is_empty() && request.ack == 0 && matches!(schedule, Schedule::Complete)
+            {
+                let tx = self.engine.store.read_transaction()?;
+                let reply = exchange::read(&tx, &request, after_images)?;
+                tx.rollback()?;
+                reply
+            } else {
+                let (host, store) = program::host_and_store(&mut self.engine);
+                // The host needs only the evaluator's fields. Borrow the writer
+                // separately, with the same admission fence as a serial batch.
+                exchange::send(host, store, &request, schedule)?
+            };
+        if matches!(schedule, Schedule::Stop(_)) {
+            return Err(Error::Interrupted);
+        }
         self.custody.expose(reply.cut)?;
         Ok(reply.bytes)
     }

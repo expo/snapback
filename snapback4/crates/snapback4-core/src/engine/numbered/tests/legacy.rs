@@ -70,15 +70,19 @@ fn prepare_numbered_legacy_http_fixtures() {
     ));
 }
 
+fn cost_run() -> Vec<u8> {
+    let one = submission(1, chain_start(ALICE, INCARNATION), add("n", "one"));
+    let two = submission(2, one.chain, replace("n", "two"));
+    let three = submission(3, two.chain, append("n", "body"));
+    packet(ALICE, 0, [one, two, three])
+}
+
 #[test]
 fn numbered_cost_sample() {
     let directory = Directory::new();
     let mut doors = RealDoors::at(&directory);
     let mut model = Model::new(INCARNATION, ALICE);
-    let one = submission(1, chain_start(ALICE, INCARNATION), add("n", "one"));
-    let two = submission(2, one.chain, replace("n", "two"));
-    let three = submission(3, two.chain, append("n", "body"));
-    let run = packet(ALICE, 0, [one, two, three]);
+    let run = cost_run();
     for (label, input) in [
         ("three-decision send", run.clone()),
         ("same send replay", run),
@@ -86,8 +90,12 @@ fn numbered_cost_sample() {
         ("read at head", packet(ALICE, 3, [])),
     ] {
         let sql = Scope::begin();
-        judged(&mut model, &mut doors, &input);
-        eprintln!("{label}: {} SQL statements", sql.counts().sqlite);
+        let reply = judged(&mut model, &mut doors, &input);
+        eprintln!(
+            "{label}: {} SQL statements, {} response bytes",
+            sql.counts().sqlite,
+            reply.len()
+        );
     }
     doors.server().engine.store().test_with_sqlite(|store| {
         let mut query = store
@@ -119,4 +127,45 @@ fn numbered_cost_sample() {
             3
         );
     });
+}
+
+#[test]
+fn numbered_stop_cost_sample() {
+    use super::super::exchange::{Schedule, StopState};
+    use notes_reference::wire::Reply as WireReply;
+
+    for (label, state, decisions) in [
+        ("rollback before exposure", StopState::Rollback, 0),
+        ("keep first decision", StopState::CommitPrefix(1), 1),
+        ("commit all, lose reply", StopState::CommitAll, 3),
+    ] {
+        let directory = Directory::new();
+        let mut doors = RealDoors::at(&directory);
+        let run = cost_run();
+        let stop_sql = {
+            let sql = Scope::begin();
+            let result = doors
+                .server()
+                .respond_v1_at(&run, || {}, Schedule::Stop(state));
+            assert_eq!(door_result(result), Err(ServerError::Interrupted));
+            sql.counts().sqlite
+        };
+        assert_eq!(doors.custody().0, decisions);
+        assert_eq!(doors.custody().1, decisions);
+        doors.restart();
+        let (reply, read_sql) = {
+            let sql = Scope::begin();
+            let bytes = doors.respond(&packet(ALICE, 0, [])).unwrap();
+            (bytes, sql.counts().sqlite)
+        };
+        let (_, parsed) = WireReply::decode(&reply).unwrap();
+        assert_eq!(
+            (parsed.cut, parsed.frontier),
+            (decisions as u64, decisions as u64)
+        );
+        eprintln!(
+            "{label}: {stop_sql} stop SQL statements, next read {read_sql} SQL statements, {} response bytes",
+            reply.len()
+        );
+    }
 }
