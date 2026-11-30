@@ -183,6 +183,9 @@ No released command or route invokes this procedure.
    or bounded partition replacement. The fixed, public Notes schema and
    explicit registration keep those questions outside this test profile.
    The numbered write-ID namespace and legacy receipts are independent.
+8. SQLite stores the prototype's cuts and numbers as nonnegative signed
+   integers. It refuses exhaustion at that boundary. V1 uses unsigned
+   64-bit words and leaves the maximum usable counter unspecified.
 
 ## Cost and coverage
 
@@ -249,8 +252,8 @@ byte tests, detached sync, four stale-generation cases, generation
 discovery, packed acquisition, historical and concurrent receipt replay,
 NUL write-ID refusal, and queued committer ordering. All three history
 filters also passed individually with the Snapback 4 workspace's SQLite
-build settings. The complete existing sync HTTP module passed its 11
-default tests.
+build settings. The combined HTTP run passed 17 tests, including all
+11 default tests in the touched sync module.
 The complete `snapback4-core` suite passed, including 846 unit tests,
 the 20 corpus tests, both stream-receipt controls, and the serial,
 duplicate-ID and unknown-commit tests. The in-process device
@@ -285,8 +288,25 @@ Strict all-target Clippy passed for `notes-walk`. The Snapback 4 core
 and CLI commands exited 101 on inherited warnings, beginning with
 `snapback4-lang/src/release_changes.rs:57` and, for the CLI,
 additional diagnostics in unchanged core sources. Both strict
-commands were run with `-D warnings`. A supplemental check is
-running with warnings reported so it can reach the new test code.
+commands were run with `-D warnings`. An all-targets supplemental run
+with `--cap-lints=warn` completed without diagnostics in the new
+numbered modules or the shared Doors declarations. The numbered
+history tests also passed after registering the old installation in
+the H3 oracle, which isolates incarnation mismatch from unknown-peer
+admission.
+
+```sh
+# From the worktree root
+cargo fmt --manifest-path snapback4/Cargo.toml -p snapback4-core -p snapback4 --check
+cargo fmt --manifest-path snapback6/Cargo.toml -p notes-walk --check
+cd snapback4
+export CARGO_BUILD_JOBS=8 CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0
+cargo clippy --offline --locked -p snapback4-core --all-targets -- -D warnings
+cargo clippy --offline --locked -p snapback4 --all-targets -- -D warnings
+RUSTFLAGS=--cap-lints=warn cargo clippy --offline --locked -p snapback4-core -p snapback4 --all-targets
+cd ../snapback6
+cargo clippy --offline --locked -p notes-walk --all-targets -- -D warnings
+```
 
 The HTTP tests above cover the touched sync module and named legacy
 controls. Other CLI suites that spawn processes or exercise device,
@@ -299,4 +319,5 @@ browser or external-service paths were outside this run.
 - `b33e64a86f` — H3 storage and fencing.
 - `70c10f9f73` — SQLite cost sample and comparison store preparation.
 - `2edaa2db76` — routed legacy byte comparison.
-- Isolate incarnation mismatch in the restore witness — H3 retest and repository results.
+- `49212ab739` — H3 retest and repository results.
+- Record final verification for the numbered Notes lane — final report.
