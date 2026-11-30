@@ -6,12 +6,18 @@ mod doors;
 #[allow(dead_code)] // The shared codec also contains client prediction helpers.
 mod wire;
 
+mod custody;
 mod exchange;
 mod program;
 mod tests;
 
-use crate::{Engine, RuntimeError};
+use self::custody::Custody;
+use crate::{Engine, RuntimeError, store_port::AnyStore};
 use notes_reference::ServerError;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use wire::{Edit, Installation, Outcome, Request, chain_start};
 
 #[derive(Debug)]
@@ -35,28 +41,64 @@ impl From<RuntimeError> for Error {
 struct Server {
     engine: Engine,
     incarnation: u64,
+    custody: Arc<Custody>,
 }
 
 impl Server {
-    fn new(engine: Engine, incarnation: u64) -> Self {
-        Self {
+    fn create(
+        mut engine: Engine,
+        witness: &Path,
+        incarnation: u64,
+        peer: Installation,
+    ) -> Result<Self, RuntimeError> {
+        let database = engine
+            .store
+            .database_path()
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .ok_or_else(|| {
+                RuntimeError::Store("numbered test profile requires a file store".into())
+            })?;
+        let custody = Custody::initialize(&database, witness, incarnation, || {
+            let tx = engine.store.transaction()?;
+            let ledger = tx.numbered()?;
+            ledger.initialize()?;
+            ledger.register(&peer, incarnation, &chain_start(peer, incarnation))?;
+            tx.commit()
+        })?;
+        Ok(Self {
             engine,
             incarnation,
-        }
+            custody: Arc::new(custody),
+        })
     }
 
-    fn initialize(&mut self, peer: Installation) -> Result<(), RuntimeError> {
-        let tx = self.engine.store.transaction()?;
-        let ledger = tx.numbered()?;
-        ledger.initialize()?;
-        ledger.register(&peer, &chain_start(peer, self.incarnation))?;
-        tx.commit()
+    fn open(database: &Path, witness: &Path) -> Result<Self, RuntimeError> {
+        let custody = Custody::open(database, witness)?;
+        let incarnation = custody.incarnation();
+        let engine = Engine::open_at(AnyStore::open(database)?, program::NOW)?;
+        Ok(Self {
+            engine,
+            incarnation,
+            custody: Arc::new(custody),
+        })
+    }
+
+    fn detached(&self) -> Result<Self, RuntimeError> {
+        Ok(Self {
+            engine: self.engine.reader()?,
+            incarnation: self.incarnation,
+            custody: self.custody.clone(),
+        })
     }
 
     fn register(&mut self, peer: Installation) -> Result<(), RuntimeError> {
         let tx = self.engine.store.transaction()?;
-        tx.numbered()?
-            .register(&peer, &chain_start(peer, self.incarnation))?;
+        tx.numbered()?.register(
+            &peer,
+            self.incarnation,
+            &chain_start(peer, self.incarnation),
+        )?;
         tx.commit()
     }
 
@@ -65,17 +107,19 @@ impl Server {
         if request.incarnation != self.incarnation {
             return Err(ServerError::WrongPeer.into());
         }
-        if request.run.is_empty() && request.ack == 0 {
+        let reply = if request.run.is_empty() && request.ack == 0 {
             let tx = self.engine.store.read_transaction()?;
             let reply = exchange::read(&tx, &request, after_images)?;
             tx.rollback()?;
-            Ok(reply)
+            reply
         } else {
             let (host, store) = program::host_and_store(&mut self.engine);
             // The host needs only the evaluator's fields. Borrow the writer
             // separately, with the same admission fence as a serial batch.
-            exchange::send(host, store, &request)
-        }
+            exchange::send(host, store, &request)?
+        };
+        self.custody.expose(reply.cut)?;
+        Ok(reply.bytes)
     }
 
     fn other(&mut self, edit: &Edit) -> Result<(), Error> {
@@ -83,19 +127,23 @@ impl Server {
         let (host, store) = program::host_and_store(&mut self.engine);
         let tx = store.transaction()?;
         let verdict = program::run(&host, &tx, edit, "other", 0)?;
-        match verdict {
+        let changed_at = match verdict {
             Outcome::Accepted { wrote: true } => {
                 let ledger = tx.numbered()?;
                 let cut = exchange::next_cut(ledger.cut()?)?;
                 ledger.mark_change(edit.id(), cut)?;
                 ledger.set_cut(cut)?;
+                Some(cut)
             }
-            Outcome::Accepted { wrote: false } => {}
+            Outcome::Accepted { wrote: false } => None,
             Outcome::Refused(reason) => {
                 return Err(ServerError::OtherWriterRefused(reason as u8).into());
             }
-        }
+        };
         tx.commit()?;
+        if let Some(cut) = changed_at {
+            self.custody.expose(cut)?;
+        }
         Ok(())
     }
 }

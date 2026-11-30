@@ -11,12 +11,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod restore;
 mod snapshot;
 
 const INCARNATION: u64 = 7;
 const ALICE: Installation = [1; 16];
 const BOB: Installation = [2; 16];
 const STORE_FILE: &str = "store.sqlite";
+const WITNESS_FILE: &str = "notes-incarnation.json";
 const STOPPED: &str = "numbered test stopped at SQLite program release";
 
 struct Directory(PathBuf);
@@ -46,46 +48,43 @@ impl Drop for Directory {
 struct RealDoors<'a> {
     server: Option<Server>,
     path: PathBuf,
+    witness: PathBuf,
     after_images: Option<Box<dyn FnOnce() + 'a>>,
 }
 
 impl RealDoors<'_> {
     fn at(directory: &Directory) -> Self {
-        let path = directory.path().join(STORE_FILE);
-        let bound = snapback4_lang::compile(&[("schema.q".into(), program::SOURCE.into())]);
-        assert!(bound.diagnostics.is_empty(), "{:#?}", bound.diagnostics);
-        let engine = Engine::new_at(
-            AnyStore::open(&path).unwrap(),
-            serde_json::from_value(serde_json::to_value(bound.schema).unwrap()).unwrap(),
-            bound.programs.into_iter().map(|item| {
-                serde_json::from_value(serde_json::to_value(item.program).unwrap()).unwrap()
-            }),
-            program::NOW,
-        )
-        .unwrap();
-        let mut server = Server::new(engine, INCARNATION);
-        server.initialize(ALICE).unwrap();
+        let deployment = directory.path().join("deployment");
+        fs::create_dir(&deployment).unwrap();
+        let path = deployment.join(STORE_FILE);
+        let witness = directory.path().join(WITNESS_FILE);
+        let engine = create_engine(&path);
+        let server = Server::create(engine, &witness, INCARNATION, ALICE).unwrap();
+        Self::from_server(server, path, witness)
+    }
+
+    fn from_server(server: Server, path: PathBuf, witness: PathBuf) -> Self {
         Self {
             server: Some(server),
             path,
+            witness,
             after_images: None,
         }
     }
 
     fn detached(&self) -> RealDoors<'static> {
-        let server = self.server.as_ref().unwrap();
-        let reader = server.engine.reader().unwrap();
-        RealDoors {
-            server: Some(Server::new(reader, server.incarnation)),
-            path: self.path.clone(),
-            after_images: None,
-        }
+        RealDoors::from_server(
+            self.server.as_ref().unwrap().detached().unwrap(),
+            self.path.clone(),
+            self.witness.clone(),
+        )
     }
 
     fn during<'a>(self, after_images: impl FnOnce() + 'a) -> RealDoors<'a> {
         RealDoors {
             server: self.server,
             path: self.path,
+            witness: self.witness,
             after_images: Some(Box::new(after_images)),
         }
     }
@@ -116,6 +115,20 @@ impl RealDoors<'_> {
                 .unwrap()
         })
     }
+}
+
+fn create_engine(path: &Path) -> Engine {
+    let bound = snapback4_lang::compile(&[("schema.q".into(), program::SOURCE.into())]);
+    assert!(bound.diagnostics.is_empty(), "{:#?}", bound.diagnostics);
+    Engine::new_at(
+        AnyStore::open(path).unwrap(),
+        serde_json::from_value(serde_json::to_value(bound.schema).unwrap()).unwrap(),
+        bound.programs.into_iter().map(|item| {
+            serde_json::from_value(serde_json::to_value(item.program).unwrap()).unwrap()
+        }),
+        program::NOW,
+    )
+    .unwrap()
 }
 
 fn door_result<T>(value: Result<T, Error>) -> Result<T, ServerError> {
@@ -159,9 +172,8 @@ impl Doors for RealDoors<'_> {
     }
 
     fn restart(&mut self) {
-        let incarnation = self.server.take().unwrap().incarnation;
-        let engine = Engine::open_at(AnyStore::open(&self.path).unwrap(), program::NOW).unwrap();
-        self.server = Some(Server::new(engine, incarnation));
+        drop(self.server.take());
+        self.server = Some(Server::open(&self.path, &self.witness).unwrap());
     }
 
     fn stops(&mut self) -> Option<&mut dyn Stops> {

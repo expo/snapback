@@ -110,17 +110,79 @@ Follow-up replies contained the matching new image, cut and frontier.
 CARGO_BUILD_JOBS=8 cargo test --offline --locked --manifest-path snapback4/Cargo.toml -p snapback4-core --lib h2_numbered
 ```
 
-H3 is pending.
+### H3 — stopped restore and old-peer fence
+
+The storage and fencing test passes. It delivers decisions 1 and 2 through
+the unchanged reference, with the documented stopped `cp -a` deployment
+copy taken between them. The raw restored copy stops at cut 1 and refuses
+to open against the external record of exposure through cut 2. The explicit
+restore updates the incarnation from 7 to 8 and reports cut 2 as lost.
+Reopening then refuses the old request with the reference's `WrongPeer`
+and writes no rows. The reference rejects a hypothetical v1 packet carrying
+incarnation 8 in reply to that request. A freshly registered installation
+under incarnation 8 gets the saved image from cut 1. The test reconstructs
+the new reference session's initial row from the judged backup history
+because the frozen reference has no restore action.
+
+```sh
+CARGO_BUILD_JOBS=8 cargo test --offline --locked --manifest-path snapback4/Cargo.toml -p snapback4-core --lib h3_numbered
+```
+
+The operator keeps `notes-incarnation.json` and its separate `.lock` file
+in an operator directory outside the deployment and every backup copy.
+The record binds the active database's canonical path and inode to its
+store ID, incarnation, and greatest exposed cut. The test profile reserves
+that record's lock for the lifetime of the server and its detached readers.
+It writes a new record through a temporary file, syncs the file, renames it
+and syncs the directory before a reply can expose a higher cut.
+
+Stop all writers and readers, then use the documented `cp -a` procedure
+to copy the deployment to backup and the backup to a new isolated path.
+Retain the original external record. With the old deployment and restored
+copy both stopped, run the test-only `Custody::restore_stopped` against the
+restored database and the original record. It checks store lineage, reports
+the missing range of exposed cuts, and atomically binds a new incarnation
+to the restored file. Open the restored path with that same external record.
+No released command or route invokes this procedure.
 
 ## Contract findings
 
-1. An old-incarnation request cannot receive a successful new-incarnation
-   reply through the unchanged reference. The wire also has no frame for
-   loss of committed data or for reconciling the restored positive frontier
-   and the incarnation-derived chain.
-2. Quarry text and Notes wire v1 have different string domains and length
-   units. The test binding must derive byte lengths and preserve valid wire
-   controls without changing the existing language or HTTP surface.
+1. An old-incarnation request cannot receive a new-incarnation reply
+   through the unchanged reference. It requires `WrongPeer`, and the
+   client rejects a different peer. V1 has no restore discriminator,
+   committed-data-loss status, or handshake to reconcile a positive
+   restored frontier with the incarnation-derived genesis. H3 has a
+   server-side fence and operator receipt. The requested client-visible
+   transition remains blocked.
+2. The documented stopped backup cannot retain a post-copy exposed decision.
+   The external witness detects the missing suffix and the test restore
+   reports loss. Recovering that suffix would require a durable recovery
+   source that includes its effects and outcome before exposure.
+3. The reference's injected `BetweenDecisions` turn persists a decided
+   prefix. H1 requires the whole physical transaction to roll back when it
+   stops mid-run. The H1 test uses the reference's zero-durable-progress
+   interruption and separately proves the actual SQLite stop happened after
+   two tentative row writes. The distinction needs a physical-commit event
+   in any shared fault schedule.
+4. The reference recognizes only bases previously labeled by a reply.
+   The stub accepts an in-range base. V1 does not specify whether an
+   unissued in-range number is a valid base. The real fixture bounds bases
+   by the served head and H1–H3 use only zero and issued cuts. There can be
+   intermediate decision numbers within a physical commit at which no
+   response snapshot existed.
+5. The refusal table lists “missing note” without specifying which edits
+   get it. The reference treats a missing remove as accepted without a
+   write and treats replace/append on absence as missing-note refusals.
+   The real program follows those semantics.
+6. Quarry text and Notes v1 use different length units and string domains.
+   The adapter derives byte lengths and escapes wire text controls and the
+   escape marker. The program checks the lengths and uses a unique text
+   key to avoid the engine row-ID bound. The test store keeps safe text
+   unescaped.
+7. V1 carries no program generation, authenticated installation binding,
+   or bounded partition replacement. The fixed, public Notes schema and
+   explicit registration keep those questions outside this test profile.
+   The numbered write-ID namespace and legacy receipts are independent.
 
 ## Cost and coverage
 
@@ -129,4 +191,5 @@ Pending.
 ## Commits
 
 - `bec50e7dcb` — H1.
-- Judge numbered reads across independent SQLite commits — H2.
+- `f719fc1059` — H2.
+- Bind stopped Notes restores to an external incarnation record — H3 storage and fencing.

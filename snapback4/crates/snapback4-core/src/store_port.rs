@@ -157,6 +157,6 @@ pub fn g6_read_cache_tier(rate_ppm: u64, forward_jump_ms: u64) -> String {
     format!("G6 zero-flight hits (read grant; clock bounds {rate_ppm},{forward_jump_ms})")
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "store/port/numbered.rs"]
 pub(crate) mod numbered;

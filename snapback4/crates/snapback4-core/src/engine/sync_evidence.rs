@@ -110,6 +110,6 @@ pub(crate) mod tests {
     thread_local! { static CHANNELS: RefCell<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>> = RefCell::new(None); }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "numbered/mod.rs"]
 mod numbered;

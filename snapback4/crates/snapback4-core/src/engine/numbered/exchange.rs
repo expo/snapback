@@ -17,12 +17,17 @@ use crate::{
 use notes_reference::ServerError;
 use std::collections::{BTreeMap, btree_map::Entry};
 
+pub(super) struct Encoded {
+    pub cut: u64,
+    pub bytes: Vec<u8>,
+}
+
 // @ref LLP 3000.043#4-the-wire-a-response-says-what-it-includes — the physical writer commits the numbered run and all of its evidence together.
 pub(super) fn send(
     host: ProgramHost<'_>,
     store: &mut AnyStore,
     request: &Request,
-) -> Result<Vec<u8>, Error> {
+) -> Result<Encoded, Error> {
     let tx = store.transaction()?;
     let ledger = tx.numbered()?;
     let mut cut = ledger.cut()?;
@@ -64,7 +69,7 @@ pub(super) fn read(
     tx: &ReadSnapshot<'_>,
     request: &Request,
     after_images: impl FnOnce(),
-) -> Result<Vec<u8>, Error> {
+) -> Result<Encoded, Error> {
     let ledger = tx.numbered()?;
     let cut = ledger.cut()?;
     let images = if request.base <= cut {
@@ -82,7 +87,7 @@ pub(super) fn read(
 
 fn read_frontier(ledger: &Numbered<'_>, request: &Request, cut: u64) -> Result<Frontier, Error> {
     let frontier = ledger
-        .frontier(&request.installation)?
+        .frontier(&request.installation, request.incarnation)?
         .ok_or(ServerError::WrongPeer)?;
     if request.base > cut || request.ack > frontier.number || request.ack > request.base {
         return Err(ServerError::WrongBase.into());
@@ -202,7 +207,7 @@ fn sync_packet(
     cut: u64,
     frontier: Frontier,
     mut images: BTreeMap<String, Option<super::wire::Content>>,
-) -> Result<Vec<u8>, Error> {
+) -> Result<Encoded, Error> {
     if images.len() > IMAGE_LIMIT {
         return Err(ServerError::TooManyChanges.into());
     }
@@ -255,8 +260,8 @@ fn packet(
     frontier: Frontier,
     images: Vec<Image>,
     outcomes: Vec<(u64, Outcome)>,
-) -> Result<Vec<u8>, Error> {
-    Response {
+) -> Result<Encoded, Error> {
+    let bytes = Response {
         incarnation: request.incarnation,
         installation: request.installation,
         base: request.base,
@@ -268,7 +273,8 @@ fn packet(
         outcomes,
     }
     .encode()
-    .map_err(|_| RuntimeError::Store("Notes program produced an unencodable image".into()).into())
+    .map_err(|_| RuntimeError::Store("Notes program produced an unencodable image".into()))?;
+    Ok(Encoded { cut, bytes })
 }
 
 fn encode_outcome(outcome: Outcome) -> u8 {

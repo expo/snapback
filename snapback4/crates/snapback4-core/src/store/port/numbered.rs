@@ -58,37 +58,47 @@ impl ReadSnapshot<'_> {
 impl Numbered<'_> {
     pub(crate) fn initialize(&self) -> Result<(), RuntimeError> {
         self.0.execute_batch(
-            "CREATE TABLE IF NOT EXISTS _road1_clock (
+            "CREATE TABLE _road1_clock (
                  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
                  cut INTEGER NOT NULL
              );
-             INSERT OR IGNORE INTO _road1_clock VALUES (1, 0);
-             CREATE TABLE IF NOT EXISTS _road1_installations (
-                 id BLOB PRIMARY KEY, frontier INTEGER NOT NULL,
+             INSERT INTO _road1_clock VALUES (1, 0);
+             CREATE TABLE _road1_installations (
+                 id BLOB PRIMARY KEY, incarnation BLOB NOT NULL, frontier INTEGER NOT NULL,
                  chain BLOB NOT NULL, ack INTEGER NOT NULL
              ) WITHOUT ROWID;
-             CREATE TABLE IF NOT EXISTS _road1_decisions (
+             CREATE TABLE _road1_decisions (
                  installation BLOB NOT NULL, number INTEGER NOT NULL,
                  write_id BLOB NOT NULL, digest BLOB NOT NULL, chain BLOB NOT NULL,
                  cut INTEGER NOT NULL, verdict INTEGER NOT NULL, repeated_key TEXT,
                  PRIMARY KEY (installation, number)
              ) WITHOUT ROWID;
-             CREATE TABLE IF NOT EXISTS _road1_write_ids (
+             CREATE TABLE _road1_write_ids (
                  id BLOB PRIMARY KEY, digest BLOB NOT NULL, verdict INTEGER NOT NULL
              ) WITHOUT ROWID;
-             CREATE TABLE IF NOT EXISTS _road1_changes (
+             CREATE TABLE _road1_changes (
                  id TEXT PRIMARY KEY, cut INTEGER NOT NULL
              ) WITHOUT ROWID;
-             CREATE INDEX IF NOT EXISTS _road1_changes_by_cut ON _road1_changes (cut);",
+             CREATE INDEX _road1_changes_by_cut ON _road1_changes (cut);",
         )?;
         Ok(())
     }
 
-    pub(crate) fn register(&self, peer: &Id, genesis: &Hash) -> Result<(), RuntimeError> {
-        self.0.execute(
-            "INSERT OR IGNORE INTO _road1_installations VALUES (?1, 0, ?2, 0)",
-            params![peer, genesis],
+    pub(crate) fn register(
+        &self,
+        peer: &Id,
+        incarnation: u64,
+        genesis: &Hash,
+    ) -> Result<(), RuntimeError> {
+        let inserted = self.0.execute(
+            "INSERT OR IGNORE INTO _road1_installations VALUES (?1, ?2, 0, ?3, 0)",
+            params![peer, incarnation.to_be_bytes(), genesis],
         )?;
+        if inserted == 0 && self.frontier(peer, incarnation)?.is_none() {
+            return Err(RuntimeError::Store(
+                "installation belongs to an earlier incarnation".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -108,12 +118,16 @@ impl Numbered<'_> {
         Ok(())
     }
 
-    pub(crate) fn frontier(&self, peer: &Id) -> Result<Option<Frontier>, RuntimeError> {
+    pub(crate) fn frontier(
+        &self,
+        peer: &Id,
+        incarnation: u64,
+    ) -> Result<Option<Frontier>, RuntimeError> {
         Ok(self
             .0
             .query_row(
-                "SELECT frontier, chain, ack FROM _road1_installations WHERE id = ?1",
-                [peer],
+                "SELECT frontier, chain, ack FROM _road1_installations WHERE id = ?1 AND incarnation = ?2",
+                params![peer, incarnation.to_be_bytes()],
                 |row| {
                     Ok(Frontier {
                         number: read_number(row, 0)?,
