@@ -9,6 +9,8 @@ use crate::{RuntimeError, store::Store};
 type Result<T> = std::result::Result<T, RuntimeError>;
 type Open = fn(&Path) -> Result<Store>;
 
+pub(super) const DATA_LOCK_FILE: &str = ".serve.lock";
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Limits {
     pub run: u16,
@@ -90,7 +92,7 @@ impl Server {
             let mut entries = std::fs::read_dir(directory).map_err(|error| {
                 RuntimeError::Store(format!("{}: {error}", directory.display()))
             })?;
-            if entries.next().is_some() {
+            if entries.any(|entry| !entry.is_ok_and(|entry| entry.file_name() == DATA_LOCK_FILE)) {
                 return Err(RuntimeError::Store(format!(
                     "{} contains files but no notes.sqlite ledger",
                     directory.display()

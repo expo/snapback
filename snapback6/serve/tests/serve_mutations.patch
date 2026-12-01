@@ -31,3 +31,17 @@ diff --git a/snapback6/serve/src/http.rs b/snapback6/serve/src/http.rs
          _ => return send(socket, "404 Not Found", b""),
      };
 # END AcceptsTrailingSlash
+
+# BEGIN DefaultsExplicitZero explicit_zero_limits_refuse_startup
+diff --git a/snapback6/serve/src/main.rs b/snapback6/serve/src/main.rs
+--- a/snapback6/serve/src/main.rs
++++ b/snapback6/serve/src/main.rs
+@@ -67,6 +67,7 @@
+             .map_err(|_| "invalid --incarnation")?;
+         let mut limit = |flag, default| match pairs.remove(flag) {
+             Some(value) => match value.parse::<u16>() {
++                Ok(0) => Ok(default),
+                 Ok(n) if n > 0 => Ok(n),
+                 _ => Err(format!("{flag} must be a positive 16-bit integer")),
+             },
+# END DefaultsExplicitZero

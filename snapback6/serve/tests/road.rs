@@ -754,3 +754,34 @@ fn request_route_requires_exact_path() {
         "HTTP/1.1 404 Not Found"
     );
 }
+
+#[test]
+fn explicit_zero_limits_refuse_startup() {
+    let root = root();
+    for flag in ["--run", "--kept", "--rows", "--gone"] {
+        let mut zero = command(root.path(), INCARNATION);
+        zero.args([flag, "0"]);
+        assert_startup_refused(zero, &format!("{flag} must be a positive 16-bit integer"));
+    }
+}
+
+#[test]
+fn only_one_server_holds_a_data_directory() {
+    let root = root();
+    let occupied = root.path().join("unrelated");
+    fs::write(&occupied, b"keep").unwrap();
+    assert_startup_refused(
+        command(root.path(), INCARNATION),
+        "contains files but no notes.sqlite ledger",
+    );
+    fs::remove_file(occupied).unwrap();
+
+    let server = Server::start(root.path());
+    assert_startup_refused(
+        command(root.path(), INCARNATION),
+        &format!("already serving {}", root.path().display()),
+    );
+    server.register(1);
+    drop(server);
+    Server::start(root.path()).register(2);
+}

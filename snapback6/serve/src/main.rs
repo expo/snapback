@@ -4,6 +4,7 @@
 
 use std::{
     env,
+    fs::{File, TryLockError},
     io::{self, Write},
     net::{Shutdown, SocketAddr, TcpListener},
     path::{Path, PathBuf},
@@ -27,7 +28,7 @@ mod packets;
 mod server;
 
 use packets::Request;
-use server::{Limits, Server};
+use server::{DATA_LOCK_FILE, Limits, Server};
 
 const USAGE: &str = "Development carriage (plain HTTP, no accounts or TLS)\n    Usage: snapback6-serve --data <existing-dir> --listen <address> --incarnation <n>\n    Optional limits: --run 64 --kept 192 --rows 256 --gone 256";
 
@@ -96,6 +97,22 @@ fn shipped_store(path: &Path) -> Result<Store, RuntimeError> {
 }
 
 fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
+    // Keep the lock file in place so every start locks the same file.
+    let data_lock = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(config.data.join(DATA_LOCK_FILE))
+        .map_err(|error| format!("cannot open lock in {}: {error}", config.data.display()))?;
+    match data_lock.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            return Err(format!("already serving {}", config.data.display()).into());
+        }
+        Err(TryLockError::Error(error)) => {
+            return Err(format!("cannot lock {}: {error}", config.data.display()).into());
+        }
+    }
     let mut server = Server::open_persistent(
         &config.data,
         shipped_store,
