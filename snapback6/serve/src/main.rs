@@ -5,7 +5,7 @@
 use std::{
     env,
     io::{self, Write},
-    net::{SocketAddr, TcpListener},
+    net::{Shutdown, SocketAddr, TcpListener},
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -107,10 +107,12 @@ fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     io::stdout().flush()?;
     let max_request = Request::max_encoded_len(config.limits.run);
     for connection in listener.incoming() {
-        let socket = connection?;
-        if let Err(error) = http::serve(socket, &mut server, max_request) {
+        let mut socket = connection?;
+        if let Err(error) = http::serve(&mut socket, &mut server, max_request) {
             eprintln!("development carriage: {error}");
         }
+        // Discard queued input in the socket before close so it can deliver the response.
+        let _ = socket.shutdown(Shutdown::Read);
     }
     Ok(())
 }

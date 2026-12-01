@@ -4,9 +4,11 @@
 use std::{
     fs,
     io::{self, BufRead, BufReader, Read as _, Write as _},
-    net::{SocketAddr, TcpStream},
+    net::{Shutdown, SocketAddr, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::mpsc,
+    thread,
     time::{Duration, Instant},
 };
 
@@ -38,7 +40,8 @@ const LIMITS: Limits = Limits {
     gone: 256,
     pending: 64,
 };
-const IO_LIMIT: Duration = Duration::from_secs(3);
+const SOCKET_WAIT: Duration = Duration::from_secs(10);
+const STARTUP_LIMIT: Duration = Duration::from_secs(30);
 
 fn root() -> tempfile::TempDir {
     let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/road");
@@ -57,6 +60,22 @@ fn command(data: &Path, incarnation: u64) -> Command {
 }
 
 struct Process(Child);
+
+impl Process {
+    fn startup_line(&mut self) -> String {
+        let stdout = self.0.stdout.take().unwrap();
+        let (send, receive) = mpsc::channel();
+        thread::spawn(move || {
+            let mut line = String::new();
+            let result = BufReader::new(stdout).read_line(&mut line).map(|_| line);
+            let _ = send.send(result);
+        });
+        receive
+            .recv_timeout(STARTUP_LIMIT)
+            .expect("server did not print its first line or close stdout within 30 seconds")
+            .expect("read server startup line")
+    }
+}
 
 impl Drop for Process {
     fn drop(&mut self) {
@@ -85,12 +104,8 @@ impl Server {
 
     fn spawn(mut command: Command) -> Self {
         let mut process = Process(command.stdout(Stdio::piped()).spawn().unwrap());
-        let mut stdout = BufReader::new(process.0.stdout.take().unwrap());
-        let mut line = String::new();
-        stdout
-            .read_line(&mut line)
-            .expect("read server readiness line");
-        let address = line
+        let address = process
+            .startup_line()
             .trim()
             .parse()
             .expect("server prints its bound address");
@@ -117,24 +132,33 @@ impl Server {
         Http::new(
             self.address,
             "/v1/request",
-            IO_LIMIT,
-            IO_LIMIT,
-            IO_LIMIT,
+            SOCKET_WAIT,
+            SOCKET_WAIT,
+            SOCKET_WAIT,
             1 << 20,
         )
     }
 }
 
 fn status(address: SocketAddr, method: &str, path: &str, length: usize, body: &[u8]) -> String {
-    let mut stream = TcpStream::connect_timeout(&address, IO_LIMIT).unwrap();
-    stream.set_write_timeout(Some(IO_LIMIT)).unwrap();
-    stream.set_read_timeout(Some(IO_LIMIT)).unwrap();
+    let mut stream = connect(address);
     write!(
         stream,
         "{method} {path} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/octet-stream\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
     )
     .unwrap();
     stream.write_all(body).unwrap();
+    read_status(stream)
+}
+
+fn connect(address: SocketAddr) -> TcpStream {
+    let stream = TcpStream::connect_timeout(&address, SOCKET_WAIT).unwrap();
+    stream.set_read_timeout(Some(SOCKET_WAIT)).unwrap();
+    stream.set_write_timeout(Some(SOCKET_WAIT)).unwrap();
+    stream
+}
+
+fn read_status(stream: TcpStream) -> String {
     let mut line = String::new();
     BufReader::new(stream).read_line(&mut line).unwrap();
     line.trim_end().to_owned()
@@ -532,14 +556,20 @@ fn assert_startup_refused(mut command: Command, difference: &str) {
             .spawn()
             .unwrap(),
     );
-    let mut stdout = BufReader::new(process.0.stdout.take().unwrap());
-    let mut line = String::new();
-    assert_eq!(
-        stdout.read_line(&mut line).unwrap(),
-        0,
-        "unexpected address {line:?}"
-    );
-    assert!(!process.0.wait().unwrap().success());
+    let line = process.startup_line();
+    assert!(line.is_empty(), "unexpected address {line:?}");
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = process.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            started.elapsed() < STARTUP_LIMIT,
+            "server did not exit within 30 seconds after closing stdout"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(!status.success());
     let mut stderr = String::new();
     process
         .0
@@ -636,9 +666,91 @@ fn development_routes_bound_requests_before_the_body() {
                 format!("HTTP/1.1 {expected}")
             );
         }
-        assert_eq!(
-            status(address, "POST", "/v1/request", longest, &vec![0; longest]),
-            "HTTP/1.1 200 OK"
-        );
+        with_catalog(|catalog| {
+            server.register(1);
+            let mut device = Device::open(root.path(), 1, INCARNATION, catalog);
+            let title = "t".repeat(4096);
+            for key in ["a".repeat(128), "b".repeat(128)] {
+                device.edit(Write::Add(row(&key, &title)));
+            }
+            let mut request = device.door.request().unwrap();
+            assert_eq!(request.len(), longest);
+            let reply = server.link().exchange(&request).unwrap();
+            device.door.install(reply);
+            assert!(matches!(
+                device.step(),
+                Some(Stepped::Installed(Installed::Installed))
+            ));
+            let [first, second] = device.door.writes().unwrap().try_into().unwrap();
+            assert_eq!([first.refused, second.refused], [Some(1), Some(1)]);
+            assert_eq!(device.door.waiting(), Some(0));
+
+            request.push(0);
+            // Keep the accept loop occupied until both oversized writes are queued.
+            let mut ahead = connect(address);
+            ahead
+                .write_all(b"POST /v1/request HTTP/1.1\r\nContent-Length: 1\r\n\r\n")
+                .unwrap();
+            let mut oversized = connect(address);
+            write!(
+                oversized,
+                "POST /v1/request HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+                request.len()
+            )
+            .unwrap();
+            oversized.write_all(&request).unwrap();
+            ahead.shutdown(Shutdown::Write).unwrap();
+            assert_eq!(read_status(ahead), "HTTP/1.1 400 Bad Request");
+            assert_eq!(read_status(oversized), "HTTP/1.1 413 Content Too Large");
+        });
     });
+}
+
+#[test]
+fn malformed_request_headers_are_refused() {
+    let root = root();
+    let server = Server::start(root.path());
+    for field in [
+        " X: folded",
+        "\tX: folded",
+        " folded",
+        "Content-Length : 1",
+        "Transfer-Encoding\t: chunked",
+        "Missing-Colon",
+        ": empty",
+        "Bad(Name): value",
+        "X: first\nsecond",
+    ] {
+        let mut stream = connect(server.address);
+        write!(
+            stream,
+            "POST /v1/request HTTP/1.1\r\nContent-Length: 0\r\n{field}\r\n\r\n"
+        )
+        .unwrap();
+        assert_eq!(read_status(stream), "HTTP/1.1 400 Bad Request", "{field:?}");
+    }
+    let mut stream = connect(server.address);
+    stream
+        .write_all(b"POST /v1/request HTTP/1.1\r\nContent-Length: 0\r\nX-Token_~: ok\r\n\r\n")
+        .unwrap();
+    assert_eq!(read_status(stream), "HTTP/1.1 200 OK");
+}
+
+#[test]
+fn unreadable_wire_versions_get_the_engine_refusal() {
+    let root = root();
+    let server = Server::start(root.path());
+    for request in [b"".as_slice(), &[2]] {
+        assert_eq!(server.link().exchange(request).unwrap(), [3, 1]);
+    }
+}
+
+#[test]
+fn request_route_requires_exact_path() {
+    let root = root();
+    let server = Server::start(root.path());
+    assert_eq!(
+        status(server.address, "POST", "/v1/request/", 0, b""),
+        "HTTP/1.1 404 Not Found"
+    );
 }
