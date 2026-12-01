@@ -1,0 +1,30 @@
+{
+ "document": "llp/5000-snapback6.rfc.md",
+ "revision": "49921f58e5 (sb6/rfc)",
+ "pass": 1,
+ "date": "2026-11-30",
+ "brief": "llp/reviews/5000-snapback6.panel.brief.md",
+ "redacted": "the packet's copies had the owner's name, local paths and the author line removed; the reviews are unedited",
+ "seats": [
+  {
+   "seat": "astra",
+   "how": "codex exec, gpt-6.2-astra, reasoning max, read-only sandbox",
+   "output_sha256": "3302fa60b6845d5732f8c7dc1d597749e3414604fc4c7867350dbca5ef6d19da"
+  },
+  {
+   "seat": "fable",
+   "how": "claude -p, claude-fable-5-2, effort xhigh, read tools only",
+   "output_sha256": "0f90946959f7aba3c4edf4bb221841a19bb31e8ca698daec0b799ee2a8e33a95"
+  },
+  {
+   "seat": "grok",
+   "how": "grok -p, grok-4.7, reasoning xhigh, edits and writes denied",
+   "output_sha256": "7befd68b1932399e646870cc953995e64635877c23f44fae1199766fc498c1bb"
+  },
+  {
+   "seat": "muse",
+   "how": "muse exec, muse-wonder-full-1.0, effort xhigh, writes disabled",
+   "output_sha256": "e9ff56e4c4c85f96137edcfed62c1f58693b6ced4a8a069f3bc2bd0d16c844d5"
+  }
+ ]
+}
