@@ -1,0 +1,11 @@
+[package]
+name = "snapback6-pollstub"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+snapback6-poll = { path = "../poll" }
+
+[dev-dependencies]
+exact-store-sqlite.workspace = true

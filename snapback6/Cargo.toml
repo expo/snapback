@@ -1,0 +1,12 @@
+[workspace]
+members = ["crates/model", "crates/core", "crates/stub", "crates/road", "crates/reference", "crates/judge-b", "crates/walk", "crates/poll", "crates/pollstub"]
+resolver = "3"
+
+[workspace.dependencies]
+exact-collection = { path = "../../exact3-wt-road1/store/collection" }
+exact-collection-api = { path = "../../exact3-wt-road1/store/collection-api" }
+exact-store-api = { path = "../../exact3-wt-road1/store/api" }
+exact-store-sqlite = { path = "../../exact3-wt-road1/store/sqlite" }
+exact-store-file-host = { path = "../../exact3-wt-road1/store/file-host" }
+exact-store-faults = { path = "../../exact3-wt-road1/store/faults" }
+exact-store-memory = { path = "../../exact3-wt-road1/store/memory" }

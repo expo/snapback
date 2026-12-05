@@ -1,0 +1,28 @@
+[package]
+name = "snapback6-serve"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+resolver = "3"
+
+[dependencies]
+snapback4-core = { path = "../../snapback4/crates/snapback4-core", default-features = false, features = ["test-support"] }
+rusqlite = "0.40.2"
+sha2 = "0.10"
+
+[target.'cfg(unix)'.dev-dependencies]
+exact-collection-api = { path = "../../../exact3-wt-carry1/store/collection-api" }
+exact-collection-door = { path = "../../../exact3-wt-carry1/engine/api/collections" }
+exact-store-file-host = { path = "../../../exact3-wt-carry1/store/file-host" }
+exact-sync-api = { path = "../../../exact3-wt-carry1/sync/api" }
+exact-sync-device = { path = "../../../exact3-wt-carry1/sync/device" }
+exact-sync-door = { path = "../../../exact3-wt-carry1/sync/door" }
+exact-sync-transport = { path = "../../../exact3-wt-carry1/sync/transport" }
+exact-sync-writer = { path = "../../../exact3-wt-carry1/sync/writer" }
+tempfile = "3"
+
+[patch.crates-io]
+# Cargo applies patches from this workspace root to the exact3 path dependencies.
+taffy = { path = "../../../exact3-wt-carry1/vendor/taffy" }

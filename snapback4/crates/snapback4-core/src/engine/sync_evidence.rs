@@ -109,3 +109,11 @@ pub(crate) mod tests {
     #[cfg(feature = "postgres")]
     thread_local! { static CHANNELS: RefCell<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>> = RefCell::new(None); }
 }
+
+#[cfg(all(test, unix))]
+#[path = "numbered/mod.rs"]
+mod numbered;
+
+#[cfg(all(test, unix))]
+#[path = "numbered2/mod.rs"]
+mod numbered2;

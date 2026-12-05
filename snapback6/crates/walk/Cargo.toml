@@ -1,0 +1,20 @@
+[package]
+name = "notes-walk"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dev-dependencies]
+notes-reference = { path = "../reference" }
+notes-server-judge-b = { path = "../judge-b" }
+exact-collection.workspace = true
+exact-collection-api.workspace = true
+exact-store-api.workspace = true
+exact-store-sqlite.workspace = true
+exact-store-file-host = { workspace = true, features = ["powercut-native", "observe"] }
+exact-store-faults.workspace = true
+exact-store-memory.workspace = true
+sha2 = "=0.10.9"
+tempfile = "3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

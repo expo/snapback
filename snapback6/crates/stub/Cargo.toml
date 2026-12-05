@@ -1,0 +1,8 @@
+[package]
+name = "snapback6-stub"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+snapback6-core = { path = "../core" }
