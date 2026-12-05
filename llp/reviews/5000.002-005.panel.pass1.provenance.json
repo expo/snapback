@@ -1,0 +1,39 @@
+{
+ "documents": [
+  "llp/5000.002-pure-rust-clients-for-exact-and-standalone.rfc.md",
+  "llp/5000.003-local-first-accounts-oauth-and-deletion.rfc.md",
+  "llp/5000.004-merge-operations-public-reads-and-static-assets.rfc.md",
+  "llp/5000.005-online-backups-and-long-lived-clients.rfc.md"
+ ],
+ "revision": "be02223cf0 (sb6/rust-and-consumer-perimeter)",
+ "pass": 1,
+ "date": "2026-12-05",
+ "brief": "llp/reviews/5000.002-005.panel.pass1.brief.md",
+ "redacted": "author lines and owner name removed in the review packet; received outputs stored verbatim",
+ "seats": [
+  {
+   "seat": "astra",
+   "status": "received",
+   "how": "codex exec, gpt-6-astra, reasoning max, read-only sandbox",
+   "output_sha256": "a7173cce0015195159748fdb406737c2a7ef726bee5d539af450f5acc1fb2801"
+  },
+  {
+   "seat": "fable",
+   "status": "received",
+   "how": "claude -p, claude-fable-5-2, effort xhigh, read tools only",
+   "output_sha256": "b934748504458d23ad53da6bab8be86677dfc355f6104fd10866bd6d7a39069e"
+  },
+  {
+   "seat": "grok",
+   "status": "received",
+   "how": "grok -p, grok-4.7, reasoning xhigh, read-only prompt & write denied",
+   "output_sha256": "1d23352a4b895e32d161eec43029d28b3c907569abcd62940537e945620d3c16"
+  },
+  {
+   "seat": "muse",
+   "status": "unavailable",
+   "how": "muse exec, muse-wonder-full-1.0, reasoning xhigh, writes/shell/web disabled",
+   "error": "API error 429: Subscription quota exhausted (resets 2026-12-07T00:00:00Z)"
+  }
+ ]
+}
