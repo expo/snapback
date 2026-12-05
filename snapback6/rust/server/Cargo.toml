@@ -1,0 +1,24 @@
+[package]
+name = "snapback6-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Snapback 6 SQLite server, logical off-machine archive, VACUUM INTO backup/restore, identity doors, OAuth front door, and public cached reads (LLP 5000.003–5000.005)."
+
+[dependencies]
+snapback6-wire = { workspace = true, features = ["serde"] }
+snapback6-schema.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+getrandom.workspace = true
+
+[dev-dependencies]
+snapback6-core.workspace = true
+snapback6-online.workspace = true
+snapback6-standalone.workspace = true
+snapback6-exact.workspace = true

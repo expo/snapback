@@ -1,0 +1,16 @@
+[package]
+name = "snapback6-wire"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Snapback 6 no_std canonical wire codec, chain hashing, LLP 1202 row values, and terminal refusals (LLP 5000.002 D1)."
+
+[features]
+default = ["std"]
+std = ["sha2/std", "serde?/std"]
+serde = ["dep:serde"]
+
+[dependencies]
+sha2.workspace = true
+serde = { workspace = true, optional = true }
