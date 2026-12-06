@@ -87,6 +87,7 @@ pub struct Tier3DeviceClient {
     want_release: BTreeSet<UnitId>,
     deferred_units: BTreeSet<UnitId>,
     readership_expires_at: BTreeMap<PartitionId, Option<i64>>,
+    parent_partitions: BTreeMap<PartitionId, PartitionId>,
     pub max_reply_bytes: u32,
     pub restored_reports: usize,
     pub copied_store_reports: usize,
@@ -135,6 +136,7 @@ impl Tier3DeviceClient {
             want_release: BTreeSet::new(),
             deferred_units: BTreeSet::new(),
             readership_expires_at: BTreeMap::new(),
+            parent_partitions: BTreeMap::new(),
             max_reply_bytes: DEFAULT_MAX_REPLY_BYTES,
             restored_reports: 0,
             copied_store_reports: 0,
@@ -217,7 +219,47 @@ impl Tier3DeviceClient {
                 continue;
             }
             if h.cut < entry.outcome.position || self.seed_p6_double_lay {
-                apply_local_overlay(unit, &entry.action.action, &mut rows, None);
+                if matches!(entry.action.action, Tier3Action::CallOp { .. }) {
+                    for rw in &entry.outcome.resolved_writes {
+                        let is_root = matches!(
+                            &rw.partition,
+                            PartitionId::Root { group, root_id }
+                                if rw.collection == *group && rw.key == *root_id
+                        );
+                        let matches_u = match unit {
+                            UnitId::AccountRoots => is_root,
+                            UnitId::PartitionEager(p) => {
+                                &rw.partition == p
+                                    && !is_root
+                                    && (entry.outcome.written_units.is_empty()
+                                        || entry.outcome.written_units.contains(unit))
+                            }
+                            UnitId::Segment {
+                                partition,
+                                collection,
+                                ..
+                            } => {
+                                &rw.partition == partition
+                                    && &rw.collection == collection
+                                    && !is_root
+                                    && entry.outcome.written_units.contains(unit)
+                            }
+                        };
+                        if matches_u {
+                            let target = (rw.collection.clone(), rw.key.clone());
+                            match &rw.value {
+                                Some(v) => {
+                                    rows.insert(target, v.clone());
+                                }
+                                None => {
+                                    rows.remove(&target);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    apply_local_overlay(unit, &entry.action.action, &mut rows, None);
+                }
             }
         }
         // Lay undecided actions in number order and mark changed rows pending.
@@ -525,13 +567,18 @@ impl Tier3DeviceClient {
                     }
                 }
 
-                // Apply directory deltas (record expires_at for local P12 enforcement!).
+                // Apply directory deltas (record expires_at & parent_partition!).
                 for dd in &resp.directory_deltas {
                     if dd.attached {
                         next.readership_expires_at
                             .insert(dd.partition.clone(), dd.expires_at);
+                        if let Some(pp) = &dd.parent_partition {
+                            next.parent_partitions
+                                .insert(dd.partition.clone(), pp.clone());
+                        }
                     } else {
                         next.readership_expires_at.remove(&dd.partition);
+                        next.parent_partitions.remove(&dd.partition);
                         next.held.retain(|u, _| u.partition() != Some(&dd.partition));
                         next.staged.retain(|u, _| u.partition() != Some(&dd.partition));
                         next.transfers.retain(|u, _| u.partition() != Some(&dd.partition));
@@ -542,6 +589,7 @@ impl Tier3DeviceClient {
                 // P12: drop any detached partition in the exact same atomic batch!
                 for p in &resp.detached_partitions {
                     next.readership_expires_at.remove(p);
+                    next.parent_partitions.remove(p);
                     next.held.retain(|u, _| u.partition() != Some(p));
                     next.staged.retain(|u, _| u.partition() != Some(p));
                     next.transfers.retain(|u, _| u.partition() != Some(p));
@@ -1405,10 +1453,12 @@ mod tests {
                     number: 999,
                     accepted: true,
                     reason: 0,
+                    app_reason: 0,
                     position: 1,
                     chain: [0; 32],
                     written_units: Vec::new(),
                     server_stamps: Vec::new(),
+                    resolved_writes: Vec::new(),
                 },
             },
         );
@@ -1827,5 +1877,750 @@ mod tests {
             median_3changed_us <= changed_budget_us,
             "3-of-801 changed reply median {median_3changed_us}us exceeded {changed_budget_us}us"
         );
+    }
+
+    #[test]
+    fn llp_5000_008_closed_form_operations_conformance_and_restore_determinism() {
+        use snapback6_schema::releases::{
+            GroupTopologySpec, ReleaseManifest, RuleEngineKind, UpgradeTier, classify_upgrade,
+            validate_release,
+        };
+        use snapback6_schema::{
+            Audience, CollectionSpec, Convergence, FieldSpec, FieldType, GroupSpec, Schema,
+            WriteAuthority,
+        };
+        use snapback6_wire::reason;
+        use snapback6_wire::row::{FieldValue, Operation, Row};
+        use snapback6_wire::rules::{CallerPolicy, ClosedFormOp, OpInstr, OpRole, OpType, OpValue};
+
+        // Build schema with closed collections (`messages`, `quotes`, `jobs`, `drafts`, `posts`, `audit`)
+        // and open collection (`notes`).
+        let mut collections = BTreeMap::new();
+        for name in [
+            "rooms", "threads", "messages", "quotes", "jobs", "drafts", "posts", "audit", "notes",
+        ] {
+            collections.insert(
+                name.into(),
+                CollectionSpec {
+                    convergence: Convergence::None,
+                    fields: vec![
+                        FieldSpec { number: 1, name: "f1".into(), ty: FieldType::Text, join: None },
+                        FieldSpec { number: 2, name: "f2".into(), ty: FieldType::Text, join: None },
+                        FieldSpec { number: 3, name: "f3".into(), ty: FieldType::Int, join: None },
+                        FieldSpec { number: 4, name: "f4".into(), ty: FieldType::Bool, join: None },
+                    ],
+                },
+            );
+        }
+        let s = Schema {
+            family: 1,
+            revision: 1,
+            enums: BTreeMap::new(),
+            groups: BTreeMap::from([(
+                "rooms".into(),
+                GroupSpec {
+                    audience: Audience::Members,
+                    write_authority: WriteAuthority::Readers,
+                    collections,
+                },
+            )]),
+            read_functions: BTreeMap::new(),
+        };
+
+        // Op 1: sendMessage(msg_key, body) on `rooms` — checks !room_root.locked(4), writes (author=actor, body, ts=now_ms).
+        let op_send_message = ClosedFormOp {
+            op_id: 1,
+            name: "sendMessage".into(),
+            partition_count: 1,
+            caller_policy: CallerPolicy::Readers,
+            params: vec![OpType::Text, OpType::Text],
+            writes_collections: vec!["messages".into()],
+            code: vec![
+                OpInstr::BindRoot { slot: 0, partition_idx: 0 },
+                OpInstr::RequireRow { slot: 0, app_code: 201 },
+                OpInstr::ReadField { slot: 0, field_number: 4, ty: OpType::Bool },
+                OpInstr::Not,
+                OpInstr::Require { app_code: 202 },
+                OpInstr::PushParam(0),
+                OpInstr::BindFreshRow { slot: 1, partition_idx: 0, collection: "messages".into() },
+                OpInstr::RequireAbsent { slot: 1, app_code: 203 },
+                OpInstr::PushActor,
+                OpInstr::PushParam(1),
+                OpInstr::PushNowMs,
+                OpInstr::WritePut { slot: 1, field_numbers: vec![1, 2, 3] },
+            ],
+        };
+
+        // Op 2: editMessage(msg_key, new_body) — checks author(1) == actor || role == Owner.
+        let op_edit_message = ClosedFormOp {
+            op_id: 2,
+            name: "editMessage".into(),
+            partition_count: 1,
+            caller_policy: CallerPolicy::Readers,
+            params: vec![OpType::Text, OpType::Text],
+            writes_collections: vec!["messages".into()],
+            code: vec![
+                OpInstr::PushParam(0),
+                OpInstr::BindRow { slot: 0, partition_idx: 0, collection: "messages".into() },
+                OpInstr::RequireRow { slot: 0, app_code: 101 },
+                OpInstr::ReadField { slot: 0, field_number: 1, ty: OpType::Text },
+                OpInstr::PushActor,
+                OpInstr::Eq,
+                OpInstr::PushRole(0),
+                OpInstr::PushLit(OpValue::Int(OpRole::Owner.as_i64())),
+                OpInstr::Eq,
+                OpInstr::Or,
+                OpInstr::Require { app_code: 102 },
+                OpInstr::PushParam(1),
+                OpInstr::WriteSet { slot: 0, field_numbers: vec![2] },
+            ],
+        };
+
+        // Op 3: acceptQuote(quote_key, job_key) — checks status(1)=="open" && expires_at(3)>now_ms,
+        // updates quotes[quote_key].status = "accepted" AND inserts jobs[job_key] atomically!
+        let op_accept_quote = ClosedFormOp {
+            op_id: 3,
+            name: "acceptQuote".into(),
+            partition_count: 1,
+            caller_policy: CallerPolicy::Readers,
+            params: vec![OpType::Text, OpType::Text],
+            writes_collections: vec!["quotes".into(), "jobs".into()],
+            code: vec![
+                OpInstr::PushParam(0),
+                OpInstr::BindRow { slot: 0, partition_idx: 0, collection: "quotes".into() },
+                OpInstr::RequireRow { slot: 0, app_code: 301 },
+                OpInstr::ReadField { slot: 0, field_number: 1, ty: OpType::Text },
+                OpInstr::PushLit(OpValue::Text("open".into())),
+                OpInstr::Eq,
+                OpInstr::Require { app_code: 303 },
+                OpInstr::ReadField { slot: 0, field_number: 3, ty: OpType::Int },
+                OpInstr::PushNowMs,
+                OpInstr::Gt,
+                OpInstr::Require { app_code: 304 },
+                OpInstr::PushParam(1),
+                OpInstr::BindFreshRow { slot: 1, partition_idx: 0, collection: "jobs".into() },
+                OpInstr::RequireAbsent { slot: 1, app_code: 305 },
+                OpInstr::PushLit(OpValue::Text("accepted".into())),
+                OpInstr::WriteSet { slot: 0, field_numbers: vec![1] },
+                OpInstr::PushActor,
+                OpInstr::PushParam(0),
+                OpInstr::WritePut { slot: 1, field_numbers: vec![1, 2] },
+            ],
+        };
+
+        // Op 4: createQuote(quote_key, expires_at) — seeds quote on closed `quotes` collection.
+        let op_create_quote = ClosedFormOp {
+            op_id: 4,
+            name: "createQuote".into(),
+            partition_count: 1,
+            caller_policy: CallerPolicy::Readers,
+            params: vec![OpType::Text, OpType::Int],
+            writes_collections: vec!["quotes".into()],
+            code: vec![
+                OpInstr::PushParam(0),
+                OpInstr::BindFreshRow { slot: 0, partition_idx: 0, collection: "quotes".into() },
+                OpInstr::RequireAbsent { slot: 0, app_code: 306 },
+                OpInstr::PushLit(OpValue::Text("open".into())),
+                OpInstr::PushParam(1),
+                OpInstr::WritePut { slot: 0, field_numbers: vec![1, 3] },
+            ],
+        };
+
+        // Op 5: publishPost(draft_key, pub_key) across 2 partitions: [Account(actor), Everyone]!
+        // Reads `drafts[draft_key]` on partition 0, sets drafts.status="published" AND inserts posts[pub_key] on partition 1!
+        let op_publish_post = ClosedFormOp {
+            op_id: 5,
+            name: "publishPost".into(),
+            partition_count: 2,
+            caller_policy: CallerPolicy::Readers,
+            params: vec![OpType::Text, OpType::Text],
+            writes_collections: vec!["drafts".into(), "posts".into()],
+            code: vec![
+                OpInstr::PushParam(0),
+                OpInstr::BindRow { slot: 0, partition_idx: 0, collection: "drafts".into() },
+                OpInstr::RequireRow { slot: 0, app_code: 501 },
+                OpInstr::PushParam(1),
+                OpInstr::BindFreshRow { slot: 1, partition_idx: 1, collection: "posts".into() },
+                OpInstr::RequireAbsent { slot: 1, app_code: 502 },
+                OpInstr::PushLit(OpValue::Text("published".into())),
+                OpInstr::WriteSet { slot: 0, field_numbers: vec![1] },
+                OpInstr::PushActor,
+                OpInstr::ReadField { slot: 0, field_number: 2, ty: OpType::Text },
+                OpInstr::WritePut { slot: 1, field_numbers: vec![1, 2] },
+            ],
+        };
+        // Note: `ReadField` must precede first Write*! Let's check: yes! Put ReadField on stack BEFORE WriteSet!
+        let mut op_publish_post = op_publish_post;
+        op_publish_post.code = vec![
+            OpInstr::PushParam(0),
+            OpInstr::BindRow { slot: 0, partition_idx: 0, collection: "drafts".into() },
+            OpInstr::RequireRow { slot: 0, app_code: 501 },
+            OpInstr::PushParam(1),
+            OpInstr::BindFreshRow { slot: 1, partition_idx: 1, collection: "posts".into() },
+            OpInstr::RequireAbsent { slot: 1, app_code: 502 },
+            // Read draft body (field 2) BEFORE any Write* instruction!
+            OpInstr::PushActor,
+            OpInstr::ReadField { slot: 0, field_number: 2, ty: OpType::Text },
+            OpInstr::PushLit(OpValue::Text("published".into())),
+            OpInstr::WriteSet { slot: 0, field_numbers: vec![1] },
+            OpInstr::WritePut { slot: 1, field_numbers: vec![1, 2] },
+        ];
+
+        // Op 6: saveDraft(draft_key, body) on closed `drafts`.
+        let op_save_draft = ClosedFormOp {
+            op_id: 6,
+            name: "saveDraft".into(),
+            partition_count: 1,
+            caller_policy: CallerPolicy::Readers,
+            params: vec![OpType::Text, OpType::Text],
+            writes_collections: vec!["drafts".into()],
+            code: vec![
+                OpInstr::PushParam(0),
+                OpInstr::BindFreshRow { slot: 0, partition_idx: 0, collection: "drafts".into() },
+                OpInstr::PushLit(OpValue::Text("draft".into())),
+                OpInstr::PushParam(1),
+                OpInstr::WritePut { slot: 0, field_numbers: vec![1, 2] },
+            ],
+        };
+
+        // Op 7: probeParentLock() on `threads` (`through` child of `rooms`) — tests `BindParentRoot` §8.4 gate!
+        let op_probe_parent = ClosedFormOp {
+            op_id: 7,
+            name: "probeParentLock".into(),
+            partition_count: 1,
+            caller_policy: CallerPolicy::Readers,
+            params: vec![],
+            writes_collections: vec![],
+            code: vec![
+                OpInstr::BindParentRoot { slot: 0, partition_idx: 0 },
+                OpInstr::RequireRow { slot: 0, app_code: 401 },
+            ],
+        };
+
+        // Op 8: auditStamp(key, tag) — `ServiceOnly` `§7.4` worker op on closed `audit` collection!
+        let op_audit_stamp = ClosedFormOp {
+            op_id: 8,
+            name: "auditStamp".into(),
+            partition_count: 1,
+            caller_policy: CallerPolicy::ServiceOnly,
+            params: vec![OpType::Text, OpType::Text],
+            writes_collections: vec!["audit".into()],
+            code: vec![
+                OpInstr::PushParam(0),
+                OpInstr::BindFreshRow { slot: 0, partition_idx: 0, collection: "audit".into() },
+                OpInstr::PushParam(1),
+                OpInstr::WritePut { slot: 0, field_numbers: vec![1] },
+            ],
+        };
+
+        // Op 9: setRoomLocked(locked) — OwnerOnly op mutating `rooms` root field 4.
+        let op_set_locked = ClosedFormOp {
+            op_id: 9,
+            name: "setRoomLocked".into(),
+            partition_count: 1,
+            caller_policy: CallerPolicy::OwnerOnly,
+            params: vec![OpType::Bool],
+            writes_collections: vec!["rooms".into()],
+            code: vec![
+                OpInstr::BindRoot { slot: 0, partition_idx: 0 },
+                OpInstr::RequireRow { slot: 0, app_code: 201 },
+                OpInstr::PushParam(0),
+                OpInstr::WriteSet { slot: 0, field_numbers: vec![4] },
+            ],
+        };
+
+        let mut app_reasons = BTreeMap::new();
+        for (code, label) in [
+            (101u16, "msg_missing"),
+            (102, "not_author"),
+            (201, "room_missing"),
+            (202, "room_locked"),
+            (203, "msg_exists"),
+            (301, "quote_missing"),
+            (303, "quote_not_open"),
+            (304, "quote_expired"),
+            (305, "job_exists"),
+            (306, "quote_exists"),
+            (401, "parent_unreadable"),
+            (501, "draft_missing"),
+            (502, "post_exists"),
+            (999, "frozen_by_v2"),
+        ] {
+            app_reasons.insert(code, label.into());
+        }
+
+        let ops_v1 = BTreeMap::from([
+            (1, op_send_message.clone()),
+            (2, op_edit_message),
+            (3, op_accept_quote),
+            (4, op_create_quote),
+            (5, op_publish_post),
+            (6, op_save_draft),
+            (7, op_probe_parent),
+            (8, op_audit_stamp),
+            (9, op_set_locked),
+        ]);
+
+        let rel_v1 = ReleaseManifest {
+            release_id: 1,
+            schema: s,
+            field_bounds: BTreeMap::new(),
+            server_indexes: Vec::new(),
+            topology: BTreeMap::from([(
+                "rooms".into(),
+                GroupTopologySpec {
+                    by_root: true,
+                    root_collection: Some("rooms".into()),
+                    through_parent: None,
+                    collection_orders: BTreeMap::new(),
+                    lazy_collections: BTreeMap::new(),
+                    maintained_fields: Vec::new(),
+                },
+            )]),
+            retired_fields: BTreeMap::new(),
+            rule_engine: RuleEngineKind::ClosedForm,
+            rule_image_digest: None,
+            operations: ops_v1,
+            app_reasons,
+        }
+        .with_computed_rule_digest()
+        .unwrap();
+        validate_release(&rel_v1).expect("Release v1 must validate cleanly");
+
+        let make_schema = |rel: ReleaseManifest| {
+            let mut groups = BTreeMap::new();
+            groups.insert(
+                "rooms".into(),
+                Tier3GroupSpec {
+                    name: "rooms".into(),
+                    by_root: true,
+                    through_parent: None,
+                    lazy_collections: BTreeMap::new(),
+                    maintained_root_fields: Vec::new(),
+                },
+            );
+            groups.insert(
+                "threads".into(),
+                Tier3GroupSpec {
+                    name: "threads".into(),
+                    by_root: true,
+                    through_parent: Some("rooms".into()),
+                    lazy_collections: BTreeMap::new(),
+                    maintained_root_fields: Vec::new(),
+                },
+            );
+            Tier3Schema {
+                groups,
+                release: Some(rel),
+            }
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "sb6-5000-008-conformance-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db1 = dir.join("live.sqlite");
+        let db_restored = dir.join("restored.sqlite");
+
+        let schema_v1 = make_schema(rel_v1.clone());
+        let mut ref_srv = ReferenceTier3Server::new(schema_v1.clone(), 1, false);
+        let mut sql_srv = Tier3SqlServer::open_with_mode(
+            &db1,
+            schema_v1,
+            1,
+            DurabilityModeFlag::AsyncArchive,
+        )
+        .unwrap();
+
+        let inst_a = [0xA1; 16];
+        let inst_b = [0xB2; 16];
+        let inst_c = [0xC3; 16];
+        let inst_svc = [0x55; 16];
+        for (acct, inst) in [
+            ("alice", inst_a),
+            ("bob", inst_b),
+            ("carol", inst_c),
+            ("__snapback_service__", inst_svc),
+        ] {
+            ref_srv.register_installation(acct, inst);
+            sql_srv.register_installation(acct, inst).unwrap();
+        }
+        let mut alice = Tier3DeviceClient::new("alice", 1, inst_a);
+        let mut bob = Tier3DeviceClient::new("bob", 1, inst_b);
+        let mut carol = Tier3DeviceClient::new("carol", 1, inst_c);
+        let mut svc = Tier3DeviceClient::new("__snapback_service__", 1, inst_svc);
+        alice.attach(UnitId::AccountRoots);
+        bob.attach(UnitId::AccountRoots);
+        carol.attach(UnitId::AccountRoots);
+
+        let sync_both = |ref_s: &mut ReferenceTier3Server,
+                         sql_s: &mut Tier3SqlServer,
+                         cli: &mut Tier3DeviceClient,
+                         now_ms: i64|
+         -> Vec<Tier3Outcome> {
+            let req = cli.prepare_request(32);
+            let r_ref = ref_s.handle_sync(&cli.account_id, now_ms, &req);
+            let r_sql = sql_s.handle_sync(&cli.account_id, now_ms, &req).unwrap();
+            assert_eq!(
+                r_ref.encode_canonical(),
+                r_sql.encode_canonical(),
+                "Reference == SQLite canonical parity MUST hold on every CallOp step!"
+            );
+            let outs = match &r_ref {
+                Tier3SyncReply::Ok(resp) => resp.outcomes.clone(),
+                other => panic!("expected Ok sync reply, got {other:?}"),
+            };
+            cli.install_reply(&r_ref, None).unwrap();
+            outs
+        };
+
+        let room = PartitionId::Root { group: "rooms".into(), root_id: "r1".into() };
+        let thread = PartitionId::Root { group: "threads".into(), root_id: "t1".into() };
+        let mut room_root = Row::new();
+        room_root.set(4, FieldValue::Bool(false)); // unlocked!
+
+        // Setup room r1 (owner: alice, member: bob) + child thread t1 (direct guest: carol ONLY!).
+        alice.act(
+            Tier3Action::CreateRoot {
+                group: "rooms".into(),
+                root_id: "r1".into(),
+                parent_partition: None,
+                root_value: room_root.encode(),
+            },
+            [1; 8],
+        );
+        alice.act(
+            Tier3Action::GrantMember {
+                partition: room.clone(),
+                target_account: "bob".into(),
+                role: Role::Member,
+                expires_at: None,
+            },
+            [2; 8],
+        );
+        alice.act(
+            Tier3Action::CreateRoot {
+                group: "threads".into(),
+                root_id: "t1".into(),
+                parent_partition: Some(room.clone()),
+                root_value: b"thread-root".to_vec(),
+            },
+            [3; 8],
+        );
+        alice.act(
+            Tier3Action::GrantMember {
+                partition: thread.clone(),
+                target_account: "carol".into(),
+                role: Role::Member,
+                expires_at: None,
+            },
+            [4; 8],
+        );
+        let outs = sync_both(&mut ref_srv, &mut sql_srv, &mut alice, 1_000);
+        assert!(outs.iter().all(|o| o.accepted));
+
+        // Gate 1a: Raw RowWrite & RowOp to closed `messages` -> CLOSED_BY_OPERATION (7)!
+        alice.act(
+            Tier3Action::RowWrite {
+                partition: room.clone(),
+                collection: "messages".into(),
+                key: "raw1".into(),
+                value: Some(b"bypass".to_vec()),
+            },
+            [5; 8],
+        );
+        let raw_op = Operation::Put {
+            collection: "messages".into(),
+            key: "raw2".into(),
+            row: Row::new(),
+        };
+        alice.act(
+            Tier3Action::RowOp {
+                partition: room.clone(),
+                op_bytes: raw_op.encode(),
+            },
+            [6; 8],
+        );
+        // Open `notes` collection STILL accepts raw RowWrite!
+        alice.act(
+            Tier3Action::RowWrite {
+                partition: room.clone(),
+                collection: "notes".into(),
+                key: "n1".into(),
+                value: Some(b"open-ok".to_vec()),
+            },
+            [7; 8],
+        );
+        let outs = sync_both(&mut ref_srv, &mut sql_srv, &mut alice, 1_001);
+        assert!(!outs[0].accepted && outs[0].reason == reason::CLOSED_BY_OPERATION);
+        assert!(!outs[1].accepted && outs[1].reason == reason::CLOSED_BY_OPERATION);
+        assert!(outs[2].accepted);
+
+        // Gate 1b: Alice sends `m1` via CallOp; Bob (Member) cannot edit `m1`; Alice (author) CAN!
+        alice.act(
+            Tier3Action::CallOp {
+                partitions: vec![room.clone()],
+                op_id: 1,
+                args: vec![OpValue::Text("m1".into()), OpValue::Text("hello".into())],
+            },
+            [8; 8],
+        );
+        let outs = sync_both(&mut ref_srv, &mut sql_srv, &mut alice, 1_002);
+        assert!(outs[0].accepted);
+        assert_eq!(outs[0].resolved_writes.len(), 1);
+
+        bob.act(
+            Tier3Action::CallOp {
+                partitions: vec![room.clone()],
+                op_id: 2,
+                args: vec![OpValue::Text("m1".into()), OpValue::Text("hijack".into())],
+            },
+            [9; 8],
+        );
+        let outs = sync_both(&mut ref_srv, &mut sql_srv, &mut bob, 1_003);
+        assert!(!outs[0].accepted && outs[0].reason == reason::RULE_REFUSED && outs[0].app_reason == 102);
+
+        alice.act(
+            Tier3Action::CallOp {
+                partitions: vec![room.clone()],
+                op_id: 2,
+                args: vec![OpValue::Text("m1".into()), OpValue::Text("edited-by-alice".into())],
+            },
+            [10; 8],
+        );
+        let outs = sync_both(&mut ref_srv, &mut sql_srv, &mut alice, 1_004);
+        assert!(outs[0].accepted);
+
+        // Gate 1c: Alice locks room -> Bob's sendMessage is refused with app_reason = 202!
+        alice.act(
+            Tier3Action::CallOp {
+                partitions: vec![room.clone()],
+                op_id: 9,
+                args: vec![OpValue::Bool(true)],
+            },
+            [11; 8],
+        );
+        let outs = sync_both(&mut ref_srv, &mut sql_srv, &mut alice, 1_005);
+        assert!(outs[0].accepted);
+        bob.act(
+            Tier3Action::CallOp {
+                partitions: vec![room.clone()],
+                op_id: 1,
+                args: vec![OpValue::Text("m2".into()), OpValue::Text("blocked".into())],
+            },
+            [12; 8],
+        );
+        let outs = sync_both(&mut ref_srv, &mut sql_srv, &mut bob, 1_006);
+        assert!(!outs[0].accepted && outs[0].reason == reason::RULE_REFUSED && outs[0].app_reason == 202);
+
+        // Gate 2: Multi-row atomic `acceptQuote` + expires_at > now_ms!
+        alice.act(
+            Tier3Action::CallOp {
+                partitions: vec![room.clone()],
+                op_id: 4,
+                args: vec![OpValue::Text("q1".into()), OpValue::Int(2_000)],
+            },
+            [13; 8],
+        );
+        alice.act(
+            Tier3Action::CallOp {
+                partitions: vec![room.clone()],
+                op_id: 4,
+                args: vec![OpValue::Text("q_exp".into()), OpValue::Int(1_500)],
+            },
+            [14; 8],
+        );
+        let outs = sync_both(&mut ref_srv, &mut sql_srv, &mut alice, 1_100);
+        assert!(outs.iter().all(|o| o.accepted));
+
+        // Accept q1 at 1_600 (< 2_000) -> updates quotes[q1] AND inserts jobs[j1]!
+        bob.act(
+            Tier3Action::CallOp {
+                partitions: vec![room.clone()],
+                op_id: 3,
+                args: vec![OpValue::Text("q1".into()), OpValue::Text("j1".into())],
+            },
+            [15; 8],
+        );
+        // Second accept on q1 -> refused (303: quote_not_open)!
+        bob.act(
+            Tier3Action::CallOp {
+                partitions: vec![room.clone()],
+                op_id: 3,
+                args: vec![OpValue::Text("q1".into()), OpValue::Text("j2".into())],
+            },
+            [16; 8],
+        );
+        // Expired q_exp at 1_600 (>= 1_500) -> refused (304: quote_expired)!
+        bob.act(
+            Tier3Action::CallOp {
+                partitions: vec![room.clone()],
+                op_id: 3,
+                args: vec![OpValue::Text("q_exp".into()), OpValue::Text("j3".into())],
+            },
+            [17; 8],
+        );
+        let outs = sync_both(&mut ref_srv, &mut sql_srv, &mut bob, 1_600);
+        assert!(outs[0].accepted && outs[0].resolved_writes.len() == 2);
+        assert!(!outs[1].accepted && outs[1].app_reason == 303);
+        assert!(!outs[2].accepted && outs[2].app_reason == 304);
+
+        // Gate 3: Cross-partition atomic publish (`Account(alice)` -> `Everyone`, LLP 5000 §3.1)!
+        let alice_acct = PartitionId::Account("alice".into());
+        alice.act(
+            Tier3Action::CallOp {
+                partitions: vec![alice_acct.clone()],
+                op_id: 6,
+                args: vec![OpValue::Text("d1".into()), OpValue::Text("launch post!".into())],
+            },
+            [18; 8],
+        );
+        alice.act(
+            Tier3Action::CallOp {
+                partitions: vec![alice_acct.clone(), PartitionId::Everyone],
+                op_id: 5,
+                args: vec![OpValue::Text("d1".into()), OpValue::Text("p1".into())],
+            },
+            [19; 8],
+        );
+        let outs = sync_both(&mut ref_srv, &mut sql_srv, &mut alice, 1_700);
+        assert!(outs[0].accepted && outs[1].accepted);
+        assert_eq!(outs[1].resolved_writes.len(), 2);
+        bob.attach(UnitId::PartitionEager(PartitionId::Everyone));
+        let _ = sync_both(&mut ref_srv, &mut sql_srv, &mut bob, 1_701);
+        let pub_view = bob.read_unit(&UnitId::PartitionEager(PartitionId::Everyone), 1_701);
+        let pub_row = Row::decode(pub_view.rows.get(&("posts".into(), "p1".into())).unwrap()).unwrap();
+        assert_eq!(pub_row.get(1), Some(&FieldValue::Text("alice".into())));
+        assert_eq!(pub_row.get(2), Some(&FieldValue::Text("launch post!".into())));
+
+        // Gate 4: `through` child guest calling `BindParentRoot` — strict §8.4 non-disclosure!
+        alice.act(
+            Tier3Action::CallOp {
+                partitions: vec![thread.clone()],
+                op_id: 7,
+                args: vec![],
+            },
+            [20; 8],
+        );
+        let outs_a = sync_both(&mut ref_srv, &mut sql_srv, &mut alice, 1_800);
+        assert!(outs_a[0].accepted, "Alice reads parent room r1, so BindParentRoot succeeds");
+
+        carol.act(
+            Tier3Action::CallOp {
+                partitions: vec![thread.clone()],
+                op_id: 7,
+                args: vec![],
+            },
+            [21; 8],
+        );
+        let outs_c = sync_both(&mut ref_srv, &mut sql_srv, &mut carol, 1_801);
+        assert!(
+            !outs_c[0].accepted && outs_c[0].reason == reason::RULE_REFUSED && outs_c[0].app_reason == 401,
+            "Carol is direct child guest ONLY -> BindParentRoot MUST hide parent root (§8.4)!"
+        );
+
+        // Gate 5: `ServiceOnly` `§7.4` worker op on closed `audit` collection!
+        alice.act(
+            Tier3Action::CallOp {
+                partitions: vec![room.clone()],
+                op_id: 8,
+                args: vec![OpValue::Text("a1".into()), OpValue::Text("spoof".into())],
+            },
+            [22; 8],
+        );
+        let outs_a_svc = sync_both(&mut ref_srv, &mut sql_srv, &mut alice, 1_802);
+        assert!(!outs_a_svc[0].accepted && outs_a_svc[0].reason == reason::FORBIDDEN);
+
+        svc.act(
+            Tier3Action::CallOp {
+                partitions: vec![room.clone()],
+                op_id: 8,
+                args: vec![OpValue::Text("a1".into()), OpValue::Text("verified-webhook".into())],
+            },
+            [23; 8],
+        );
+        let outs_svc = sync_both(&mut ref_srv, &mut sql_srv, &mut svc, 1_803);
+        assert!(outs_svc[0].accepted);
+
+        // Gate 6: Effect-logged restore determinism across Tier-1 rule tightening (`P13` + `LLP 5000.008 D4`)!
+        // Build Release v2 (Tier 1 InstantCompatible): tighten op 1 (`sendMessage`) to ALWAYS refuse (999)!
+        let mut rel_v2 = rel_v1.clone();
+        rel_v2.release_id = 2;
+        rel_v2.schema.revision = 2;
+        let mut tightened_send = op_send_message;
+        tightened_send.code = vec![
+            OpInstr::PushLit(OpValue::Bool(false)),
+            OpInstr::Require { app_code: 999 },
+        ];
+        rel_v2.operations.insert(1, tightened_send);
+        let rel_v2 = rel_v2.with_computed_rule_digest().unwrap();
+        validate_release(&rel_v2).unwrap();
+        assert_eq!(
+            classify_upgrade(&rel_v1, &rel_v2).unwrap(),
+            UpgradeTier::InstantCompatible
+        );
+
+        // Read all archived commit batches from `sql_srv` and restore from scratch under Release v2!
+        let batches = sql_srv.read_unshipped_commit_batches(0, 1024).unwrap();
+        assert!(!batches.is_empty());
+        let mut restored = Tier3SqlServer::restore_from_commit_batches(
+            None,
+            &db_restored,
+            make_schema(rel_v2),
+            2, // new incarnation > 1 (`P13`)
+            DurabilityModeFlag::SyncArchive,
+            &batches,
+        )
+        .unwrap();
+
+        // Alice syncs against restored server -> WrongIncarnation preserves EXACT frontier & chains!
+        let r_inc = restored
+            .handle_sync("alice", 2_000, &alice.prepare_request(32))
+            .unwrap();
+        assert!(matches!(
+            r_inc,
+            Tier3SyncReply::Refused(Tier3Refusal::WrongIncarnation {
+                server_incarnation: 2,
+                restored_frontier,
+                ..
+            }) if restored_frontier == alice.f
+        ));
+        alice.install_reply(&r_inc, None).unwrap();
+        alice.attach(UnitId::PartitionEager(room.clone()));
+        let r_attach = restored
+            .handle_sync("alice", 2_001, &alice.prepare_request(32))
+            .unwrap();
+        alice.install_reply(&r_attach, None).unwrap();
+        // Verify Release-1 `m1` (edited-by-alice) SURVIVED restore even under Release-2's stricter rule!
+        let room_view = alice.read_unit(&UnitId::PartitionEager(room.clone()), 2_001);
+        let m1_restored = Row::decode(room_view.rows.get(&("messages".into(), "m1".into())).unwrap()).unwrap();
+        assert_eq!(m1_restored.get(2), Some(&FieldValue::Text("edited-by-alice".into())));
+
+        // And a NEW `sendMessage` call on the restored Release-2 server IS refused with `app_reason == 999`!
+        alice.act(
+            Tier3Action::CallOp {
+                partitions: vec![room],
+                op_id: 1,
+                args: vec![OpValue::Text("m_new_v2".into()), OpValue::Text("blocked".into())],
+            },
+            [24; 8],
+        );
+        let r_v2 = restored
+            .handle_sync("alice", 2_002, &alice.prepare_request(32))
+            .unwrap();
+        match r_v2 {
+            Tier3SyncReply::Ok(resp) => {
+                assert_eq!(resp.outcomes.len(), 1);
+                assert!(!resp.outcomes[0].accepted);
+                assert_eq!(resp.outcomes[0].reason, reason::RULE_REFUSED);
+                assert_eq!(resp.outcomes[0].app_reason, 999);
+            }
+            other => panic!("expected Ok reply with v2 refusal, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

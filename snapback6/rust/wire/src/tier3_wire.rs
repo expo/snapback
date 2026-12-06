@@ -11,6 +11,9 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::codec::{CodecError, Reader, Writer};
+use crate::rules::{
+    MAX_OP_PARAMS, MAX_OP_PARTITIONS, MAX_OP_WRITES, OpValue, read_op_value, write_op_value,
+};
 use crate::{
     Chain, Digest32, Installation, MAX_COLLECTION_BYTES, MAX_KEY_BYTES, MAX_OP_BYTES, Salt,
     UpdateRequiredInfo, Verdict, sha256,
@@ -223,6 +226,12 @@ pub enum Tier3Action {
         field_number: u32,
         monotonic_i64: i64,
     },
+    /// Declared closed-form multi-partition operation (`LLP 5000.008 D1–D2`).
+    CallOp {
+        partitions: Vec<PartitionId>,
+        op_id: u32,
+        args: Vec<OpValue>,
+    },
 }
 
 impl Tier3Action {
@@ -253,12 +262,27 @@ pub struct Tier3SubmittedAction {
 pub struct DirectoryDelta {
     pub dir_pos: u64,
     pub partition: PartitionId,
+    /// Optional `through` parent partition so offline devices can evaluate `BindParentRoot`
+    /// and walk ancestors for `PushRole` (`LLP 5000.008 D5`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub parent_partition: Option<PartitionId>,
     pub attached: bool,
     pub role: Option<Role>,
     pub expires_at: Option<i64>,
     /// Server-maintained sort key (e.g. `latest` timestamp) for `AccountRoots` ordering.
     pub order_key: i64,
     pub initial_units: Vec<UnitId>,
+}
+
+/// One bounded server-resolved row write pinned on an accepted `CallOp` outcome for exact
+/// Layer-1 `AcceptedBehind` device overlay (`LLP 5000.008 D5`, `<= MAX_OP_WRITES = 8`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ResolvedRowWrite {
+    pub partition: PartitionId,
+    pub collection: String,
+    pub key: String,
+    pub value: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -294,18 +318,24 @@ pub struct StagedPage {
     pub publish: bool,
 }
 
-/// Compact persisted decision verdict (`LLP 5000.006 §4.1`, `LLP 5000.007 D1.1`).
-/// Never carries full row blobs; carries only `written_units` + `server_stamps`.
+/// Compact persisted decision verdict (`LLP 5000.006 §4.1`, `LLP 5000.007 D1.1`, `LLP 5000.008 D3/D5`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Tier3Outcome {
     pub number: u64,
     pub accepted: bool,
     pub reason: u8,
+    /// Permanent author-assigned refusal code (`u16`, `0` when `reason != RULE_REFUSED`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub app_reason: u16,
     pub position: u64,
     pub chain: Chain,
     pub written_units: Vec<UnitId>,
     pub server_stamps: Vec<(u32, i64)>,
+    /// Bounded (`<= 8`) resolved writes for accepted `CallOp` actions so Layer-1 `AcceptedBehind`
+    /// overlays never re-execute stateful/clock-guarded bytecode across skewed unit cuts!
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub resolved_writes: Vec<ResolvedRowWrite>,
 }
 
 impl Tier3Outcome {
@@ -575,6 +605,13 @@ pub fn encode_tier3_reply(reply: &Tier3SyncReply) -> Vec<u8> {
             for d in &resp.directory_deltas {
                 w.u64(d.dir_pos);
                 write_partition(&mut w, &d.partition);
+                match &d.parent_partition {
+                    Some(pp) => {
+                        w.u8(1);
+                        write_partition(&mut w, pp);
+                    }
+                    None => w.u8(0),
+                }
                 w.u8(u8::from(d.attached));
                 match d.role {
                     Some(role) => {
@@ -744,6 +781,11 @@ pub fn decode_tier3_reply(bytes: &[u8]) -> Result<Tier3SyncReply, CodecError> {
             for _ in 0..dir_len {
                 let dir_pos = r.u64()?;
                 let partition = read_partition(&mut r)?;
+                let parent_partition = match r.u8()? {
+                    0 => None,
+                    1 => Some(read_partition(&mut r)?),
+                    _ => return Err(CodecError),
+                };
                 let attached = match r.u8()? {
                     0 => false,
                     1 => true,
@@ -771,6 +813,7 @@ pub fn decode_tier3_reply(bytes: &[u8]) -> Result<Tier3SyncReply, CodecError> {
                 directory_deltas.push(DirectoryDelta {
                     dir_pos,
                     partition,
+                    parent_partition,
                     attached,
                     role,
                     expires_at,
@@ -1184,6 +1227,22 @@ fn write_action(w: &mut Writer, a: &Tier3Action) {
             w.u32(*field_number);
             w.i64(*monotonic_i64);
         }
+        Tier3Action::CallOp {
+            partitions,
+            op_id,
+            args,
+        } => {
+            w.u8(9);
+            w.u8(partitions.len() as u8);
+            for p in partitions {
+                write_partition(w, p);
+            }
+            w.u32(*op_id);
+            w.u8(args.len() as u8);
+            for a in args {
+                write_op_value(w, a);
+            }
+        }
     }
 }
 
@@ -1266,6 +1325,30 @@ fn read_action(r: &mut Reader<'_>) -> Result<Tier3Action, CodecError> {
             field_number: r.u32()?,
             monotonic_i64: r.i64()?,
         }),
+        9 => {
+            let p_len = r.u8()? as usize;
+            if p_len == 0 || p_len > MAX_OP_PARTITIONS {
+                return Err(CodecError);
+            }
+            let mut partitions = Vec::with_capacity(p_len);
+            for _ in 0..p_len {
+                partitions.push(read_partition(r)?);
+            }
+            let op_id = r.u32()?;
+            let a_len = r.u8()? as usize;
+            if a_len > MAX_OP_PARAMS {
+                return Err(CodecError);
+            }
+            let mut args = Vec::with_capacity(a_len);
+            for _ in 0..a_len {
+                args.push(read_op_value(r)?);
+            }
+            Ok(Tier3Action::CallOp {
+                partitions,
+                op_id,
+                args,
+            })
+        }
         _ => Err(CodecError),
     }
 }
@@ -1274,6 +1357,7 @@ fn write_outcome(w: &mut Writer, o: &Tier3Outcome) {
     w.u64(o.number);
     w.u8(u8::from(o.accepted));
     w.u8(o.reason);
+    w.u16(o.app_reason);
     w.u64(o.position);
     w.fixed(&o.chain);
     w.u16(o.written_units.len() as u16);
@@ -1285,6 +1369,19 @@ fn write_outcome(w: &mut Writer, o: &Tier3Outcome) {
         w.u32(*fnum);
         w.i64(*ts);
     }
+    w.u16(o.resolved_writes.len() as u16);
+    for rw in &o.resolved_writes {
+        write_partition(w, &rw.partition);
+        w.text16(&rw.collection);
+        w.text16(&rw.key);
+        match &rw.value {
+            Some(v) => {
+                w.u8(1);
+                w.bytes32(v);
+            }
+            None => w.u8(0),
+        }
+    }
 }
 
 fn read_outcome(r: &mut Reader<'_>) -> Result<Tier3Outcome, CodecError> {
@@ -1295,6 +1392,7 @@ fn read_outcome(r: &mut Reader<'_>) -> Result<Tier3Outcome, CodecError> {
         _ => return Err(CodecError),
     };
     let reason = r.u8()?;
+    let app_reason = r.u16()?;
     let position = r.u64()?;
     let chain: Chain = r.take(32)?.try_into().map_err(|_| CodecError)?;
     let wu_len = r.u16()? as usize;
@@ -1315,14 +1413,37 @@ fn read_outcome(r: &mut Reader<'_>) -> Result<Tier3Outcome, CodecError> {
         let v = r.i64()?;
         server_stamps.push((f, v));
     }
+    let rw_len = r.u16()? as usize;
+    if rw_len > MAX_OP_WRITES {
+        return Err(CodecError);
+    }
+    let mut resolved_writes = Vec::with_capacity(rw_len);
+    for _ in 0..rw_len {
+        let partition = read_partition(r)?;
+        let collection = r.text16(MAX_COLLECTION_BYTES)?;
+        let key = r.text16(MAX_KEY_BYTES)?;
+        let value = match r.u8()? {
+            0 => None,
+            1 => Some(r.bytes32(MAX_TIER3_ROW_BYTES)?),
+            _ => return Err(CodecError),
+        };
+        resolved_writes.push(ResolvedRowWrite {
+            partition,
+            collection,
+            key,
+            value,
+        });
+    }
     Ok(Tier3Outcome {
         number,
         accepted,
         reason,
+        app_reason,
         position,
         chain,
         written_units,
         server_stamps,
+        resolved_writes,
     })
 }
 
@@ -1392,6 +1513,21 @@ mod tests {
                         monotonic_i64: 999,
                     },
                 },
+                Tier3SubmittedAction {
+                    salt: [3; 8],
+                    action: Tier3Action::CallOp {
+                        partitions: vec![
+                            PartitionId::Account("alice".into()),
+                            PartitionId::Everyone,
+                        ],
+                        op_id: 7,
+                        args: vec![
+                            OpValue::Text("draft-1".into()),
+                            OpValue::Enum(2),
+                            OpValue::Bytes(vec![1, 2, 3]),
+                        ],
+                    },
+                },
             ],
         };
         let encoded = encode_tier3_request(&req);
@@ -1413,10 +1549,17 @@ mod tests {
                 number: 10,
                 accepted: true,
                 reason: 0,
+                app_reason: 0,
                 position: 44,
                 chain: [0xEE; 32],
                 written_units: vec![UnitId::AccountRoots, unit.clone()],
                 server_stamps: vec![(2, 1_700_000_000)],
+                resolved_writes: vec![ResolvedRowWrite {
+                    partition: PartitionId::Everyone,
+                    collection: "posts".into(),
+                    key: "draft-1".into(),
+                    value: Some(vec![9, 8, 7]),
+                }],
             }],
             directory_deltas: vec![DirectoryDelta {
                 dir_pos: 44,
@@ -1424,6 +1567,7 @@ mod tests {
                     group: "chats".into(),
                     root_id: "c1".into(),
                 },
+                parent_partition: None,
                 attached: true,
                 role: Some(Role::Owner),
                 expires_at: None,

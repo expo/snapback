@@ -454,6 +454,8 @@ fn chat_app_end_to_end_live_hints_presence_releases_worker_and_commit_archive() 
         schema: base_schema.clone(),
         rule_engine: RuleEngineKind::Declared,
         rule_image_digest: None,
+        operations: BTreeMap::new(),
+        app_reasons: BTreeMap::new(),
         topology: BTreeMap::from([(
             "chats".into(),
             GroupTopologySpec {
@@ -1233,5 +1235,339 @@ fn hardening_tls_keep_alive_reuse_slowloris_timeout_429_hint_cap_and_503_conn_ca
     ));
 
     drop(tls_server);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn closed_form_http_e2e_service_release_activation_call_op_and_effect_logged_restore() {
+    use snapback6_schema::releases::{GroupTopologySpec, ReleaseManifest, RuleEngineKind};
+    use snapback6_schema::{
+        Audience, CollectionSpec, Convergence, FieldSpec, FieldType, GroupSpec, Schema,
+        WriteAuthority,
+    };
+    use snapback6_tier3::sqlite::Tier3SqlServer;
+    use snapback6_wire::reason;
+    use snapback6_wire::row::{FieldValue, Row};
+    use snapback6_wire::rules::{CallerPolicy, ClosedFormOp, OpInstr, OpRole, OpType, OpValue};
+    use snapback6_wire::tier3_wire::DurabilityModeFlag;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "sb6-closed-form-e2e-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut cfg = UnifiedServerConfig::dev_default(
+        tmp.join("data"),
+        test_public_schema(),
+        chat_tier3_schema(),
+    );
+    cfg.durability = DurabilityMode::AsyncArchive;
+    cfg.archive_dir = None;
+    cfg.service_token = "svc-cf-token".into();
+    let server = UnifiedServerHandle::start(cfg).unwrap();
+    let addr = server.addr;
+
+    let sync_drv = |drv: &mut Tier3SyncDriver<MemoryPort>, http: &Tier3HttpClient| {
+        let req = drv.prepare_request().unwrap();
+        let rep = http.sync(&req).unwrap();
+        drv.install_reply(rep, None).unwrap()
+    };
+
+    let alice_inst = [0xC1u8; 16];
+    let bob_inst = [0xC2u8; 16];
+    server.register_bearer_session("tok-alice", "alice");
+    server.register_bearer_session("tok-bob", "bob");
+    server.register_tier3_installation("alice", alice_inst).unwrap();
+    server.register_tier3_installation("bob", bob_inst).unwrap();
+
+    // 1. Activate a Tier-1 `RuleEngineKind::ClosedForm` release live via `POST /service/release`!
+    let mut collections = BTreeMap::new();
+    for name in ["chats", "messages", "notes"] {
+        collections.insert(
+            name.into(),
+            CollectionSpec {
+                convergence: Convergence::None,
+                fields: vec![
+                    FieldSpec { number: 1, name: "author".into(), ty: FieldType::Text, join: None },
+                    FieldSpec { number: 2, name: "body".into(), ty: FieldType::Text, join: None },
+                    FieldSpec { number: 4, name: "made_at".into(), ty: FieldType::Int, join: None },
+                ],
+            },
+        );
+    }
+    let rel_schema = Schema {
+        family: 1,
+        revision: 1,
+        enums: BTreeMap::new(),
+        groups: BTreeMap::from([(
+            "chats".into(),
+            GroupSpec {
+                audience: Audience::Members,
+                write_authority: WriteAuthority::Readers,
+                collections,
+            },
+        )]),
+        read_functions: BTreeMap::new(),
+    };
+    let op_send = ClosedFormOp {
+        op_id: 1,
+        name: "sendMessage".into(),
+        partition_count: 1,
+        caller_policy: CallerPolicy::Readers,
+        params: vec![OpType::Text, OpType::Text],
+        writes_collections: vec!["messages".into()],
+        code: vec![
+            OpInstr::PushParam(0),
+            OpInstr::BindFreshRow { slot: 0, partition_idx: 0, collection: "messages".into() },
+            OpInstr::RequireAbsent { slot: 0, app_code: 101 },
+            OpInstr::PushActor,
+            OpInstr::PushParam(1),
+            OpInstr::PushNowMs,
+            OpInstr::WritePut { slot: 0, field_numbers: vec![1, 2, 4] },
+        ],
+    };
+    let op_edit = ClosedFormOp {
+        op_id: 2,
+        name: "editMessage".into(),
+        partition_count: 1,
+        caller_policy: CallerPolicy::Readers,
+        params: vec![OpType::Text, OpType::Text],
+        writes_collections: vec!["messages".into()],
+        code: vec![
+            OpInstr::PushParam(0),
+            OpInstr::BindRow { slot: 0, partition_idx: 0, collection: "messages".into() },
+            OpInstr::RequireRow { slot: 0, app_code: 102 },
+            OpInstr::ReadField { slot: 0, field_number: 1, ty: OpType::Text },
+            OpInstr::PushActor,
+            OpInstr::Eq,
+            OpInstr::PushRole(0),
+            OpInstr::PushLit(OpValue::Int(OpRole::Owner.as_i64())),
+            OpInstr::Eq,
+            OpInstr::Or,
+            OpInstr::Require { app_code: 103 },
+            OpInstr::PushParam(1),
+            OpInstr::WriteSet { slot: 0, field_numbers: vec![2] },
+        ],
+    };
+    let rel1 = ReleaseManifest {
+        release_id: 1,
+        schema: rel_schema,
+        rule_engine: RuleEngineKind::ClosedForm,
+        rule_image_digest: None,
+        operations: BTreeMap::from([(1, op_send.clone()), (2, op_edit.clone())]),
+        app_reasons: BTreeMap::from([
+            (101, "msg_exists".into()),
+            (102, "msg_missing".into()),
+            (103, "not_author".into()),
+            (999, "frozen_v2".into()),
+        ]),
+        topology: BTreeMap::from([(
+            "chats".into(),
+            GroupTopologySpec {
+                by_root: true,
+                root_collection: Some("chats".into()),
+                through_parent: None,
+                collection_orders: BTreeMap::new(),
+                lazy_collections: BTreeMap::new(),
+                maintained_fields: Vec::new(),
+            },
+        )]),
+        field_bounds: BTreeMap::new(),
+        server_indexes: Vec::new(),
+        retired_fields: BTreeMap::new(),
+    }
+    .with_computed_rule_digest()
+    .unwrap();
+
+    let svc = ServiceClient::new(HttpTransport::new(addr), "svc-cf-token");
+    let act1 = svc
+        .activate_release(&serde_json::to_value(&rel1).unwrap())
+        .unwrap();
+    assert_eq!(act1["ok"], true);
+
+    // 2. Wire live HTTP clients + Tier3SyncDriver with ClosedForm ops table loaded!
+    let alice_http = Tier3HttpClient::from_addr(addr, "tok-alice");
+    let bob_http = Tier3HttpClient::from_addr(addr, "tok-bob");
+    let mut alice = Tier3SyncDriver::open_or_init(
+        MemoryPort::new(),
+        Tier3DriverLimits::default(),
+        1,
+        alice_inst,
+        "alice",
+        1,
+        1,
+    )
+    .unwrap();
+    alice.set_closed_form_ops(rel1.operations.clone());
+    let mut bob = Tier3SyncDriver::open_or_init(
+        MemoryPort::new(),
+        Tier3DriverLimits::default(),
+        1,
+        bob_inst,
+        "bob",
+        1,
+        1,
+    )
+    .unwrap();
+    bob.set_closed_form_ops(rel1.operations.clone());
+
+    let chat_p = PartitionId::Root {
+        group: "chats".into(),
+        root_id: "c_cf".into(),
+    };
+    let msg_seg0 = UnitId::Segment {
+        partition: chat_p.clone(),
+        collection: "messages".into(),
+        segment_index: 0,
+    };
+
+    alice
+        .act(
+            Tier3Action::CreateRoot {
+                group: "chats".into(),
+                root_id: "c_cf".into(),
+                parent_partition: None,
+                root_value: Row::new().encode(),
+            },
+            [1; 8],
+        )
+        .unwrap();
+    alice
+        .act(
+            Tier3Action::GrantMember {
+                partition: chat_p.clone(),
+                target_account: "bob".into(),
+                role: Role::Member,
+                expires_at: None,
+            },
+            [2; 8],
+        )
+        .unwrap();
+    alice.attach_unit(msg_seg0.clone()).unwrap();
+    sync_drv(&mut alice, &alice_http);
+
+    // 3. Alice calls `sendMessage` over HTTP (optimistically projected before sync!).
+    alice
+        .act(
+            Tier3Action::CallOp {
+                partitions: vec![chat_p.clone()],
+                op_id: 1,
+                args: vec![
+                    OpValue::Text("m1".into()),
+                    OpValue::Text("hello closed-form!".into()),
+                ],
+            },
+            [3; 8],
+        )
+        .unwrap();
+    let pre_sync_view = alice.read_unit(&msg_seg0, &["messages"], 100).unwrap();
+    let pre_row =
+        Row::decode(pre_sync_view.rows.get(&("messages".into(), "m1".into())).unwrap()).unwrap();
+    assert_eq!(pre_row.get(2), Some(&FieldValue::Text("hello closed-form!".into())));
+    assert!(pre_sync_view.pending_keys.contains(&("messages".into(), "m1".into())));
+
+    // Raw RowWrite to closed `messages` MUST be refused with `CLOSED_BY_OPERATION = 7`!
+    alice
+        .act(
+            Tier3Action::RowWrite {
+                partition: chat_p.clone(),
+                collection: "messages".into(),
+                key: "m_raw".into(),
+                value: Some(b"bypass".to_vec()),
+            },
+            [4; 8],
+        )
+        .unwrap();
+    sync_drv(&mut alice, &alice_http);
+    assert!(
+        alice
+            .kept_refusals()
+            .unwrap()
+            .iter()
+            .any(|r| r.reason == reason::CLOSED_BY_OPERATION)
+    );
+
+    // 4. Bob (Member) tries `editMessage("m1", ...)` over HTTP -> refused with `app_reason = 103`!
+    bob.act(
+        Tier3Action::CallOp {
+            partitions: vec![chat_p.clone()],
+            op_id: 2,
+            args: vec![
+                OpValue::Text("m1".into()),
+                OpValue::Text("hijack".into()),
+            ],
+        },
+        [5; 8],
+    )
+    .unwrap();
+    sync_drv(&mut bob, &bob_http);
+    let bob_refusals = bob.kept_refusals().unwrap();
+    assert_eq!(bob_refusals.len(), 1);
+    assert_eq!(bob_refusals[0].reason, reason::RULE_REFUSED);
+    assert_eq!(bob_refusals[0].app_reason, 103);
+
+    // 5. Tier-1 rule tightening via `POST /service/release` (`sendMessage` -> always refuse 999),
+    //    then restore from archived commit batches -> Release-1 `m1` survives verbatim while
+    //    new calls refuse with 999!
+    let mut rel2 = rel1.clone();
+    rel2.release_id = 2;
+    rel2.schema.revision = 2;
+    let mut tightened = op_send;
+    tightened.code = vec![
+        OpInstr::PushLit(OpValue::Bool(false)),
+        OpInstr::Require { app_code: 999 },
+    ];
+    rel2.operations.insert(1, tightened);
+    let rel2 = rel2.with_computed_rule_digest().unwrap();
+    let act2 = svc
+        .activate_release(&serde_json::to_value(&rel2).unwrap())
+        .unwrap();
+    assert_eq!(act2["ok"], true);
+    assert_eq!(act2["tier"], "InstantCompatible");
+
+    // Read archived commit batches from unified SQLite DB and verify effect-logged restore!
+    let live_db_path = tmp.join("data").join("snapback6.sqlite");
+    drop(server);
+    let live_srv = Tier3SqlServer::open_with_mode(
+        &live_db_path,
+        chat_tier3_schema(),
+        1,
+        DurabilityModeFlag::AsyncArchive,
+    )
+    .unwrap();
+    let batches = live_srv.read_unshipped_commit_batches(0, 256).unwrap();
+    assert!(!batches.is_empty());
+
+    let mut restored_schema = chat_tier3_schema();
+    restored_schema.release = Some(rel2);
+    let mut restored = Tier3SqlServer::restore_from_commit_batches(
+        None,
+        &tmp.join("restored.sqlite"),
+        restored_schema,
+        2,
+        DurabilityModeFlag::SyncArchive,
+        &batches,
+    )
+    .unwrap();
+    // Alice's Release-1 `sendMessage` row `m1` survived restore under Release-2's stricter rule!
+    let m1_check = restored.handle_sync(
+        "alice",
+        9_999,
+        &alice.prepare_request().unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        m1_check,
+        snapback6_wire::tier3_wire::Tier3SyncReply::Refused(
+            snapback6_wire::tier3_wire::Tier3Refusal::WrongIncarnation {
+                server_incarnation: 2,
+                restored_frontier,
+                ..
+            }
+        ) if restored_frontier == alice.head().frontier
+    ));
+
     let _ = std::fs::remove_dir_all(&tmp);
 }

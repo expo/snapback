@@ -8,9 +8,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use snapback6_wire::Digest32;
-use snapback6_wire::row::{FieldValue, Operation};
+use snapback6_wire::row::{FieldValue, Operation, Row};
+use snapback6_wire::rules::{ClosedFormOp, compute_rule_image_digest, validate_op};
 
-use crate::{Audience, Schema, SchemaError, check_upgrade, validate};
+use crate::{Audience, Convergence, Schema, SchemaError, check_upgrade, validate};
 
 /// Hard cap on collections per group ensuring Phase-A detach-first `Mark(Hole)` + `AccountRoots`
 /// removal for any single partition always fits Exact3's 4,096 B light-batch cap (`LLP 5000.006 §3.2`).
@@ -86,9 +87,16 @@ pub struct ReleaseManifest {
     pub schema: Schema,
     #[serde(default)]
     pub rule_engine: RuleEngineKind,
-    /// Reserved digest slot for future `ClosedForm` / `rule.wasm` deterministic rule images.
+    /// Canonical SHA-256 digest of `operations` when `rule_engine == RuleEngineKind::ClosedForm`
+    /// (`LLP 5000.008 §3`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule_image_digest: Option<Digest32>,
+    /// Declared closed-form operations keyed by permanent non-zero `op_id` (`LLP 5000.008 D1`).
+    #[serde(default)]
+    pub operations: BTreeMap<u32, ClosedFormOp>,
+    /// Permanent, never-reused author-assigned refusal codes (`1..=65535`, `LLP 5000.008 D3`).
+    #[serde(default)]
+    pub app_reasons: BTreeMap<u16, String>,
     #[serde(default)]
     pub topology: BTreeMap<String, GroupTopologySpec>,
     #[serde(default)]
@@ -97,6 +105,29 @@ pub struct ReleaseManifest {
     pub server_indexes: Vec<ServerIndexSpec>,
     #[serde(default)]
     pub retired_fields: BTreeMap<String, BTreeSet<u32>>,
+}
+
+impl ReleaseManifest {
+    /// Collections closed to raw generic `RowWrite`/`RowOp` because at least one declared
+    /// [`ClosedFormOp`] writes them (`LLP 5000.008 D1`, `LLP 1203.002 D3`).
+    pub fn closed_collections(&self) -> BTreeSet<&str> {
+        let mut out = BTreeSet::new();
+        for op in self.operations.values() {
+            for c in &op.writes_collections {
+                out.insert(c.as_str());
+            }
+        }
+        out
+    }
+
+    /// Compute and stamp `rule_image_digest` for `RuleEngineKind::ClosedForm`.
+    pub fn with_computed_rule_digest(mut self) -> Result<Self, SchemaError> {
+        let digest = compute_rule_image_digest(&self.operations)
+            .map_err(|e| SchemaError::UpgradeViolation(format!("invalid ClosedFormOp: {e:?}")))?;
+        self.rule_engine = RuleEngineKind::ClosedForm;
+        self.rule_image_digest = Some(digest);
+        Ok(self)
+    }
 }
 
 /// Four-tier upgrade classification strictly aligned with wire & Exact3 `storage_layout_digest`
@@ -178,6 +209,60 @@ pub fn validate_release(manifest: &ReleaseManifest) -> Result<(), SchemaError> {
             }
         }
     }
+    // Validate `LLP 5000.008` ClosedForm operations, permanent `app_reasons`, convergence fence,
+    // and `rule_image_digest`.
+    if manifest.app_reasons.contains_key(&0) {
+        return Err(SchemaError::UpgradeViolation(
+            "app_reasons code 0 is reserved and forbidden".into(),
+        ));
+    }
+    if manifest.rule_engine == RuleEngineKind::Declared && !manifest.operations.is_empty() {
+        return Err(SchemaError::UpgradeViolation(
+            "RuleEngineKind::Declared release cannot carry ClosedForm operations".into(),
+        ));
+    }
+    for (&op_id, op) in &manifest.operations {
+        if op.op_id != op_id {
+            return Err(SchemaError::UpgradeViolation(format!(
+                "operation map key {op_id} does not match op.op_id {}",
+                op.op_id
+            )));
+        }
+        validate_op(op).map_err(|e| {
+            SchemaError::UpgradeViolation(format!("invalid ClosedFormOp {op_id}: {e:?}"))
+        })?;
+        for app_code in op.referenced_app_codes() {
+            if !manifest.app_reasons.contains_key(&app_code) {
+                return Err(SchemaError::UpgradeViolation(format!(
+                    "ClosedFormOp {op_id} references undeclared app_reason code {app_code}"
+                )));
+            }
+        }
+        for cname in &op.writes_collections {
+            let Some((_, _, coll)) = manifest.schema.find_collection(cname) else {
+                return Err(SchemaError::UpgradeViolation(format!(
+                    "ClosedFormOp {op_id} writes unknown collection `{cname}`"
+                )));
+            };
+            // Convergence fence (`LLP 5000.008 D1`): closed-form ops cannot target semilattice collections!
+            if coll.convergence != Convergence::None {
+                return Err(SchemaError::UpgradeViolation(format!(
+                    "ClosedFormOp {op_id} cannot write convergent collection `{cname}` ({:?})",
+                    coll.convergence
+                )));
+            }
+        }
+    }
+    if manifest.rule_engine == RuleEngineKind::ClosedForm {
+        let expected = compute_rule_image_digest(&manifest.operations).map_err(|e| {
+            SchemaError::UpgradeViolation(format!("compute rule_image_digest: {e:?}"))
+        })?;
+        if manifest.rule_image_digest != Some(expected) {
+            return Err(SchemaError::UpgradeViolation(
+                "ClosedForm release rule_image_digest missing or mismatched".into(),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -224,6 +309,43 @@ pub fn classify_upgrade(
                     "retired field #{num} dropped from retired set on `{cname}`"
                 ));
             }
+        }
+    }
+
+    // `LLP 5000.008 D6` (Panel Fork C consensus):
+    // - Permanent `app_reasons` codes cannot be removed or renamed within a schema family.
+    // - Existing `op_id`s cannot be removed or have their parameter signature / partition count
+    //   mutated in place (use a refuse-always body to retire or allocate a new `op_id`).
+    // - Adding new `op_id`s, closing an existing generic collection (Tier 1 -> CLOSED_BY_OPERATION),
+    //   adding a new closed collection, and updating an existing op body with identical signature
+    //   are all Tier 1 (`InstantCompatible`)!
+    for (&code, old_name) in &active.app_reasons {
+        match next.app_reasons.get(&code) {
+            Some(new_name) if new_name == old_name => {}
+            Some(new_name) => {
+                return Err(SchemaError::UpgradeViolation(format!(
+                    "permanent app_reason code {code} renamed `{old_name}` -> `{new_name}`"
+                )));
+            }
+            None => {
+                return Err(SchemaError::UpgradeViolation(format!(
+                    "permanent app_reason code {code} (`{old_name}`) removed"
+                )));
+            }
+        }
+    }
+    for (&op_id, old_op) in &active.operations {
+        let Some(new_op) = next.operations.get(&op_id) else {
+            return Err(SchemaError::UpgradeViolation(format!(
+                "permanent op_id {op_id} (`{}`) removed; retire via refuse-always body instead",
+                old_op.name
+            )));
+        };
+        if old_op.params != new_op.params || old_op.partition_count != new_op.partition_count {
+            return Err(SchemaError::UpgradeViolation(format!(
+                "permanent op_id {op_id} (`{}`) changed parameter signature or partition_count; allocate a new op_id instead",
+                old_op.name
+            )));
         }
     }
 
@@ -302,6 +424,35 @@ pub fn classify_upgrade(
     } else {
         Ok(UpgradeTier::InstantCompatible)
     }
+}
+
+/// Enforce declared field bounds (`LLP 5000 §3.3`, `LLP 5000.007 D5`, `LLP 5000.008`) on a concrete [`Row`].
+pub fn enforce_declared_bounds_on_row(
+    manifest: &ReleaseManifest,
+    collection: &str,
+    row: &Row,
+) -> Result<(), u8> {
+    for (&num, val) in &row.fields {
+        let Some(bounds) = manifest.field_bounds.get(&(collection.to_owned(), num)) else {
+            continue;
+        };
+        match val {
+            FieldValue::Int(v)
+                if bounds.min_i64.is_some_and(|lo| *v < lo)
+                    || bounds.max_i64.is_some_and(|hi| *v > hi) =>
+            {
+                return Err(snapback6_wire::reason::INVALID_FIELD);
+            }
+            FieldValue::Text(s) if bounds.max_len.is_some_and(|max| s.len() > max) => {
+                return Err(snapback6_wire::reason::INVALID_FIELD);
+            }
+            FieldValue::Bytes(b) if bounds.max_len.is_some_and(|max| b.len() > max) => {
+                return Err(snapback6_wire::reason::INVALID_FIELD);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Enforce declared field bounds (`LLP 5000 §3.3`, `LLP 5000.007 D5`) on an admitted operation.
@@ -397,6 +548,8 @@ mod tests {
             schema,
             rule_engine: RuleEngineKind::Declared,
             rule_image_digest: None,
+            operations: BTreeMap::new(),
+            app_reasons: BTreeMap::new(),
             topology: BTreeMap::from([(
                 "chats".into(),
                 GroupTopologySpec {
@@ -480,5 +633,112 @@ mod tests {
             classify_upgrade(&r4, &r5).unwrap(),
             UpgradeTier::IncompatibleNewFamily { .. }
         ));
+    }
+
+    #[test]
+    fn closed_form_release_validation_convergence_fence_and_tier1_closure_work() {
+        use snapback6_wire::rules::{CallerPolicy, OpInstr, OpType, OpValue};
+
+        let r1 = chat_release(1, 1);
+
+        // Tier 1: closing existing `messages` collection by attaching a ClosedForm op!
+        let edit_op = ClosedFormOp {
+            op_id: 1,
+            name: "editMessage".into(),
+            partition_count: 1,
+            caller_policy: CallerPolicy::Readers,
+            params: vec![OpType::Text, OpType::Text],
+            writes_collections: vec!["messages".into()],
+            code: vec![
+                OpInstr::PushParam(0),
+                OpInstr::BindRow {
+                    slot: 0,
+                    partition_idx: 0,
+                    collection: "messages".into(),
+                },
+                OpInstr::RequireRow {
+                    slot: 0,
+                    app_code: 100,
+                },
+                OpInstr::PushParam(1),
+                OpInstr::WriteSet {
+                    slot: 0,
+                    field_numbers: vec![1],
+                },
+            ],
+        };
+        let mut r2 = chat_release(2, 2);
+        r2.app_reasons.insert(100, "NO_SUCH_MESSAGE".into());
+        r2.operations.insert(1, edit_op.clone());
+        let r2 = r2.with_computed_rule_digest().unwrap();
+        assert_eq!(classify_upgrade(&r1, &r2).unwrap(), UpgradeTier::InstantCompatible);
+        assert!(r2.closed_collections().contains("messages"));
+
+        // Tier 1: tightening op_id=1 body with identical signature + adding new permanent app_reason!
+        let mut tightened = edit_op.clone();
+        tightened.code = vec![
+            OpInstr::PushParam(0),
+            OpInstr::BindRow {
+                slot: 0,
+                partition_idx: 0,
+                collection: "messages".into(),
+            },
+            OpInstr::RequireRow {
+                slot: 0,
+                app_code: 100,
+            },
+            OpInstr::PushParam(1),
+            OpInstr::ByteLen,
+            OpInstr::PushLit(OpValue::Int(0)),
+            OpInstr::Gt,
+            OpInstr::Require { app_code: 101 },
+            OpInstr::PushParam(1),
+            OpInstr::WriteSet {
+                slot: 0,
+                field_numbers: vec![1],
+            },
+        ];
+        let mut r3 = r2.clone();
+        r3.release_id = 3;
+        r3.schema.revision = 3;
+        r3.app_reasons.insert(101, "EMPTY_MESSAGE".into());
+        r3.operations.insert(1, tightened);
+        let r3 = r3.with_computed_rule_digest().unwrap();
+        assert_eq!(classify_upgrade(&r2, &r3).unwrap(), UpgradeTier::InstantCompatible);
+
+        // Removing permanent op_id or mutating its params MUST be rejected!
+        let mut r_bad_sig = r3.clone();
+        r_bad_sig.release_id = 4;
+        r_bad_sig.operations.get_mut(&1).unwrap().params = vec![OpType::Text];
+        r_bad_sig.operations.get_mut(&1).unwrap().code = vec![
+            OpInstr::PushParam(0),
+            OpInstr::BindRow {
+                slot: 0,
+                partition_idx: 0,
+                collection: "messages".into(),
+            },
+            OpInstr::WriteRemove { slot: 0 },
+        ];
+        let r_bad_sig = r_bad_sig.with_computed_rule_digest().unwrap();
+        assert!(classify_upgrade(&r3, &r_bad_sig).is_err());
+
+        // Renaming permanent app_reason code MUST be rejected!
+        let mut r_bad_reason = r3.clone();
+        r_bad_reason.release_id = 4;
+        r_bad_reason.app_reasons.insert(100, "RENAMED".into());
+        assert!(classify_upgrade(&r3, &r_bad_reason).is_err());
+
+        // Convergence fence: targeting a KeyOnlyMark collection MUST fail validate_release!
+        let mut r_conv = r2.clone();
+        r_conv
+            .schema
+            .groups
+            .get_mut("chats")
+            .unwrap()
+            .collections
+            .get_mut("messages")
+            .unwrap()
+            .convergence = Convergence::KeyOnlyMark;
+        assert!(validate_release(&r_conv).is_err());
     }
 }

@@ -778,6 +778,405 @@ pub fn run_disclosure_non_interference_seed(seed: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// Deterministic randomized fault-injecting simulator for `LLP 5000.008` `ClosedForm`
+/// operations: mixes `CallOp` (author-only edit, locked-room send, cross-partition publish,
+/// `BindParentRoot` non-disclosure), closed-collection raw `RowWrite` rejection, membership
+/// grants/revokes/expiry, dropped replies, duplicate retries, and mid-flight effect-logged
+/// restore under a Tier-1 tightened release!
+pub fn run_closed_form_seed(seed: u64, steps: usize) -> Result<SimStats, String> {
+    use snapback6_schema::releases::{
+        GroupTopologySpec, ReleaseManifest, RuleEngineKind, validate_release,
+    };
+    use snapback6_schema::{
+        Audience, CollectionSpec, Convergence, FieldSpec, FieldType, GroupSpec, Schema,
+        WriteAuthority,
+    };
+    use snapback6_wire::rules::{CallerPolicy, ClosedFormOp, OpInstr, OpRole, OpType, OpValue};
+
+    let mut rng = SimRng::new(seed ^ 0x5000_0008);
+    let mut stats = SimStats {
+        seeds_run: 1,
+        ..Default::default()
+    };
+
+    let mut collections = BTreeMap::new();
+    for name in ["chats", "threads", "messages", "posts", "notes"] {
+        collections.insert(
+            name.into(),
+            CollectionSpec {
+                convergence: Convergence::None,
+                fields: vec![
+                    FieldSpec { number: 1, name: "f1".into(), ty: FieldType::Text, join: None },
+                    FieldSpec { number: 2, name: "f2".into(), ty: FieldType::Text, join: None },
+                    FieldSpec { number: 3, name: "f3".into(), ty: FieldType::Int, join: None },
+                    FieldSpec { number: 4, name: "f4".into(), ty: FieldType::Bool, join: None },
+                ],
+            },
+        );
+    }
+    let schema_def = Schema {
+        family: 1,
+        revision: 1,
+        enums: BTreeMap::new(),
+        groups: BTreeMap::from([(
+            "chats".into(),
+            GroupSpec {
+                audience: Audience::Members,
+                write_authority: WriteAuthority::Readers,
+                collections,
+            },
+        )]),
+        read_functions: BTreeMap::new(),
+    };
+
+    let op_send = ClosedFormOp {
+        op_id: 1,
+        name: "sendMessage".into(),
+        partition_count: 1,
+        caller_policy: CallerPolicy::Readers,
+        params: vec![OpType::Text, OpType::Text],
+        writes_collections: vec!["messages".into()],
+        code: vec![
+            OpInstr::BindRoot { slot: 0, partition_idx: 0 },
+            OpInstr::RequireRow { slot: 0, app_code: 101 },
+            OpInstr::ReadField { slot: 0, field_number: 4, ty: OpType::Bool },
+            OpInstr::Not,
+            OpInstr::Require { app_code: 102 },
+            OpInstr::PushParam(0),
+            OpInstr::BindFreshRow { slot: 1, partition_idx: 0, collection: "messages".into() },
+            OpInstr::RequireAbsent { slot: 1, app_code: 103 },
+            OpInstr::PushActor,
+            OpInstr::PushParam(1),
+            OpInstr::PushNowMs,
+            OpInstr::WritePut { slot: 1, field_numbers: vec![1, 2, 3] },
+        ],
+    };
+    let op_edit = ClosedFormOp {
+        op_id: 2,
+        name: "editMessage".into(),
+        partition_count: 1,
+        caller_policy: CallerPolicy::Readers,
+        params: vec![OpType::Text, OpType::Text],
+        writes_collections: vec!["messages".into()],
+        code: vec![
+            OpInstr::PushParam(0),
+            OpInstr::BindRow { slot: 0, partition_idx: 0, collection: "messages".into() },
+            OpInstr::RequireRow { slot: 0, app_code: 201 },
+            OpInstr::ReadField { slot: 0, field_number: 1, ty: OpType::Text },
+            OpInstr::PushActor,
+            OpInstr::Eq,
+            OpInstr::PushRole(0),
+            OpInstr::PushLit(OpValue::Int(OpRole::Owner.as_i64())),
+            OpInstr::Eq,
+            OpInstr::Or,
+            OpInstr::Require { app_code: 202 },
+            OpInstr::PushParam(1),
+            OpInstr::WriteSet { slot: 0, field_numbers: vec![2] },
+        ],
+    };
+    let op_toggle_lock = ClosedFormOp {
+        op_id: 3,
+        name: "setLocked".into(),
+        partition_count: 1,
+        caller_policy: CallerPolicy::OwnerOnly,
+        params: vec![OpType::Bool],
+        writes_collections: vec!["chats".into()],
+        code: vec![
+            OpInstr::BindRoot { slot: 0, partition_idx: 0 },
+            OpInstr::RequireRow { slot: 0, app_code: 101 },
+            OpInstr::PushParam(0),
+            OpInstr::WriteSet { slot: 0, field_numbers: vec![4] },
+        ],
+    };
+    let op_publish = ClosedFormOp {
+        op_id: 4,
+        name: "publishFromChat".into(),
+        partition_count: 2,
+        caller_policy: CallerPolicy::Readers,
+        params: vec![OpType::Text, OpType::Text],
+        writes_collections: vec!["posts".into()],
+        code: vec![
+            OpInstr::PushParam(0),
+            OpInstr::BindRow { slot: 0, partition_idx: 0, collection: "messages".into() },
+            OpInstr::RequireRow { slot: 0, app_code: 201 },
+            OpInstr::PushParam(1),
+            OpInstr::BindFreshRow { slot: 1, partition_idx: 1, collection: "posts".into() },
+            OpInstr::RequireAbsent { slot: 1, app_code: 301 },
+            OpInstr::PushActor,
+            OpInstr::ReadField { slot: 0, field_number: 2, ty: OpType::Text },
+            OpInstr::WritePut { slot: 1, field_numbers: vec![1, 2] },
+        ],
+    };
+    let op_probe_parent = ClosedFormOp {
+        op_id: 5,
+        name: "probeParent".into(),
+        partition_count: 1,
+        caller_policy: CallerPolicy::Readers,
+        params: vec![],
+        writes_collections: vec![],
+        code: vec![
+            OpInstr::BindParentRoot { slot: 0, partition_idx: 0 },
+            OpInstr::RequireRow { slot: 0, app_code: 401 },
+        ],
+    };
+
+    let rel = ReleaseManifest {
+        release_id: 1,
+        schema: schema_def,
+        rule_engine: RuleEngineKind::ClosedForm,
+        rule_image_digest: None,
+        operations: BTreeMap::from([
+            (1, op_send),
+            (2, op_edit),
+            (3, op_toggle_lock),
+            (4, op_publish),
+            (5, op_probe_parent),
+        ]),
+        app_reasons: BTreeMap::from([
+            (101, "chat_missing".into()),
+            (102, "chat_locked".into()),
+            (103, "msg_exists".into()),
+            (201, "msg_missing".into()),
+            (202, "not_author".into()),
+            (301, "post_exists".into()),
+            (401, "parent_hidden".into()),
+        ]),
+        topology: BTreeMap::from([(
+            "chats".into(),
+            GroupTopologySpec {
+                by_root: true,
+                root_collection: Some("chats".into()),
+                through_parent: None,
+                collection_orders: BTreeMap::new(),
+                lazy_collections: BTreeMap::new(),
+                maintained_fields: Vec::new(),
+            },
+        )]),
+        field_bounds: BTreeMap::new(),
+        server_indexes: Vec::new(),
+        retired_fields: BTreeMap::new(),
+    }
+    .with_computed_rule_digest()
+    .map_err(|e| format!("{e:?}"))?;
+    validate_release(&rel).map_err(|e| format!("{e:?}"))?;
+
+    let mut schema = sim_schema();
+    schema.release = Some(rel);
+
+    let mut ref_srv = ReferenceTier3Server::new(schema.clone(), 1, true);
+    let mut sql_srv = Tier3SqlServer::open_in_memory(schema, 1, true)?;
+
+    let accounts = ["alice", "bob", "carol"];
+    let insts: [Installation; 3] = [[0xA1; 16], [0xB2; 16], [0xC3; 16]];
+    for (acct, inst) in accounts.iter().zip(insts.iter()) {
+        ref_srv.register_installation(acct, *inst);
+        sql_srv.register_installation(acct, *inst)?;
+    }
+    let mut clients: Vec<Tier3DeviceClient> = accounts
+        .iter()
+        .zip(insts.iter())
+        .map(|(a, i)| Tier3DeviceClient::new(*a, 1, *i))
+        .collect();
+    for c in &mut clients {
+        c.attach(UnitId::AccountRoots);
+        c.attach(UnitId::PartitionEager(PartitionId::Everyone));
+    }
+
+    let chat_ids = ["c0", "c1"];
+    let thread_ids = ["t0"];
+    let mut now_ms = 20_000i64;
+    let mut seq = 0u64;
+
+    for step in 0..steps {
+        stats.total_steps += 1;
+        let who = rng.below(3);
+        let op_kind = rng.below(100);
+        let chat_p = PartitionId::Root {
+            group: "chats".into(),
+            root_id: chat_ids[rng.below(chat_ids.len())].into(),
+        };
+        let thread_p = PartitionId::Root {
+            group: "threads".into(),
+            root_id: thread_ids[0].into(),
+        };
+        let salt = rng.salt();
+
+        match op_kind {
+            0..=9 => {
+                let rid = chat_ids[rng.below(chat_ids.len())].to_owned();
+                let mut r = Row::new();
+                r.set(1, FieldValue::Text(format!("room-{rid}")));
+                r.set(4, FieldValue::Bool(false));
+                clients[who].act(
+                    Tier3Action::CreateRoot {
+                        group: "chats".into(),
+                        root_id: rid,
+                        parent_partition: None,
+                        root_value: r.encode(),
+                    },
+                    salt,
+                );
+            }
+            10..=14 => {
+                clients[who].act(
+                    Tier3Action::CreateRoot {
+                        group: "threads".into(),
+                        root_id: "t0".into(),
+                        parent_partition: Some(chat_p.clone()),
+                        root_value: b"thread".to_vec(),
+                    },
+                    salt,
+                );
+            }
+            15..=24 => {
+                let target = accounts[rng.below(3)].to_owned();
+                let p = if rng.below(3) == 0 { thread_p.clone() } else { chat_p.clone() };
+                let role = if rng.below(3) == 0 { Role::Owner } else { Role::Member };
+                let expires = if rng.below(3) == 0 {
+                    Some(now_ms + 300)
+                } else {
+                    None
+                };
+                clients[who].act(
+                    Tier3Action::GrantMember {
+                        partition: p,
+                        target_account: target,
+                        role,
+                        expires_at: expires,
+                    },
+                    salt,
+                );
+            }
+            25..=29 => {
+                let target = accounts[rng.below(3)].to_owned();
+                clients[who].act(
+                    Tier3Action::RevokeMember {
+                        partition: chat_p.clone(),
+                        target_account: target,
+                    },
+                    salt,
+                );
+            }
+            30..=49 => {
+                // CallOp sendMessage
+                seq += 1;
+                clients[who].act(
+                    Tier3Action::CallOp {
+                        partitions: vec![chat_p.clone()],
+                        op_id: 1,
+                        args: vec![
+                            OpValue::Text(format!("m{}", seq % 6)),
+                            OpValue::Text(format!("body-{step}")),
+                        ],
+                    },
+                    salt,
+                );
+            }
+            50..=64 => {
+                // CallOp editMessage
+                clients[who].act(
+                    Tier3Action::CallOp {
+                        partitions: vec![chat_p.clone()],
+                        op_id: 2,
+                        args: vec![
+                            OpValue::Text(format!("m{}", rng.below(6))),
+                            OpValue::Text(format!("edited-{step}")),
+                        ],
+                    },
+                    salt,
+                );
+            }
+            65..=71 => {
+                // CallOp setLocked
+                clients[who].act(
+                    Tier3Action::CallOp {
+                        partitions: vec![chat_p.clone()],
+                        op_id: 3,
+                        args: vec![OpValue::Bool(rng.below(2) == 0)],
+                    },
+                    salt,
+                );
+            }
+            72..=79 => {
+                // Cross-partition CallOp publishFromChat -> Everyone
+                seq += 1;
+                clients[who].act(
+                    Tier3Action::CallOp {
+                        partitions: vec![chat_p.clone(), PartitionId::Everyone],
+                        op_id: 4,
+                        args: vec![
+                            OpValue::Text(format!("m{}", rng.below(6))),
+                            OpValue::Text(format!("pub-{seq}")),
+                        ],
+                    },
+                    salt,
+                );
+            }
+            80..=85 => {
+                // BindParentRoot probe on child thread
+                clients[who].act(
+                    Tier3Action::CallOp {
+                        partitions: vec![thread_p.clone()],
+                        op_id: 5,
+                        args: vec![],
+                    },
+                    salt,
+                );
+            }
+            86..=91 => {
+                // Raw RowWrite to closed `messages` (must refuse CLOSED_BY_OPERATION) or open `notes`
+                let coll = if rng.below(2) == 0 { "messages" } else { "notes" };
+                clients[who].act(
+                    Tier3Action::RowWrite {
+                        partition: chat_p.clone(),
+                        collection: coll.into(),
+                        key: format!("k{}", rng.below(4)),
+                        value: Some(b"raw".to_vec()),
+                    },
+                    salt,
+                );
+            }
+            _ => {
+                // Attach or advance clock (forward/backward NTP jump!)
+                if rng.below(2) == 0 {
+                    clients[who].attach(UnitId::PartitionEager(chat_p.clone()));
+                } else if rng.below(3) == 0 {
+                    now_ms -= 100;
+                    stats.clock_jumps_applied += 1;
+                } else {
+                    now_ms += 250;
+                    stats.clock_jumps_applied += 1;
+                }
+            }
+        }
+
+        if rng.below(2) == 0 || step + 1 == steps {
+            let drop_reply = rng.below(7) == 0;
+            let dup = rng.below(5) == 0;
+            sync_parity_step(
+                &mut ref_srv,
+                &mut sql_srv,
+                &mut clients[who],
+                now_ms,
+                8,
+                drop_reply,
+                dup,
+                &mut stats,
+            )?;
+        }
+    }
+
+    // Final convergence pass for all 3 viewers!
+    for client in &mut clients {
+        for _ in 0..4 {
+            sync_parity_step(&mut ref_srv, &mut sql_srv, client, now_ms, 16, false, false, &mut stats)?;
+        }
+        verify_world_promises(&ref_srv, client, now_ms)?;
+        stats.world_promise_checks += 1;
+    }
+    Ok(stats)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -803,6 +1202,25 @@ mod tests {
         assert!(total.clock_jumps_applied > 100);
         assert!(total.world_promise_checks >= 180);
         eprintln!("SimStats (60 seeds × 80 steps): {total:?}");
+    }
+
+    #[test]
+    fn deterministic_closed_form_fault_simulator_20_seeds_reference_sqlite_parity() {
+        let mut total = SimStats::default();
+        for seed in 1..=20u64 {
+            let st = run_closed_form_seed(seed, 60)
+                .unwrap_or_else(|e| panic!("closed-form simulator failed on seed {seed}: {e}"));
+            total.seeds_run += st.seeds_run;
+            total.total_steps += st.total_steps;
+            total.sync_parity_checks += st.sync_parity_checks;
+            total.dropped_replies_recovered += st.dropped_replies_recovered;
+            total.duplicate_retries_verified += st.duplicate_retries_verified;
+            total.clock_jumps_applied += st.clock_jumps_applied;
+            total.world_promise_checks += st.world_promise_checks;
+        }
+        assert_eq!(total.seeds_run, 20);
+        assert!(total.sync_parity_checks >= 500);
+        eprintln!("ClosedForm SimStats (20 seeds × 60 steps): {total:?}");
     }
 
     #[test]

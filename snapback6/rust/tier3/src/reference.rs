@@ -13,8 +13,12 @@
 // @ref LLP 5000.007#d1-unified-reference-first-tier-3-engine--canonical-binary-wire — unified Tier-3 reference with AccountRoots, maintained fields, RowOp, ConditionalBackfill, and attached_version
 use std::collections::{BTreeMap, BTreeSet};
 
-use snapback6_schema::releases::enforce_declared_bounds;
+use snapback6_schema::releases::{enforce_declared_bounds, enforce_declared_bounds_on_row};
 use snapback6_wire::row::{FieldValue, Operation, Row};
+use snapback6_wire::rules::{
+    CallerPolicy, OpEvalContext, OpEvalOutcome, OpRole, OpSlotLookup, OpSnapshot, eval_closed_form,
+};
+use snapback6_wire::tier3_wire::ResolvedRowWrite;
 use snapback6_wire::{Chain, Installation, genesis_chain, next_chain, reason};
 
 use crate::types::{
@@ -66,9 +70,114 @@ struct InstallationState {
     prev_attached_set: BTreeSet<UnitId>,
 }
 
+struct RefDecision {
+    accepted: bool,
+    reason: u8,
+    app_reason: u16,
+    written_units: Vec<UnitId>,
+    server_stamps: Vec<(u32, i64)>,
+    resolved_writes: Vec<ResolvedRowWrite>,
+}
+
+impl RefDecision {
+    fn refused(reason: u8, app_reason: u16) -> Self {
+        Self {
+            accepted: false,
+            reason,
+            app_reason,
+            written_units: Vec::new(),
+            server_stamps: Vec::new(),
+            resolved_writes: Vec::new(),
+        }
+    }
+
+    fn accepted(
+        written_units: Vec<UnitId>,
+        server_stamps: Vec<(u32, i64)>,
+        resolved_writes: Vec<ResolvedRowWrite>,
+    ) -> Self {
+        Self {
+            accepted: true,
+            reason: 0,
+            app_reason: 0,
+            written_units,
+            server_stamps,
+            resolved_writes,
+        }
+    }
+}
+
+struct RefOpSnapshot<'a> {
+    srv: &'a ReferenceTier3Server,
+    actor: &'a str,
+    now_ms: i64,
+    partitions: &'a [PartitionId],
+}
+
+impl OpSnapshot for RefOpSnapshot<'_> {
+    fn read_row(
+        &self,
+        partition_idx: u8,
+        collection: &str,
+        key: &str,
+        _optimistic_fresh: bool,
+    ) -> OpSlotLookup {
+        let Some(p) = self.partitions.get(partition_idx as usize) else {
+            return OpSlotLookup::Held(None);
+        };
+        let row = self
+            .srv
+            .rows
+            .get(&(p.clone(), collection.to_owned(), key.to_owned()))
+            .and_then(|e| Row::decode(&e.value).ok());
+        OpSlotLookup::Held(row)
+    }
+
+    fn read_root(&self, partition_idx: u8) -> Option<(String, String, OpSlotLookup)> {
+        let PartitionId::Root { group, root_id } = self.partitions.get(partition_idx as usize)? else {
+            return None;
+        };
+        let p = PartitionId::Root {
+            group: group.clone(),
+            root_id: root_id.clone(),
+        };
+        let row = self
+            .srv
+            .rows
+            .get(&(p, group.clone(), root_id.clone()))
+            .and_then(|e| Row::decode(&e.value).ok());
+        Some((group.clone(), root_id.clone(), OpSlotLookup::Held(row)))
+    }
+
+    fn read_parent_root(&self, partition_idx: u8) -> OpSlotLookup {
+        let Some(p) = self.partitions.get(partition_idx as usize) else {
+            return OpSlotLookup::Held(None);
+        };
+        let Some(parent) = self.srv.partitions.get(p).and_then(|m| m.parent.as_ref()) else {
+            return OpSlotLookup::Held(None);
+        };
+        // Strict `LLP 5000 §8.4` disclosure gate: direct child guests who cannot read the
+        // parent partition NEVER observe parent root fields!
+        if self.actor != "__snapback_service__" && !self.srv.can_read(self.actor, parent, self.now_ms)
+        {
+            return OpSlotLookup::Held(None);
+        }
+        let PartitionId::Root { group, root_id } = parent else {
+            return OpSlotLookup::Held(None);
+        };
+        let row = self
+            .srv
+            .rows
+            .get(&(parent.clone(), group.clone(), root_id.clone()))
+            .and_then(|e| Row::decode(&e.value).ok());
+        OpSlotLookup::Held(row)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct SnapshotPoint {
     position: u64,
+    monotonic_clock_ms: i64,
     partitions: BTreeMap<PartitionId, PartitionMeta>,
     memberships: BTreeMap<(PartitionId, String), MembershipState>,
     dir_log: Vec<(u64, String, DirectoryDelta)>,
@@ -85,6 +194,7 @@ pub struct ReferenceTier3Server {
     incarnation: u64,
     position: u64,
     durable_position: u64,
+    monotonic_clock_ms: i64,
     durability_mode: DurabilityModeFlag,
     partitions: BTreeMap<PartitionId, PartitionMeta>,
     memberships: BTreeMap<(PartitionId, String), MembershipState>,
@@ -120,6 +230,7 @@ impl ReferenceTier3Server {
             incarnation,
             position: 0,
             durable_position: 0,
+            monotonic_clock_ms: 0,
             durability_mode,
             partitions: BTreeMap::new(),
             memberships: BTreeMap::new(),
@@ -205,6 +316,7 @@ impl ReferenceTier3Server {
             self.position,
             SnapshotPoint {
                 position: self.position,
+                monotonic_clock_ms: self.monotonic_clock_ms,
                 partitions: self.partitions.clone(),
                 memberships: self.memberships.clone(),
                 dir_log: self.dir_log.clone(),
@@ -233,6 +345,7 @@ impl ReferenceTier3Server {
         };
         self.incarnation = next_inc;
         self.position = snap.position;
+        self.monotonic_clock_ms = snap.monotonic_clock_ms;
         self.durable_position = if self.durability_mode == DurabilityModeFlag::Ephemeral {
             0
         } else {
@@ -614,18 +727,19 @@ impl ReferenceTier3Server {
                 break;
             }
             let next_c = next_chain(&chain, &sub.salt, &op_bytes);
-            let (accepted, code, written_units, server_stamps) =
-                self.decide_one(account_id, now_ms, &sub.action);
+            let dec = self.decide_one(account_id, now_ms, &sub.action);
             frontier = num;
             chain = next_c;
             let outcome = Tier3Outcome {
                 number: num,
-                accepted,
-                reason: code,
+                accepted: dec.accepted,
+                reason: dec.reason,
+                app_reason: dec.app_reason,
                 position: self.position,
                 chain: next_c,
-                written_units,
-                server_stamps,
+                written_units: dec.written_units,
+                server_stamps: dec.server_stamps,
+                resolved_writes: dec.resolved_writes,
             };
             verdicts.insert(num, outcome.clone());
             outcomes.push(outcome);
@@ -1110,12 +1224,44 @@ impl ReferenceTier3Server {
         }
     }
 
+    fn role_for_op(&self, actor: &str, p: &PartitionId, now_ms: i64) -> OpRole {
+        if actor == "__snapback_service__" {
+            return OpRole::Service;
+        }
+        match p {
+            PartitionId::Account(owner) if owner == actor => OpRole::Owner,
+            PartitionId::Everyone => OpRole::Member,
+            PartitionId::Root { .. } => {
+                if self.is_owner(actor, p, now_ms) {
+                    OpRole::Owner
+                } else if self.can_read(actor, p, now_ms) {
+                    OpRole::Member
+                } else {
+                    OpRole::None
+                }
+            }
+            _ => OpRole::None,
+        }
+    }
+
+    fn is_collection_closed(&self, collection: &str) -> bool {
+        self.schema
+            .release
+            .as_ref()
+            .is_some_and(|r| r.closed_collections().contains(collection))
+    }
+
     fn decide_one(
         &mut self,
         actor: &str,
         now_ms: i64,
         action: &Tier3Action,
-    ) -> (bool, u8, Vec<UnitId>, Vec<(u32, i64)>) {
+    ) -> RefDecision {
+        // Monotonic persisted server decision clock (`LLP 5000.008 D4`).
+        let effective_now = self.monotonic_clock_ms.max(now_ms);
+        self.monotonic_clock_ms = effective_now;
+        let now_ms = effective_now;
+
         match action {
             Tier3Action::CreateRoot {
                 group,
@@ -1125,11 +1271,11 @@ impl ReferenceTier3Server {
             } => {
                 let Some(gs) = self.schema.groups.get(group).cloned() else {
                     self.bump_position();
-                    return (false, reason::MALFORMED, Vec::new(), Vec::new());
+                    return RefDecision::refused(reason::MALFORMED, 0);
                 };
                 if !gs.by_root {
                     self.bump_position();
-                    return (false, reason::FORBIDDEN, Vec::new(), Vec::new());
+                    return RefDecision::refused(reason::FORBIDDEN, 0);
                 }
                 if let Some(parent_group) = &gs.through_parent {
                     match parent_partition {
@@ -1138,7 +1284,7 @@ impl ReferenceTier3Server {
                                 && self.can_read(actor, parent_partition.as_ref().unwrap(), now_ms) => {}
                         _ => {
                             self.bump_position();
-                            return (false, reason::FORBIDDEN, Vec::new(), Vec::new());
+                            return RefDecision::refused(reason::FORBIDDEN, 0);
                         }
                     }
                 }
@@ -1148,7 +1294,7 @@ impl ReferenceTier3Server {
                 };
                 if self.partitions.contains_key(&p) {
                     self.bump_position();
-                    return (false, reason::EXISTS, Vec::new(), Vec::new());
+                    return RefDecision::refused(reason::EXISTS, 0);
                 }
                 self.bump_position();
                 let pos = self.position;
@@ -1185,6 +1331,7 @@ impl ReferenceTier3Server {
                     DirectoryDelta {
                         dir_pos: pos,
                         partition: p,
+                        parent_partition: parent_partition.clone(),
                         attached: true,
                         role: Some(Role::Owner),
                         expires_at: None,
@@ -1192,7 +1339,7 @@ impl ReferenceTier3Server {
                         initial_units,
                     },
                 ));
-                (true, 0, vec![UnitId::AccountRoots], Vec::new())
+                RefDecision::accepted(vec![UnitId::AccountRoots], Vec::new(), Vec::new())
             }
             Tier3Action::GrantMember {
                 partition,
@@ -1202,7 +1349,7 @@ impl ReferenceTier3Server {
             } => {
                 if !self.is_owner(actor, partition, now_ms) {
                     self.bump_position();
-                    return (false, reason::FORBIDDEN, Vec::new(), Vec::new());
+                    return RefDecision::refused(reason::FORBIDDEN, 0);
                 }
                 self.bump_position();
                 let pos = self.position;
@@ -1214,10 +1361,10 @@ impl ReferenceTier3Server {
                         granted_pos: pos,
                     },
                 );
-                let order_key = self
+                let (order_key, parent_partition) = self
                     .partitions
                     .get(partition)
-                    .map_or(pos as i64, |m| m.order_key);
+                    .map_or((pos as i64, None), |m| (m.order_key, m.parent.clone()));
                 let initial_units = self.initial_units_for(partition);
                 self.dir_log.push((
                     pos,
@@ -1225,6 +1372,7 @@ impl ReferenceTier3Server {
                     DirectoryDelta {
                         dir_pos: pos,
                         partition: partition.clone(),
+                        parent_partition,
                         attached: true,
                         role: Some(*role),
                         expires_at: *expires_at,
@@ -1232,7 +1380,7 @@ impl ReferenceTier3Server {
                         initial_units,
                     },
                 ));
-                (true, 0, vec![UnitId::AccountRoots], Vec::new())
+                RefDecision::accepted(vec![UnitId::AccountRoots], Vec::new(), Vec::new())
             }
             Tier3Action::RevokeMember {
                 partition,
@@ -1240,11 +1388,11 @@ impl ReferenceTier3Server {
             } => {
                 if !self.is_owner(actor, partition, now_ms) {
                     self.bump_position();
-                    return (false, reason::FORBIDDEN, Vec::new(), Vec::new());
+                    return RefDecision::refused(reason::FORBIDDEN, 0);
                 }
                 if target_account == actor && self.owner_count(partition, now_ms) <= 1 {
                     self.bump_position();
-                    return (false, reason::FORBIDDEN, Vec::new(), Vec::new());
+                    return RefDecision::refused(reason::FORBIDDEN, 0);
                 }
                 self.bump_position();
                 let pos = self.position;
@@ -1256,6 +1404,7 @@ impl ReferenceTier3Server {
                     DirectoryDelta {
                         dir_pos: pos,
                         partition: partition.clone(),
+                        parent_partition: None,
                         attached: false,
                         role: None,
                         expires_at: None,
@@ -1263,17 +1412,17 @@ impl ReferenceTier3Server {
                         initial_units: Vec::new(),
                     },
                 ));
-                (true, 0, Vec::new(), Vec::new())
+                RefDecision::accepted(Vec::new(), Vec::new(), Vec::new())
             }
             Tier3Action::LeavePartition { partition } => {
                 let key = (partition.clone(), actor.to_owned());
                 let Some(m) = self.memberships.get(&key).cloned() else {
                     self.bump_position();
-                    return (false, reason::MISSING, Vec::new(), Vec::new());
+                    return RefDecision::refused(reason::MISSING, 0);
                 };
                 if m.role == Role::Owner && self.owner_count(partition, now_ms) <= 1 {
                     self.bump_position();
-                    return (false, reason::FORBIDDEN, Vec::new(), Vec::new());
+                    return RefDecision::refused(reason::FORBIDDEN, 0);
                 }
                 self.bump_position();
                 let pos = self.position;
@@ -1284,6 +1433,7 @@ impl ReferenceTier3Server {
                     DirectoryDelta {
                         dir_pos: pos,
                         partition: partition.clone(),
+                        parent_partition: None,
                         attached: false,
                         role: None,
                         expires_at: None,
@@ -1291,12 +1441,12 @@ impl ReferenceTier3Server {
                         initial_units: Vec::new(),
                     },
                 ));
-                (true, 0, Vec::new(), Vec::new())
+                RefDecision::accepted(Vec::new(), Vec::new(), Vec::new())
             }
             Tier3Action::DeleteRoot { partition } => {
                 if !self.is_owner(actor, partition, now_ms) {
                     self.bump_position();
-                    return (false, reason::FORBIDDEN, Vec::new(), Vec::new());
+                    return RefDecision::refused(reason::FORBIDDEN, 0);
                 }
                 self.bump_position();
                 let pos = self.position;
@@ -1304,7 +1454,7 @@ impl ReferenceTier3Server {
                 if let Some(meta) = self.partitions.get_mut(partition) {
                     meta.deleted_at_pos = Some(pos);
                 }
-                (true, 0, vec![UnitId::AccountRoots], Vec::new())
+                RefDecision::accepted(vec![UnitId::AccountRoots], Vec::new(), Vec::new())
             }
             Tier3Action::RowWrite {
                 partition,
@@ -1314,13 +1464,17 @@ impl ReferenceTier3Server {
             } => {
                 if !self.can_read(actor, partition, now_ms) {
                     self.bump_position();
-                    return (false, reason::FORBIDDEN, Vec::new(), Vec::new());
+                    return RefDecision::refused(reason::FORBIDDEN, 0);
+                }
+                if self.is_collection_closed(collection) {
+                    self.bump_position();
+                    return RefDecision::refused(reason::CLOSED_BY_OPERATION, 0);
                 }
                 self.bump_position();
                 let pos = self.position;
                 let (written_units, stamps) =
                     self.apply_raw_row_write(partition, collection, key, value.clone(), pos);
-                (true, 0, written_units, stamps)
+                RefDecision::accepted(written_units, stamps, Vec::new())
             }
             Tier3Action::RowOp {
                 partition,
@@ -1328,20 +1482,24 @@ impl ReferenceTier3Server {
             } => {
                 if !self.can_read(actor, partition, now_ms) {
                     self.bump_position();
-                    return (false, reason::FORBIDDEN, Vec::new(), Vec::new());
+                    return RefDecision::refused(reason::FORBIDDEN, 0);
                 }
                 let Ok(op) = Operation::decode(op_bytes) else {
                     self.bump_position();
-                    return (false, reason::MALFORMED, Vec::new(), Vec::new());
+                    return RefDecision::refused(reason::MALFORMED, 0);
                 };
+                if self.is_collection_closed(op.collection()) {
+                    self.bump_position();
+                    return RefDecision::refused(reason::CLOSED_BY_OPERATION, 0);
+                }
                 if let Some(rel) = &self.schema.release {
                     if let Err(code) = rel.schema.admit_operation(&op, false) {
                         self.bump_position();
-                        return (false, code, Vec::new(), Vec::new());
+                        return RefDecision::refused(code, 0);
                     }
                     if let Err(code) = enforce_declared_bounds(rel, &op) {
                         self.bump_position();
-                        return (false, code, Vec::new(), Vec::new());
+                        return RefDecision::refused(code, 0);
                     }
                 }
                 let collection = op.collection().to_owned();
@@ -1355,7 +1513,7 @@ impl ReferenceTier3Server {
                     Operation::Add { row, .. } => {
                         if existing.is_some() {
                             self.bump_position();
-                            return (false, reason::EXISTS, Vec::new(), Vec::new());
+                            return RefDecision::refused(reason::EXISTS, 0);
                         }
                         Some(row.encode())
                     }
@@ -1367,7 +1525,7 @@ impl ReferenceTier3Server {
                     Operation::Set { fields, .. } => {
                         let Some(mut cur) = existing else {
                             self.bump_position();
-                            return (false, reason::MISSING, Vec::new(), Vec::new());
+                            return RefDecision::refused(reason::MISSING, 0);
                         };
                         for (num, val) in fields {
                             cur.fields.insert(num, val);
@@ -1391,7 +1549,7 @@ impl ReferenceTier3Server {
                 let pos = self.position;
                 let (written_units, stamps) =
                     self.apply_raw_row_write(partition, &collection, &key, next_val, pos);
-                (true, 0, written_units, stamps)
+                RefDecision::accepted(written_units, stamps, Vec::new())
             }
             Tier3Action::ConditionalBackfill {
                 partition,
@@ -1405,7 +1563,7 @@ impl ReferenceTier3Server {
                 let rkey = (partition.clone(), collection.clone(), key.clone());
                 let Some(existing) = self.rows.get(&rkey).cloned() else {
                     self.bump_position();
-                    return (false, reason::MISSING, Vec::new(), Vec::new());
+                    return RefDecision::refused(reason::MISSING, 0);
                 };
                 let mut row = Row::decode(&existing.value).unwrap_or_default();
                 let cur_val = match row.fields.get(field_number) {
@@ -1436,12 +1594,132 @@ impl ReferenceTier3Server {
                         None => UnitId::PartitionEager(partition.clone()),
                     }
                 };
-                (
-                    true,
-                    0,
-                    vec![unit],
-                    vec![(*field_number, new_val)],
-                )
+                RefDecision::accepted(vec![unit], vec![(*field_number, new_val)], Vec::new())
+            }
+            Tier3Action::CallOp {
+                partitions,
+                op_id,
+                args,
+            } => {
+                let Some(op) = self
+                    .schema
+                    .release
+                    .as_ref()
+                    .and_then(|r| r.operations.get(op_id))
+                    .cloned()
+                else {
+                    self.bump_position();
+                    return RefDecision::refused(reason::UNKNOWN_OP, 0);
+                };
+                if partitions.len() != op.partition_count as usize {
+                    self.bump_position();
+                    return RefDecision::refused(reason::BAD_OP_ARGS, 0);
+                }
+                let roles: Vec<OpRole> = partitions
+                    .iter()
+                    .map(|p| self.role_for_op(actor, p, now_ms))
+                    .collect();
+                let is_service = actor == "__snapback_service__";
+                let authorized = match op.caller_policy {
+                    CallerPolicy::ServiceOnly => is_service,
+                    CallerPolicy::Readers => {
+                        !is_service && roles.iter().all(|r| *r != OpRole::None)
+                    }
+                    CallerPolicy::OwnerOnly => {
+                        !is_service
+                            && partitions.iter().zip(roles.iter()).all(|(p, r)| match p {
+                                PartitionId::Everyone => *r != OpRole::None,
+                                _ => *r == OpRole::Owner,
+                            })
+                    }
+                    CallerPolicy::ReadersOrService => {
+                        is_service || roles.iter().all(|r| *r != OpRole::None)
+                    }
+                };
+                if !authorized {
+                    self.bump_position();
+                    return RefDecision::refused(reason::FORBIDDEN, 0);
+                }
+                let root_ids: Vec<&str> = partitions
+                    .iter()
+                    .map(|p| match p {
+                        PartitionId::Root { root_id, .. } => root_id.as_str(),
+                        _ => "",
+                    })
+                    .collect();
+                let ctx = OpEvalContext {
+                    actor,
+                    roles: &roles,
+                    partition_root_ids: &root_ids,
+                    now_ms,
+                    args,
+                };
+                let snap = RefOpSnapshot {
+                    srv: self,
+                    actor,
+                    now_ms,
+                    partitions,
+                };
+                match eval_closed_form(&op, &ctx, &snap) {
+                    OpEvalOutcome::Refused {
+                        reason: code,
+                        app_reason,
+                    } => {
+                        self.bump_position();
+                        RefDecision::refused(code, app_reason)
+                    }
+                    OpEvalOutcome::NotHeld => {
+                        self.bump_position();
+                        RefDecision::refused(reason::MISSING, 0)
+                    }
+                    OpEvalOutcome::Unchanged => {
+                        self.bump_position();
+                        RefDecision::accepted(Vec::new(), Vec::new(), Vec::new())
+                    }
+                    OpEvalOutcome::Changed(mutations) => {
+                        // Validate all mutated rows against declared FieldBounds BEFORE mutating!
+                        if let Some(rel) = &self.schema.release {
+                            for m in &mutations {
+                                if let Some(ref row) = m.value
+                                    && let Err(code) =
+                                        enforce_declared_bounds_on_row(rel, &m.collection, row)
+                                {
+                                    self.bump_position();
+                                    return RefDecision::refused(code, 0);
+                                }
+                            }
+                        }
+                        self.bump_position();
+                        let pos = self.position;
+                        let mut written_units = Vec::new();
+                        let mut server_stamps = Vec::new();
+                        let mut resolved_writes = Vec::with_capacity(mutations.len());
+                        for m in mutations {
+                            let target_p = &partitions[m.partition_idx as usize];
+                            let encoded = m.value.as_ref().map(Row::encode);
+                            let (wu, st) = self.apply_raw_row_write(
+                                target_p,
+                                &m.collection,
+                                &m.key,
+                                encoded.clone(),
+                                pos,
+                            );
+                            for u in wu {
+                                if !written_units.contains(&u) {
+                                    written_units.push(u);
+                                }
+                            }
+                            server_stamps.extend(st);
+                            resolved_writes.push(ResolvedRowWrite {
+                                partition: target_p.clone(),
+                                collection: m.collection,
+                                key: m.key,
+                                value: encoded,
+                            });
+                        }
+                        RefDecision::accepted(written_units, server_stamps, resolved_writes)
+                    }
+                }
             }
         }
     }

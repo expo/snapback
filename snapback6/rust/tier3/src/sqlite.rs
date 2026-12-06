@@ -23,8 +23,14 @@ use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use snapback6_schema::releases::{ServerIndexSpec, enforce_declared_bounds};
+use snapback6_schema::releases::{
+    ServerIndexSpec, enforce_declared_bounds, enforce_declared_bounds_on_row,
+};
 use snapback6_wire::row::{FieldValue, Operation, Row};
+use snapback6_wire::rules::{
+    CallerPolicy, OpEvalContext, OpEvalOutcome, OpRole, OpSlotLookup, OpSnapshot, eval_closed_form,
+};
+use snapback6_wire::tier3_wire::ResolvedRowWrite;
 use snapback6_wire::{Chain, Installation, Salt, genesis_chain, hex_encode, next_chain, reason};
 
 use crate::types::{
@@ -50,9 +56,196 @@ struct CachedInstallation {
     prev_attached_set: BTreeSet<UnitId>,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct VerdictMetaJson {
+    #[serde(default)]
+    app_reason: u16,
+    #[serde(default)]
+    written_units: Vec<UnitId>,
+    #[serde(default)]
+    server_stamps: Vec<(u32, i64)>,
+    #[serde(default)]
+    resolved_writes: Vec<ResolvedRowWrite>,
+}
+
+fn encode_verdict_meta(
+    app_reason: u16,
+    written_units: &[UnitId],
+    server_stamps: &[(u32, i64)],
+    resolved_writes: &[ResolvedRowWrite],
+) -> String {
+    serde_json::to_string(&VerdictMetaJson {
+        app_reason,
+        written_units: written_units.to_vec(),
+        server_stamps: server_stamps.to_vec(),
+        resolved_writes: resolved_writes.to_vec(),
+    })
+    .unwrap_or_else(|_| "{}".into())
+}
+
+fn decode_verdict_meta(json: &str) -> VerdictMetaJson {
+    if let Ok(m) = serde_json::from_str::<VerdictMetaJson>(json) {
+        return m;
+    }
+    let (written_units, server_stamps): (Vec<UnitId>, Vec<(u32, i64)>) =
+        serde_json::from_str(json).unwrap_or_default();
+    VerdictMetaJson {
+        app_reason: 0,
+        written_units,
+        server_stamps,
+        resolved_writes: Vec::new(),
+    }
+}
+
+struct SqlDecision {
+    accepted: bool,
+    reason: u8,
+    app_reason: u16,
+    written_units: Vec<UnitId>,
+    server_stamps: Vec<(u32, i64)>,
+    resolved_writes: Vec<ResolvedRowWrite>,
+    touched_partitions: Vec<PartitionId>,
+}
+
+impl SqlDecision {
+    fn refused(reason: u8, app_reason: u16) -> Self {
+        Self {
+            accepted: false,
+            reason,
+            app_reason,
+            written_units: Vec::new(),
+            server_stamps: Vec::new(),
+            resolved_writes: Vec::new(),
+            touched_partitions: Vec::new(),
+        }
+    }
+
+    fn accepted(
+        written_units: Vec<UnitId>,
+        server_stamps: Vec<(u32, i64)>,
+        resolved_writes: Vec<ResolvedRowWrite>,
+        touched_partitions: Vec<PartitionId>,
+    ) -> Self {
+        Self {
+            accepted: true,
+            reason: 0,
+            app_reason: 0,
+            written_units,
+            server_stamps,
+            resolved_writes,
+            touched_partitions,
+        }
+    }
+}
+
+struct SqlOpSnapshot<'a> {
+    srv: &'a Tier3SqlServer,
+    actor: &'a str,
+    now_ms: i64,
+    partitions: &'a [PartitionId],
+}
+
+impl OpSnapshot for SqlOpSnapshot<'_> {
+    fn read_row(
+        &self,
+        partition_idx: u8,
+        collection: &str,
+        key: &str,
+        _optimistic_fresh: bool,
+    ) -> OpSlotLookup {
+        let Some(p) = self.partitions.get(partition_idx as usize) else {
+            return OpSlotLookup::Held(None);
+        };
+        let pk = p.canonical_key();
+        let bytes: Option<Vec<u8>> = self
+            .srv
+            .conn
+            .query_row(
+                "SELECT value FROM t3_rows WHERE partition_key = ?1 AND collection = ?2 AND row_key = ?3",
+                params![pk, collection, key],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        OpSlotLookup::Held(bytes.and_then(|b| Row::decode(&b).ok()))
+    }
+
+    fn read_root(&self, partition_idx: u8) -> Option<(String, String, OpSlotLookup)> {
+        let PartitionId::Root { group, root_id } = self.partitions.get(partition_idx as usize)? else {
+            return None;
+        };
+        let pk = PartitionId::Root {
+            group: group.clone(),
+            root_id: root_id.clone(),
+        }
+        .canonical_key();
+        let bytes: Option<Vec<u8>> = self
+            .srv
+            .conn
+            .query_row(
+                "SELECT value FROM t3_rows WHERE partition_key = ?1 AND collection = ?2 AND row_key = ?3",
+                params![pk, group, root_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        Some((
+            group.clone(),
+            root_id.clone(),
+            OpSlotLookup::Held(bytes.and_then(|b| Row::decode(&b).ok())),
+        ))
+    }
+
+    fn read_parent_root(&self, partition_idx: u8) -> OpSlotLookup {
+        let Some(p) = self.partitions.get(partition_idx as usize) else {
+            return OpSlotLookup::Held(None);
+        };
+        let Some(parent) = self.srv.partitions.get(p).and_then(|m| m.parent.as_ref()) else {
+            return OpSlotLookup::Held(None);
+        };
+        // Strict `LLP 5000 §8.4` disclosure gate: direct child guests who cannot read parent
+        // NEVER observe parent root fields!
+        if self.actor != "__snapback_service__" && !self.srv.can_read(self.actor, parent, self.now_ms)
+        {
+            return OpSlotLookup::Held(None);
+        }
+        let PartitionId::Root { group, root_id } = parent else {
+            return OpSlotLookup::Held(None);
+        };
+        let pk = parent.canonical_key();
+        let bytes: Option<Vec<u8>> = self
+            .srv
+            .conn
+            .query_row(
+                "SELECT value FROM t3_rows WHERE partition_key = ?1 AND collection = ?2 AND row_key = ?3",
+                params![pk, group, root_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        OpSlotLookup::Held(bytes.and_then(|b| Row::decode(&b).ok()))
+    }
+}
+
+/// Effect-logged outcome recorded on `CallOp` logical log envelopes (`LLP 5000.008 D4`) so
+/// disaster restores apply committed rule transitions verbatim without re-executing later
+/// Tier-1 rule edits (`P13`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecidedLogEffects {
+    pub accepted: bool,
+    pub reason: u8,
+    pub app_reason: u16,
+    pub written_units: Vec<UnitId>,
+    pub server_stamps: Vec<(u32, i64)>,
+    pub resolved_writes: Vec<ResolvedRowWrite>,
+}
+
 /// Compact deterministic logical-log record stored inside `t3_logical_log` and shipped
-/// inside commit-group archive objects (`LLP 5000.007 D2.2, D2.4`) so disaster restores
-/// replay rows AND preserve installation frontiers, chains, and verdicts cleanly!
+/// inside commit-group archive objects (`LLP 5000.007 D2.2, D2.4`, `LLP 5000.008 D4`) so
+/// disaster restores replay rows AND preserve installation frontiers, chains, and verdicts cleanly!
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tier3LogEnvelope {
     pub origin_incarnation: u64,
@@ -63,6 +256,8 @@ pub struct Tier3LogEnvelope {
     pub salt: Salt,
     pub now_ms: i64,
     pub action_bytes: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_effects: Option<DecidedLogEffects>,
 }
 
 /// One durable commit-group batch queued for the off-writer archive shipper
@@ -80,6 +275,7 @@ pub struct Tier3SqlServer {
     incarnation: u64,
     position: u64,
     durable_position: u64,
+    monotonic_clock_ms: i64,
     durability_mode: DurabilityModeFlag,
     /// Mutable live mirrors (snapshotted into `Arc<StampsSnapshot>` after every commit).
     unit_stamp: HashMap<UnitId, u64>,
@@ -159,7 +355,8 @@ impl Tier3SqlServer {
                  id INTEGER PRIMARY KEY CHECK (id = 1),
                  incarnation INTEGER NOT NULL,
                  position INTEGER NOT NULL,
-                 durable_position INTEGER NOT NULL
+                 durable_position INTEGER NOT NULL,
+                 monotonic_clock_ms INTEGER NOT NULL DEFAULT 0
              );
              CREATE TABLE IF NOT EXISTS t3_partitions (
                  partition_key TEXT PRIMARY KEY,
@@ -249,26 +446,33 @@ impl Tier3SqlServer {
         )
         .map_err(|e| e.to_string())?;
 
-        let existing: Option<(u64, u64, u64)> = conn
+        // Migration safety for existing databases created prior to `monotonic_clock_ms`.
+        let _ = conn.execute(
+            "ALTER TABLE t3_meta ADD COLUMN monotonic_clock_ms INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+
+        let existing: Option<(u64, u64, u64, i64)> = conn
             .query_row(
-                "SELECT incarnation, position, durable_position FROM t3_meta WHERE id = 1",
+                "SELECT incarnation, position, durable_position, monotonic_clock_ms FROM t3_meta WHERE id = 1",
                 [],
                 |r| {
                     Ok((
                         r.get::<_, i64>(0)? as u64,
                         r.get::<_, i64>(1)? as u64,
                         r.get::<_, i64>(2)? as u64,
+                        r.get::<_, i64>(3)?,
                     ))
                 },
             )
             .optional()
             .map_err(|e| e.to_string())?;
 
-        let (inc, pos, dur) = match existing {
+        let (inc, pos, dur, mono_clk) = match existing {
             Some(row) => row,
             None => {
                 conn.execute(
-                    "INSERT INTO t3_meta (id, incarnation, position, durable_position) VALUES (1, ?1, 0, 0)",
+                    "INSERT INTO t3_meta (id, incarnation, position, durable_position, monotonic_clock_ms) VALUES (1, ?1, 0, 0, 0)",
                     params![incarnation as i64],
                 )
                 .map_err(|e| e.to_string())?;
@@ -278,7 +482,7 @@ impl Tier3SqlServer {
                     [],
                 )
                 .map_err(|e| e.to_string())?;
-                (incarnation, 0, 0)
+                (incarnation, 0, 0, 0)
             }
         };
 
@@ -288,6 +492,7 @@ impl Tier3SqlServer {
             incarnation: inc,
             position: pos,
             durable_position: dur,
+            monotonic_clock_ms: mono_clk,
             durability_mode,
             unit_stamp: HashMap::new(),
             account_dir_stamp: HashMap::new(),
@@ -550,18 +755,19 @@ impl Tier3SqlServer {
                     let (number, accepted, reason_code, position, cb, meta_json) =
                         vr.map_err(|e| e.to_string())?;
                     let c: Chain = cb.as_slice().try_into().map_err(|_| "bad verdict chain")?;
-                    let (written_units, server_stamps): (Vec<UnitId>, Vec<(u32, i64)>) =
-                        serde_json::from_str(&meta_json).unwrap_or_default();
+                    let meta = decode_verdict_meta(&meta_json);
                     verdicts.insert(
                         number,
                         Tier3Outcome {
                             number,
                             accepted,
                             reason: reason_code,
+                            app_reason: meta.app_reason,
                             position,
                             chain: c,
-                            written_units,
-                            server_stamps,
+                            written_units: meta.written_units,
+                            server_stamps: meta.server_stamps,
+                            resolved_writes: meta.resolved_writes,
                         },
                     );
                 }
@@ -1574,10 +1780,14 @@ impl Tier3SqlServer {
                     let next_c = next_chain(&prev_chain, &sub.salt, &op_bytes);
                     let next_pos = self.position + 1;
                     let mut stmts = 0usize;
-                    let (accepted, code, written_units, server_stamps, touched_p) =
+                    let dec =
                         self.apply_one_in_tx(actor, next_pos, *now_ms, &sub.action, &mut stmts)?;
-                    let meta_json = serde_json::to_string(&(&written_units, &server_stamps))
-                        .unwrap_or_else(|_| "[[],[]]".into());
+                    let meta_json = encode_verdict_meta(
+                        dec.app_reason,
+                        &dec.written_units,
+                        &dec.server_stamps,
+                        &dec.resolved_writes,
+                    );
                     self.conn
                         .execute(
                             "INSERT INTO t3_verdicts (installation_hex, number, accepted, reason, position, chain, meta_json)
@@ -1585,8 +1795,8 @@ impl Tier3SqlServer {
                             params![
                                 ihex,
                                 *num as i64,
-                                i64::from(accepted),
-                                code as i64,
+                                i64::from(dec.accepted),
+                                dec.reason as i64,
                                 next_pos as i64,
                                 next_c.as_slice(),
                                 meta_json
@@ -1597,6 +1807,16 @@ impl Tier3SqlServer {
                         sub.action,
                         Tier3Action::DeleteRoot { .. } | Tier3Action::RevokeMember { .. }
                     );
+                    let decided_effects = matches!(sub.action, Tier3Action::CallOp { .. }).then(|| {
+                        DecidedLogEffects {
+                            accepted: dec.accepted,
+                            reason: dec.reason,
+                            app_reason: dec.app_reason,
+                            written_units: dec.written_units.clone(),
+                            server_stamps: dec.server_stamps.clone(),
+                            resolved_writes: dec.resolved_writes.clone(),
+                        }
+                    });
                     let env = Tier3LogEnvelope {
                         origin_incarnation: self.incarnation,
                         position: next_pos,
@@ -1604,8 +1824,9 @@ impl Tier3SqlServer {
                         installation: *inst_id,
                         action_number: *num,
                         salt: sub.salt,
-                        now_ms: *now_ms,
+                        now_ms: self.monotonic_clock_ms,
                         action_bytes: op_bytes,
+                        decided_effects,
                     };
                     let env_bytes = serde_json::to_vec(&env).map_err(|e| e.to_string())?;
                     self.conn
@@ -1616,19 +1837,21 @@ impl Tier3SqlServer {
                         .map_err(|e| e.to_string())?;
                     stmts += 2;
                     self.position = next_pos;
-                    if let Some(tp) = touched_p
-                        && !self.last_touched_partitions.contains(&tp)
-                    {
-                        self.last_touched_partitions.push(tp);
+                    for tp in dec.touched_partitions {
+                        if !self.last_touched_partitions.contains(&tp) {
+                            self.last_touched_partitions.push(tp);
+                        }
                     }
                     let outcome = Tier3Outcome {
                         number: *num,
-                        accepted,
-                        reason: code,
+                        accepted: dec.accepted,
+                        reason: dec.reason,
+                        app_reason: dec.app_reason,
                         position: next_pos,
                         chain: next_c,
-                        written_units,
-                        server_stamps,
+                        written_units: dec.written_units,
+                        server_stamps: dec.server_stamps,
+                        resolved_writes: dec.resolved_writes,
                     };
                     if let Some(st) = self.installations.get_mut(inst_id) {
                         st.frontier = *num;
@@ -1645,8 +1868,8 @@ impl Tier3SqlServer {
                 let persisted_dur = self.durable_position();
                 self.conn
                     .execute(
-                        "UPDATE t3_meta SET position = ?1, durable_position = ?2 WHERE id = 1",
-                        params![batch_end as i64, persisted_dur as i64],
+                        "UPDATE t3_meta SET position = ?1, durable_position = ?2, monotonic_clock_ms = ?3 WHERE id = 1",
+                        params![batch_end as i64, persisted_dur as i64, self.monotonic_clock_ms],
                     )
                     .map_err(|e| e.to_string())?;
                 for (inst_id, (actor, f, c)) in &touched_installs {
@@ -1722,10 +1945,11 @@ impl Tier3SqlServer {
         now_ms: i64,
         limit: usize,
     ) -> Result<Vec<PartitionId>, String> {
+        let effective_now = self.monotonic_clock_ms.max(now_ms);
         let mut expired: Vec<(PartitionId, String)> = Vec::new();
         for (p, members) in &self.members_by_partition {
             for (acct, m) in members {
-                if m.expires_at.is_some_and(|exp| now_ms >= exp) {
+                if m.expires_at.is_some_and(|exp| effective_now >= exp) {
                     expired.push((p.clone(), acct.clone()));
                     if expired.len() >= limit.max(1) {
                         break;
@@ -1739,6 +1963,7 @@ impl Tier3SqlServer {
         if expired.is_empty() {
             return Ok(Vec::new());
         }
+        self.monotonic_clock_ms = effective_now;
         let batch_start = self.position + 1;
         let sweep_inst = [0xFEu8; 16];
         let sweep_ihex = hex_encode(&sweep_inst);
@@ -1777,6 +2002,7 @@ impl Tier3SqlServer {
                 let delta = DirectoryDelta {
                     dir_pos: next_pos,
                     partition: p.clone(),
+                    parent_partition: None,
                     attached: false,
                     role: None,
                     expires_at: None,
@@ -1797,8 +2023,9 @@ impl Tier3SqlServer {
                     installation: sweep_inst,
                     action_number: sweep_frontier,
                     salt,
-                    now_ms,
+                    now_ms: effective_now,
                     action_bytes: act_bytes,
+                    decided_effects: None,
                 };
                 let env_bytes = serde_json::to_vec(&env).map_err(|e| e.to_string())?;
                 self.conn
@@ -1811,7 +2038,7 @@ impl Tier3SqlServer {
                     .execute(
                         "INSERT OR REPLACE INTO t3_verdicts
                          (installation_hex, number, accepted, reason, position, chain, meta_json)
-                         VALUES (?1, ?2, 1, 0, ?3, ?4, '[[],[]]')",
+                         VALUES (?1, ?2, 1, 0, ?3, ?4, '{}')",
                         params![sweep_ihex, sweep_frontier as i64, next_pos as i64, sweep_chain.as_slice()],
                     )
                     .map_err(|e| e.to_string())?;
@@ -1834,10 +2061,12 @@ impl Tier3SqlServer {
                             number: sweep_frontier,
                             accepted: true,
                             reason: 0,
+                            app_reason: 0,
                             position: next_pos,
                             chain: sweep_chain,
                             written_units: Vec::new(),
                             server_stamps: Vec::new(),
+                            resolved_writes: Vec::new(),
                         },
                     );
                 }
@@ -1866,8 +2095,8 @@ impl Tier3SqlServer {
             let dur = self.durable_position();
             self.conn
                 .execute(
-                    "UPDATE t3_meta SET position = ?1, durable_position = ?2 WHERE id = 1",
-                    params![self.position as i64, dur as i64],
+                    "UPDATE t3_meta SET position = ?1, durable_position = ?2, monotonic_clock_ms = ?3 WHERE id = 1",
+                    params![self.position as i64, dur as i64, self.monotonic_clock_ms],
                 )
                 .map_err(|e| e.to_string())?;
             Ok(())
@@ -1950,15 +2179,46 @@ impl Tier3SqlServer {
                     .unwrap_or_else(|| genesis_chain(&env.installation, env.origin_incarnation));
                 let next_c = next_chain(&prev_chain, &env.salt, &env.action_bytes);
                 let mut stmts = 0usize;
-                let (accepted, code, written_units, server_stamps, _) = srv.apply_one_in_tx(
-                    &env.actor,
-                    env.position,
-                    env.now_ms,
-                    &action,
-                    &mut stmts,
-                )?;
-                let meta_json = serde_json::to_string(&(&written_units, &server_stamps))
-                    .unwrap_or_else(|_| "[[],[]]".into());
+                srv.monotonic_clock_ms = srv.monotonic_clock_ms.max(env.now_ms);
+                // Effect-logged restore (`LLP 5000.008 D4`): when `decided_effects` is present,
+                // apply committed row transitions verbatim without re-executing later Tier-1 rules!
+                let dec = if let Some(eff) = &env.decided_effects {
+                    if eff.accepted {
+                        for rw in &eff.resolved_writes {
+                            srv.apply_raw_row_write_sql(
+                                &rw.partition,
+                                &rw.collection,
+                                &rw.key,
+                                rw.value.as_deref(),
+                                env.position,
+                                &mut stmts,
+                            )?;
+                        }
+                    }
+                    SqlDecision {
+                        accepted: eff.accepted,
+                        reason: eff.reason,
+                        app_reason: eff.app_reason,
+                        written_units: eff.written_units.clone(),
+                        server_stamps: eff.server_stamps.clone(),
+                        resolved_writes: eff.resolved_writes.clone(),
+                        touched_partitions: Vec::new(),
+                    }
+                } else {
+                    srv.apply_one_in_tx(
+                        &env.actor,
+                        env.position,
+                        env.now_ms,
+                        &action,
+                        &mut stmts,
+                    )?
+                };
+                let meta_json = encode_verdict_meta(
+                    dec.app_reason,
+                    &dec.written_units,
+                    &dec.server_stamps,
+                    &dec.resolved_writes,
+                );
                 srv.conn
                     .execute(
                         "INSERT OR REPLACE INTO t3_verdicts
@@ -1967,8 +2227,8 @@ impl Tier3SqlServer {
                         params![
                             ihex,
                             env.action_number as i64,
-                            i64::from(accepted),
-                            code as i64,
+                            i64::from(dec.accepted),
+                            dec.reason as i64,
                             env.position as i64,
                             next_c.as_slice(),
                             meta_json
@@ -2008,12 +2268,14 @@ impl Tier3SqlServer {
                     env.action_number,
                     Tier3Outcome {
                         number: env.action_number,
-                        accepted,
-                        reason: code,
+                        accepted: dec.accepted,
+                        reason: dec.reason,
+                        app_reason: dec.app_reason,
                         position: env.position,
                         chain: next_c,
-                        written_units,
-                        server_stamps,
+                        written_units: dec.written_units,
+                        server_stamps: dec.server_stamps,
+                        resolved_writes: dec.resolved_writes,
                     },
                 );
                 srv.position = env.position;
@@ -2054,8 +2316,13 @@ impl Tier3SqlServer {
             srv.durable_position = restored_d;
             srv.conn
                 .execute(
-                    "UPDATE t3_meta SET incarnation = ?1, position = ?2, durable_position = ?3 WHERE id = 1",
-                    params![new_incarnation as i64, srv.position as i64, restored_d as i64],
+                    "UPDATE t3_meta SET incarnation = ?1, position = ?2, durable_position = ?3, monotonic_clock_ms = ?4 WHERE id = 1",
+                    params![
+                        new_incarnation as i64,
+                        srv.position as i64,
+                        restored_d as i64,
+                        srv.monotonic_clock_ms
+                    ],
                 )
                 .map_err(|e| e.to_string())?;
             srv.conn
@@ -2105,7 +2372,7 @@ impl Tier3SqlServer {
                 let next_pos = self.position + 1;
                 let mut stmts = 0usize;
 
-                let (accepted, code, written_units, server_stamps, touched_p) = self.apply_one_in_tx(
+                let dec = self.apply_one_in_tx(
                     actor,
                     next_pos,
                     now_ms,
@@ -2113,8 +2380,12 @@ impl Tier3SqlServer {
                     &mut stmts,
                 )?;
 
-                let meta_json = serde_json::to_string(&(&written_units, &server_stamps))
-                    .unwrap_or_else(|_| "[[],[]]".into());
+                let meta_json = encode_verdict_meta(
+                    dec.app_reason,
+                    &dec.written_units,
+                    &dec.server_stamps,
+                    &dec.resolved_writes,
+                );
                 self.conn
                     .execute(
                         "INSERT INTO t3_verdicts (installation_hex, number, accepted, reason, position, chain, meta_json)
@@ -2122,8 +2393,8 @@ impl Tier3SqlServer {
                         params![
                             ihex,
                             *num as i64,
-                            i64::from(accepted),
-                            code as i64,
+                            i64::from(dec.accepted),
+                            dec.reason as i64,
                             next_pos as i64,
                             next_c.as_slice(),
                             meta_json
@@ -2137,6 +2408,16 @@ impl Tier3SqlServer {
                     sub.action,
                     Tier3Action::DeleteRoot { .. } | Tier3Action::RevokeMember { .. }
                 );
+                let decided_effects = matches!(sub.action, Tier3Action::CallOp { .. }).then(|| {
+                    DecidedLogEffects {
+                        accepted: dec.accepted,
+                        reason: dec.reason,
+                        app_reason: dec.app_reason,
+                        written_units: dec.written_units.clone(),
+                        server_stamps: dec.server_stamps.clone(),
+                        resolved_writes: dec.resolved_writes.clone(),
+                    }
+                });
                 let env = Tier3LogEnvelope {
                     origin_incarnation: self.incarnation,
                     position: next_pos,
@@ -2144,8 +2425,9 @@ impl Tier3SqlServer {
                     installation,
                     action_number: *num,
                     salt: sub.salt,
-                    now_ms,
+                    now_ms: self.monotonic_clock_ms,
                     action_bytes: op_bytes,
+                    decided_effects,
                 };
                 let env_bytes = serde_json::to_vec(&env).map_err(|e| e.to_string())?;
                 self.conn
@@ -2159,19 +2441,21 @@ impl Tier3SqlServer {
                 self.position = next_pos;
                 *frontier = *num;
                 *chain = next_c;
-                if let Some(tp) = touched_p
-                    && !self.last_touched_partitions.contains(&tp)
-                {
-                    self.last_touched_partitions.push(tp);
+                for tp in dec.touched_partitions {
+                    if !self.last_touched_partitions.contains(&tp) {
+                        self.last_touched_partitions.push(tp);
+                    }
                 }
                 outcomes.push(Tier3Outcome {
                     number: *num,
-                    accepted,
-                    reason: code,
+                    accepted: dec.accepted,
+                    reason: dec.reason,
+                    app_reason: dec.app_reason,
                     position: next_pos,
                     chain: next_c,
-                    written_units,
-                    server_stamps,
+                    written_units: dec.written_units,
+                    server_stamps: dec.server_stamps,
+                    resolved_writes: dec.resolved_writes,
                 });
                 total_stmts += stmts;
             }
@@ -2183,8 +2467,8 @@ impl Tier3SqlServer {
             let persisted_dur = self.durable_position();
             self.conn
                 .execute(
-                    "UPDATE t3_meta SET position = ?1, durable_position = ?2 WHERE id = 1",
-                    params![batch_end as i64, persisted_dur as i64],
+                    "UPDATE t3_meta SET position = ?1, durable_position = ?2, monotonic_clock_ms = ?3 WHERE id = 1",
+                    params![batch_end as i64, persisted_dur as i64, self.monotonic_clock_ms],
                 )
                 .map_err(|e| e.to_string())?;
             self.conn
@@ -2216,7 +2500,34 @@ impl Tier3SqlServer {
         Ok(outcomes)
     }
 
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn role_for_op(&self, actor: &str, p: &PartitionId, now_ms: i64) -> OpRole {
+        if actor == "__snapback_service__" {
+            return OpRole::Service;
+        }
+        match p {
+            PartitionId::Account(owner) if owner == actor => OpRole::Owner,
+            PartitionId::Everyone => OpRole::Member,
+            PartitionId::Root { .. } => {
+                if self.is_owner(actor, p, now_ms) {
+                    OpRole::Owner
+                } else if self.can_read(actor, p, now_ms) {
+                    OpRole::Member
+                } else {
+                    OpRole::None
+                }
+            }
+            _ => OpRole::None,
+        }
+    }
+
+    fn is_collection_closed(&self, collection: &str) -> bool {
+        self.schema
+            .release
+            .as_ref()
+            .is_some_and(|r| r.closed_collections().contains(collection))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn apply_one_in_tx(
         &mut self,
         actor: &str,
@@ -2224,7 +2535,12 @@ impl Tier3SqlServer {
         now_ms: i64,
         action: &Tier3Action,
         stmts: &mut usize,
-    ) -> Result<(bool, u8, Vec<UnitId>, Vec<(u32, i64)>, Option<PartitionId>), String> {
+    ) -> Result<SqlDecision, String> {
+        // Monotonic persisted server decision clock (`LLP 5000.008 D4`).
+        let effective_now = self.monotonic_clock_ms.max(now_ms);
+        self.monotonic_clock_ms = effective_now;
+        let now_ms = effective_now;
+
         match action {
             Tier3Action::CreateRoot {
                 group,
@@ -2233,17 +2549,17 @@ impl Tier3SqlServer {
                 root_value,
             } => {
                 let Some(gs) = self.schema.groups.get(group).cloned() else {
-                    return Ok((false, reason::MALFORMED, Vec::new(), Vec::new(), None));
+                    return Ok(SqlDecision::refused(reason::MALFORMED, 0));
                 };
                 if !gs.by_root {
-                    return Ok((false, reason::FORBIDDEN, Vec::new(), Vec::new(), None));
+                    return Ok(SqlDecision::refused(reason::FORBIDDEN, 0));
                 }
                 if let Some(parent_group) = &gs.through_parent {
                     match parent_partition {
                         Some(PartitionId::Root { group: pg, .. })
                             if pg == parent_group
                                 && self.can_read(actor, parent_partition.as_ref().unwrap(), now_ms) => {}
-                        _ => return Ok((false, reason::FORBIDDEN, Vec::new(), Vec::new(), None)),
+                        _ => return Ok(SqlDecision::refused(reason::FORBIDDEN, 0)),
                     }
                 }
                 let p = PartitionId::Root {
@@ -2251,7 +2567,7 @@ impl Tier3SqlServer {
                     root_id: root_id.clone(),
                 };
                 if self.partitions.contains_key(&p) {
-                    return Ok((false, reason::EXISTS, Vec::new(), Vec::new(), None));
+                    return Ok(SqlDecision::refused(reason::EXISTS, 0));
                 }
                 let pk = p.canonical_key();
                 let parent_k = parent_partition.as_ref().map(PartitionId::canonical_key);
@@ -2283,6 +2599,7 @@ impl Tier3SqlServer {
                 let delta = DirectoryDelta {
                     dir_pos: next_pos,
                     partition: p.clone(),
+                    parent_partition: parent_partition.clone(),
                     attached: true,
                     role: Some(Role::Owner),
                     expires_at: None,
@@ -2328,7 +2645,12 @@ impl Tier3SqlServer {
                 self.root_stamp.insert(p.clone(), next_pos);
                 self.unit_stamp.insert(UnitId::AccountRoots, next_pos);
 
-                Ok((true, 0, vec![UnitId::AccountRoots], Vec::new(), Some(p)))
+                Ok(SqlDecision::accepted(
+                    vec![UnitId::AccountRoots],
+                    Vec::new(),
+                    Vec::new(),
+                    vec![p],
+                ))
             }
             Tier3Action::GrantMember {
                 partition,
@@ -2337,7 +2659,7 @@ impl Tier3SqlServer {
                 expires_at,
             } => {
                 if !self.is_owner(actor, partition, now_ms) {
-                    return Ok((false, reason::FORBIDDEN, Vec::new(), Vec::new(), None));
+                    return Ok(SqlDecision::refused(reason::FORBIDDEN, 0));
                 }
                 let pk = partition.canonical_key();
                 let role_i = if *role == Role::Owner { 0 } else { 1 };
@@ -2351,14 +2673,15 @@ impl Tier3SqlServer {
                     params![pk, target_account, role_i, expires_at, next_pos as i64],
                 )
                 .map_err(|e| e.to_string())?;
-                let order_key = self
+                let (order_key, parent_partition) = self
                     .partitions
                     .get(partition)
-                    .map_or(next_pos as i64, |m| m.order_key);
+                    .map_or((next_pos as i64, None), |m| (m.order_key, m.parent.clone()));
                 let initial_units = self.initial_units_for(partition);
                 let delta = DirectoryDelta {
                     dir_pos: next_pos,
                     partition: partition.clone(),
+                    parent_partition,
                     attached: true,
                     role: Some(*role),
                     expires_at: *expires_at,
@@ -2389,12 +2712,11 @@ impl Tier3SqlServer {
                     .insert(target_account.clone(), next_pos);
                 self.partition_auth_stamp.insert(partition.clone(), next_pos);
                 self.unit_stamp.insert(UnitId::AccountRoots, next_pos);
-                Ok((
-                    true,
-                    0,
+                Ok(SqlDecision::accepted(
                     vec![UnitId::AccountRoots],
                     Vec::new(),
-                    Some(partition.clone()),
+                    Vec::new(),
+                    vec![partition.clone()],
                 ))
             }
             Tier3Action::RevokeMember {
@@ -2408,13 +2730,13 @@ impl Tier3SqlServer {
                         .and_then(|m| m.get(target_account))
                         .is_some_and(|mem| mem.expires_at.is_some_and(|exp| now_ms >= exp));
                 if !is_service_expiry_sweep && !self.is_owner(actor, partition, now_ms) {
-                    return Ok((false, reason::FORBIDDEN, Vec::new(), Vec::new(), None));
+                    return Ok(SqlDecision::refused(reason::FORBIDDEN, 0));
                 }
                 if !is_service_expiry_sweep
                     && target_account == actor
                     && self.owner_count(partition, now_ms) <= 1
                 {
-                    return Ok((false, reason::FORBIDDEN, Vec::new(), Vec::new(), None));
+                    return Ok(SqlDecision::refused(reason::FORBIDDEN, 0));
                 }
                 let pk = partition.canonical_key();
                 self.conn.execute(
@@ -2425,6 +2747,7 @@ impl Tier3SqlServer {
                 let delta = DirectoryDelta {
                     dir_pos: next_pos,
                     partition: partition.clone(),
+                    parent_partition: None,
                     attached: false,
                     role: None,
                     expires_at: None,
@@ -2449,7 +2772,12 @@ impl Tier3SqlServer {
                     .insert(target_account.clone(), next_pos);
                 self.partition_auth_stamp.insert(partition.clone(), next_pos);
                 self.unit_stamp.insert(UnitId::AccountRoots, next_pos);
-                Ok((true, 0, Vec::new(), Vec::new(), Some(partition.clone())))
+                Ok(SqlDecision::accepted(
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    vec![partition.clone()],
+                ))
             }
             Tier3Action::LeavePartition { partition } => {
                 let existing = self
@@ -2458,10 +2786,10 @@ impl Tier3SqlServer {
                     .and_then(|m| m.get(partition))
                     .copied();
                 let Some(m) = existing else {
-                    return Ok((false, reason::MISSING, Vec::new(), Vec::new(), None));
+                    return Ok(SqlDecision::refused(reason::MISSING, 0));
                 };
                 if m.role == Role::Owner && self.owner_count(partition, now_ms) <= 1 {
-                    return Ok((false, reason::FORBIDDEN, Vec::new(), Vec::new(), None));
+                    return Ok(SqlDecision::refused(reason::FORBIDDEN, 0));
                 }
                 let pk = partition.canonical_key();
                 self.conn.execute(
@@ -2472,6 +2800,7 @@ impl Tier3SqlServer {
                 let delta = DirectoryDelta {
                     dir_pos: next_pos,
                     partition: partition.clone(),
+                    parent_partition: None,
                     attached: false,
                     role: None,
                     expires_at: None,
@@ -2495,11 +2824,16 @@ impl Tier3SqlServer {
                 self.account_dir_stamp.insert(actor.to_owned(), next_pos);
                 self.partition_auth_stamp.insert(partition.clone(), next_pos);
                 self.unit_stamp.insert(UnitId::AccountRoots, next_pos);
-                Ok((true, 0, Vec::new(), Vec::new(), Some(partition.clone())))
+                Ok(SqlDecision::accepted(
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    vec![partition.clone()],
+                ))
             }
             Tier3Action::DeleteRoot { partition } => {
                 if !self.is_owner(actor, partition, now_ms) {
-                    return Ok((false, reason::FORBIDDEN, Vec::new(), Vec::new(), None));
+                    return Ok(SqlDecision::refused(reason::FORBIDDEN, 0));
                 }
                 // O(1) tombstone only — ZERO per-member `t3_dir_log` loop!
                 let pk = partition.canonical_key();
@@ -2516,12 +2850,11 @@ impl Tier3SqlServer {
                 self.partition_auth_stamp.insert(partition.clone(), next_pos);
                 self.root_stamp.insert(partition.clone(), next_pos);
                 self.unit_stamp.insert(UnitId::AccountRoots, next_pos);
-                Ok((
-                    true,
-                    0,
+                Ok(SqlDecision::accepted(
                     vec![UnitId::AccountRoots],
                     Vec::new(),
-                    Some(partition.clone()),
+                    Vec::new(),
+                    vec![partition.clone()],
                 ))
             }
             Tier3Action::RowWrite {
@@ -2531,7 +2864,10 @@ impl Tier3SqlServer {
                 value,
             } => {
                 if !self.can_read(actor, partition, now_ms) {
-                    return Ok((false, reason::FORBIDDEN, Vec::new(), Vec::new(), None));
+                    return Ok(SqlDecision::refused(reason::FORBIDDEN, 0));
+                }
+                if self.is_collection_closed(collection) {
+                    return Ok(SqlDecision::refused(reason::CLOSED_BY_OPERATION, 0));
                 }
                 let (wu, stamps) = self.apply_raw_row_write_sql(
                     partition,
@@ -2541,24 +2877,32 @@ impl Tier3SqlServer {
                     next_pos,
                     stmts,
                 )?;
-                Ok((true, 0, wu, stamps, Some(partition.clone())))
+                Ok(SqlDecision::accepted(
+                    wu,
+                    stamps,
+                    Vec::new(),
+                    vec![partition.clone()],
+                ))
             }
             Tier3Action::RowOp {
                 partition,
                 op_bytes,
             } => {
                 if !self.can_read(actor, partition, now_ms) {
-                    return Ok((false, reason::FORBIDDEN, Vec::new(), Vec::new(), None));
+                    return Ok(SqlDecision::refused(reason::FORBIDDEN, 0));
                 }
                 let Ok(op) = Operation::decode(op_bytes) else {
-                    return Ok((false, reason::MALFORMED, Vec::new(), Vec::new(), None));
+                    return Ok(SqlDecision::refused(reason::MALFORMED, 0));
                 };
+                if self.is_collection_closed(op.collection()) {
+                    return Ok(SqlDecision::refused(reason::CLOSED_BY_OPERATION, 0));
+                }
                 if let Some(rel) = &self.schema.release {
                     if let Err(code) = rel.schema.admit_operation(&op, false) {
-                        return Ok((false, code, Vec::new(), Vec::new(), None));
+                        return Ok(SqlDecision::refused(code, 0));
                     }
                     if let Err(code) = enforce_declared_bounds(rel, &op) {
-                        return Ok((false, code, Vec::new(), Vec::new(), None));
+                        return Ok(SqlDecision::refused(code, 0));
                     }
                 }
                 let collection = op.collection().to_owned();
@@ -2578,7 +2922,7 @@ impl Tier3SqlServer {
                 let next_val = match op {
                     Operation::Add { row, .. } => {
                         if existing.is_some() {
-                            return Ok((false, reason::EXISTS, Vec::new(), Vec::new(), None));
+                            return Ok(SqlDecision::refused(reason::EXISTS, 0));
                         }
                         Some(row.encode())
                     }
@@ -2589,7 +2933,7 @@ impl Tier3SqlServer {
                     },
                     Operation::Set { fields, .. } => {
                         let Some(mut cur) = existing else {
-                            return Ok((false, reason::MISSING, Vec::new(), Vec::new(), None));
+                            return Ok(SqlDecision::refused(reason::MISSING, 0));
                         };
                         for (num, val) in fields {
                             cur.fields.insert(num, val);
@@ -2617,7 +2961,12 @@ impl Tier3SqlServer {
                     next_pos,
                     stmts,
                 )?;
-                Ok((true, 0, wu, stamps, Some(partition.clone())))
+                Ok(SqlDecision::accepted(
+                    wu,
+                    stamps,
+                    Vec::new(),
+                    vec![partition.clone()],
+                ))
             }
             Tier3Action::ConditionalBackfill {
                 partition,
@@ -2639,7 +2988,7 @@ impl Tier3SqlServer {
                     .map_err(|e| e.to_string())?;
                 *stmts += 1;
                 let Some((bytes, seg, is_root)) = existing else {
-                    return Ok((false, reason::MISSING, Vec::new(), Vec::new(), None));
+                    return Ok(SqlDecision::refused(reason::MISSING, 0));
                 };
                 let mut row = Row::decode(&bytes).unwrap_or_default();
                 let cur_val = match row.fields.get(field_number) {
@@ -2678,13 +3027,140 @@ impl Tier3SqlServer {
                     UnitId::PartitionEager(partition.clone())
                 };
                 self.unit_stamp.insert(unit.clone(), next_pos);
-                Ok((
-                    true,
-                    0,
+                Ok(SqlDecision::accepted(
                     vec![unit],
                     vec![(*field_number, new_val)],
-                    Some(partition.clone()),
+                    Vec::new(),
+                    vec![partition.clone()],
                 ))
+            }
+            Tier3Action::CallOp {
+                partitions,
+                op_id,
+                args,
+            } => {
+                let Some(op) = self
+                    .schema
+                    .release
+                    .as_ref()
+                    .and_then(|r| r.operations.get(op_id))
+                    .cloned()
+                else {
+                    return Ok(SqlDecision::refused(reason::UNKNOWN_OP, 0));
+                };
+                if partitions.len() != op.partition_count as usize {
+                    return Ok(SqlDecision::refused(reason::BAD_OP_ARGS, 0));
+                }
+                let roles: Vec<OpRole> = partitions
+                    .iter()
+                    .map(|p| self.role_for_op(actor, p, now_ms))
+                    .collect();
+                let is_service = actor == "__snapback_service__";
+                let authorized = match op.caller_policy {
+                    CallerPolicy::ServiceOnly => is_service,
+                    CallerPolicy::Readers => {
+                        !is_service && roles.iter().all(|r| *r != OpRole::None)
+                    }
+                    CallerPolicy::OwnerOnly => {
+                        !is_service
+                            && partitions.iter().zip(roles.iter()).all(|(p, r)| match p {
+                                PartitionId::Everyone => *r != OpRole::None,
+                                _ => *r == OpRole::Owner,
+                            })
+                    }
+                    CallerPolicy::ReadersOrService => {
+                        is_service || roles.iter().all(|r| *r != OpRole::None)
+                    }
+                };
+                if !authorized {
+                    return Ok(SqlDecision::refused(reason::FORBIDDEN, 0));
+                }
+                let root_ids: Vec<&str> = partitions
+                    .iter()
+                    .map(|p| match p {
+                        PartitionId::Root { root_id, .. } => root_id.as_str(),
+                        _ => "",
+                    })
+                    .collect();
+                let ctx = OpEvalContext {
+                    actor,
+                    roles: &roles,
+                    partition_root_ids: &root_ids,
+                    now_ms,
+                    args,
+                };
+                let outcome = {
+                    let snap = SqlOpSnapshot {
+                        srv: self,
+                        actor,
+                        now_ms,
+                        partitions,
+                    };
+                    eval_closed_form(&op, &ctx, &snap)
+                };
+                match outcome {
+                    OpEvalOutcome::Refused {
+                        reason: code,
+                        app_reason,
+                    } => Ok(SqlDecision::refused(code, app_reason)),
+                    OpEvalOutcome::NotHeld => Ok(SqlDecision::refused(reason::MISSING, 0)),
+                    OpEvalOutcome::Unchanged => Ok(SqlDecision::accepted(
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                    )),
+                    OpEvalOutcome::Changed(mutations) => {
+                        // Validate all mutated rows against declared FieldBounds BEFORE mutating!
+                        if let Some(rel) = &self.schema.release {
+                            for m in &mutations {
+                                if let Some(ref row) = m.value
+                                    && let Err(code) =
+                                        enforce_declared_bounds_on_row(rel, &m.collection, row)
+                                {
+                                    return Ok(SqlDecision::refused(code, 0));
+                                }
+                            }
+                        }
+                        let mut written_units = Vec::new();
+                        let mut server_stamps = Vec::new();
+                        let mut resolved_writes = Vec::with_capacity(mutations.len());
+                        let mut touched_partitions = Vec::new();
+                        for m in mutations {
+                            let target_p = &partitions[m.partition_idx as usize];
+                            let encoded = m.value.as_ref().map(Row::encode);
+                            let (wu, st) = self.apply_raw_row_write_sql(
+                                target_p,
+                                &m.collection,
+                                &m.key,
+                                encoded.as_deref(),
+                                next_pos,
+                                stmts,
+                            )?;
+                            for u in wu {
+                                if !written_units.contains(&u) {
+                                    written_units.push(u);
+                                }
+                            }
+                            server_stamps.extend(st);
+                            if !touched_partitions.contains(target_p) {
+                                touched_partitions.push(target_p.clone());
+                            }
+                            resolved_writes.push(ResolvedRowWrite {
+                                partition: target_p.clone(),
+                                collection: m.collection,
+                                key: m.key,
+                                value: encoded,
+                            });
+                        }
+                        Ok(SqlDecision::accepted(
+                            written_units,
+                            server_stamps,
+                            resolved_writes,
+                            touched_partitions,
+                        ))
+                    }
+                }
             }
         }
     }
@@ -3072,16 +3548,17 @@ pub fn build_reply_from_wal_snapshot(
                 let (number, accepted, reason_code, position, cb, meta_json) =
                     r.map_err(|e| e.to_string())?;
                 let c: Chain = cb.as_slice().try_into().map_err(|_| "bad verdict chain")?;
-                let (written_units, server_stamps): (Vec<UnitId>, Vec<(u32, i64)>) =
-                    serde_json::from_str(&meta_json).unwrap_or_default();
+                let meta = decode_verdict_meta(&meta_json);
                 outcomes.push(Tier3Outcome {
                     number,
                     accepted,
                     reason: reason_code,
+                    app_reason: meta.app_reason,
                     position,
                     chain: c,
-                    written_units,
-                    server_stamps,
+                    written_units: meta.written_units,
+                    server_stamps: meta.server_stamps,
+                    resolved_writes: meta.resolved_writes,
                 });
             }
         }

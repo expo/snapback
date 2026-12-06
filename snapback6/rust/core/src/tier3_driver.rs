@@ -19,13 +19,18 @@
 // @ref LLP 5000.006#1-exact3-storecollection-layout--real-portv1_preview-binding — sans-I/O multi-partition driver over narrow Port trait
 // @ref LLP 5000.006#4-per-unit-layer-1-cqrs-overlay-p6-behind-unit-evaluation--dual-pin-retention — dual-pin retention + honest Ephemeral mode
 // @ref LLP 5000.006#5-settled-resolutions-of-llp-5000000-7 — chain-equality restore reconciliation + durable changed_verdicts
+// @ref LLP 5000.008#summary — device CQRS Layer-1 resolved_writes + Layer-2 collection-scoped NotHeld barrier (D5)
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use snapback6_wire::row::{Operation, Row};
+use snapback6_wire::rules::{
+    CallerPolicy, ClosedFormOp, OpEvalContext, OpEvalOutcome, OpInstr, OpRole, OpSlotLookup,
+    OpSnapshot, eval_closed_form,
+};
 use snapback6_wire::tier3_wire::{
-    DurabilityModeFlag, PartitionId, Role, StagedPage, Tier3Action, Tier3Outcome, Tier3Refusal,
-    Tier3SubmittedAction, Tier3SyncReply, Tier3SyncRequest, TransferCursor, UnitId,
+    DurabilityModeFlag, PartitionId, ResolvedRowWrite, Role, StagedPage, Tier3Action, Tier3Outcome,
+    Tier3Refusal, Tier3SubmittedAction, Tier3SyncReply, Tier3SyncRequest, TransferCursor, UnitId,
     attached_units_digest,
 };
 use snapback6_wire::{Chain, Digest32, Installation, Salt, genesis_chain, next_chain, reason};
@@ -109,6 +114,8 @@ pub struct Tier3DriverHead {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadershipMeta {
     pub partition: PartitionId,
+    #[serde(default)]
+    pub parent_partition: Option<PartitionId>,
     pub role: Option<Role>,
     pub expires_at: Option<i64>,
     pub order_key: i64,
@@ -137,6 +144,8 @@ pub struct Tier3DecidedRecord {
 pub struct Tier3KeptRefusal {
     pub number: u64,
     pub reason: u8,
+    #[serde(default)]
+    pub app_reason: u16,
     pub action: Tier3Action,
 }
 
@@ -210,6 +219,8 @@ pub struct Tier3SyncDriver<P: Port> {
     port: P,
     limits: Tier3DriverLimits,
     head: Tier3DriverHead,
+    /// Declared `ClosedForm` operation table (`LLP 5000.008`) for local optimistic CQRS prediction.
+    closed_form_ops: BTreeMap<u32, ClosedFormOp>,
 }
 
 impl<P: Port> Tier3SyncDriver<P> {
@@ -274,7 +285,22 @@ impl<P: Port> Tier3SyncDriver<P> {
                 head
             }
         };
-        Ok(Self { port, limits, head })
+        Ok(Self {
+            port,
+            limits,
+            head,
+            closed_form_ops: BTreeMap::new(),
+        })
+    }
+
+    /// Install the active release's `ClosedForm` operation table for local CQRS prediction
+    /// (`LLP 5000.008 D5`).
+    pub fn set_closed_form_ops(&mut self, ops: BTreeMap<u32, ClosedFormOp>) {
+        self.closed_form_ops = ops;
+    }
+
+    pub fn closed_form_ops(&self) -> &BTreeMap<u32, ClosedFormOp> {
+        &self.closed_form_ops
     }
 
     pub fn head(&self) -> &Tier3DriverHead {
@@ -537,11 +563,14 @@ impl<P: Port> Tier3SyncDriver<P> {
         Ok(number)
     }
 
-    /// Read one unit at explicit `now_ms` honoring `LLP 5000.006`:
+    /// Read one unit at explicit `now_ms` honoring `LLP 5000.006` and `LLP 5000.008 D5`:
     /// - Non-destructive read-time `expires_at` filtering (`§3.2`: reversible on clock step-back!),
     /// - Unpublished staged units are NEVER visible (`P15`),
-    /// - Layer-1 accepted-behind decided actions (`cut < decision_pos`, `pending = false`) and
-    ///   Layer-2 undecided actions (`pending = true`) folded in number order (`§4.1`).
+    /// - Layer-1 accepted-behind decided actions (`cut < decision_pos`, `pending = false`) — for
+    ///   `CallOp`, applies `outcome.resolved_writes` verbatim without re-executing stateful bytecode,
+    /// - Layer-2 undecided actions (`pending = true`) folded in number order with `ClosedForm`
+    ///   local evaluation (`P6`: `Behind` units evaluate at their cut) and a collection-scoped
+    ///   `NotHeld` causal barrier that never freezes unrelated collections in `Account(actor)`.
     pub fn read_unit(
         &self,
         unit: &UnitId,
@@ -549,21 +578,20 @@ impl<P: Port> Tier3SyncDriver<P> {
         now_ms: i64,
     ) -> Result<Tier3UnitView, Tier3DriverError> {
         let snap = self.port.snapshot()?;
+        let readership = read_readership_map(&snap)?;
         if let Some(p) = unit.partition()
-            && let Some(bytes) = snap.get_driver_record(&readership_key(p))?
+            && let Some(meta) = readership.get(p)
+            && meta.expires_at.is_some_and(|exp| now_ms >= exp)
         {
-            let meta: ReadershipMeta =
-                serde_json::from_slice(&bytes).map_err(|e| PortError::Corrupt(e.to_string()))?;
-            if meta.expires_at.is_some_and(|exp| now_ms >= exp) {
-                return Ok(Tier3UnitView {
-                    coverage: UnitCoverage::NotAttached,
-                    cut: None,
-                    rows: BTreeMap::new(),
-                    pending_keys: BTreeSet::new(),
-                });
-            }
+            return Ok(Tier3UnitView {
+                coverage: UnitCoverage::NotAttached,
+                cut: None,
+                rows: BTreeMap::new(),
+                pending_keys: BTreeSet::new(),
+            });
         }
-        let Some(cut_bytes) = snap.get_driver_record(&unit_cut_key(unit))? else {
+        let held = read_held_units_map(&snap)?;
+        let Some(&unit_cut) = held.get(unit) else {
             return Ok(Tier3UnitView {
                 coverage: UnitCoverage::NotAttached,
                 cut: None,
@@ -571,8 +599,6 @@ impl<P: Port> Tier3SyncDriver<P> {
                 pending_keys: BTreeSet::new(),
             });
         };
-        let (_, unit_cut): (UnitId, u64) =
-            serde_json::from_slice(&cut_bytes).map_err(|e| PortError::Corrupt(e.to_string()))?;
         let coverage = if unit_cut == self.head.cut {
             UnitCoverage::Held
         } else {
@@ -596,7 +622,24 @@ impl<P: Port> Tier3SyncDriver<P> {
         decided.sort_by_key(|d| d.number);
         for d in &decided {
             if d.outcome.accepted && unit_cut < d.outcome.position {
-                apply_local_overlay(unit, &d.action, &mut rows, None);
+                if matches!(d.action, Tier3Action::CallOp { .. }) {
+                    // Layer-1 `AcceptedBehind` CallOp: pin verbatim `resolved_writes` (`LLP 5000.008 D5`).
+                    for rw in &d.outcome.resolved_writes {
+                        if resolved_write_matches_unit(unit, rw, &d.outcome.written_units, &rows) {
+                            let target = (rw.collection.clone(), rw.key.clone());
+                            match &rw.value {
+                                Some(v) => {
+                                    rows.insert(target, v.clone());
+                                }
+                                None => {
+                                    rows.remove(&target);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    apply_local_overlay(unit, &d.action, &mut rows, None);
+                }
             }
         }
 
@@ -606,8 +649,202 @@ impl<P: Port> Tier3SyncDriver<P> {
             .map(|b| serde_json::from_slice(b).map_err(|e| PortError::Corrupt(e.to_string())))
             .collect::<Result<_, _>>()?;
         pending.sort_by_key(|p| p.number);
+
+        // Layer-2 multi-unit CQRS fold with collection-scoped `NotHeld` causal barrier (`LLP 5000.008 D5`).
+        let mut overlay_rows: BTreeMap<(PartitionId, String, String), Option<Vec<u8>>> =
+            BTreeMap::new();
+        let mut local_created_roots: BTreeMap<PartitionId, Option<PartitionId>> = BTreeMap::new();
+        let mut blocked_collections: BTreeSet<(PartitionId, String)> = BTreeSet::new();
+        let mut blocked_partitions: BTreeSet<PartitionId> = BTreeSet::new();
+
         for p in &pending {
-            apply_local_overlay(unit, &p.action, &mut rows, Some(&mut pending_keys));
+            match &p.action {
+                Tier3Action::CallOp {
+                    partitions,
+                    op_id,
+                    args,
+                } => {
+                    let Some(op) = self.closed_form_ops.get(op_id) else {
+                        for part in partitions {
+                            blocked_partitions.insert(part.clone());
+                        }
+                        continue;
+                    };
+                    let (touched, written) = op_collection_targets(op, partitions);
+                    let is_blocked = partitions.iter().any(|part| blocked_partitions.contains(part))
+                        || touched.iter().any(|t| blocked_collections.contains(t));
+                    if is_blocked {
+                        for wt in written {
+                            blocked_collections.insert(wt);
+                        }
+                        continue;
+                    }
+                    let roles: Vec<OpRole> = partitions
+                        .iter()
+                        .map(|part| {
+                            local_role_for_op(
+                                &self.head.account_id,
+                                &readership,
+                                &held,
+                                &local_created_roots,
+                                part,
+                                now_ms,
+                            )
+                        })
+                        .collect();
+                    let authorized = match op.caller_policy {
+                        CallerPolicy::ServiceOnly => false,
+                        CallerPolicy::Readers | CallerPolicy::ReadersOrService => {
+                            roles.iter().all(|r| *r != OpRole::None)
+                        }
+                        CallerPolicy::OwnerOnly => {
+                            partitions.iter().zip(roles.iter()).all(|(part, r)| match part {
+                                PartitionId::Everyone => *r != OpRole::None,
+                                _ => *r == OpRole::Owner,
+                            })
+                        }
+                    };
+                    if !authorized {
+                        continue;
+                    }
+                    let root_ids: Vec<&str> = partitions
+                        .iter()
+                        .map(|part| match part {
+                            PartitionId::Root { root_id, .. } => root_id.as_str(),
+                            _ => "",
+                        })
+                        .collect();
+                    let ctx = OpEvalContext {
+                        actor: &self.head.account_id,
+                        roles: &roles,
+                        partition_root_ids: &root_ids,
+                        now_ms,
+                        args,
+                    };
+                    let op_snap = DriverOpSnapshot {
+                        snap: &snap,
+                        held: &held,
+                        readership: &readership,
+                        decided: &decided,
+                        overlay_rows: &overlay_rows,
+                        local_created_roots: &local_created_roots,
+                        now_ms,
+                        partitions,
+                    };
+                    match eval_closed_form(op, &ctx, &op_snap) {
+                        OpEvalOutcome::Changed(mutations) => {
+                            for m in mutations {
+                                let target_p = &partitions[m.partition_idx as usize];
+                                let encoded = m.value.as_ref().map(Row::encode);
+                                overlay_rows.insert(
+                                    (target_p.clone(), m.collection.clone(), m.key.clone()),
+                                    encoded.clone(),
+                                );
+                                let hi_seg =
+                                    highest_held_segment(&held, target_p, &m.collection);
+                                if mutation_matches_unit(
+                                    unit,
+                                    target_p,
+                                    &m.collection,
+                                    &m.key,
+                                    &rows,
+                                    hi_seg,
+                                ) {
+                                    let target = (m.collection, m.key);
+                                    match encoded {
+                                        Some(v) => {
+                                            rows.insert(target.clone(), v);
+                                        }
+                                        None => {
+                                            rows.remove(&target);
+                                        }
+                                    }
+                                    pending_keys.insert(target);
+                                }
+                            }
+                        }
+                        OpEvalOutcome::NotHeld => {
+                            for wt in written {
+                                blocked_collections.insert(wt);
+                            }
+                        }
+                        OpEvalOutcome::Unchanged | OpEvalOutcome::Refused { .. } => {}
+                    }
+                }
+                other => {
+                    let action_colls = non_op_collection_targets(other);
+                    let is_blocked = action_colls.iter().any(|(part, coll)| {
+                        blocked_partitions.contains(part)
+                            || blocked_collections.contains(&(part.clone(), coll.clone()))
+                    });
+                    if is_blocked {
+                        for ac in action_colls {
+                            blocked_collections.insert(ac);
+                        }
+                        continue;
+                    }
+                    if let Tier3Action::CreateRoot {
+                        group,
+                        root_id,
+                        parent_partition,
+                        root_value,
+                    } = other
+                    {
+                        let pid = PartitionId::Root {
+                            group: group.clone(),
+                            root_id: root_id.clone(),
+                        };
+                        local_created_roots.insert(pid.clone(), parent_partition.clone());
+                        overlay_rows.insert(
+                            (pid, group.clone(), root_id.clone()),
+                            Some(root_value.clone()),
+                        );
+                    } else if let Tier3Action::DeleteRoot {
+                        partition: pid @ PartitionId::Root { group, root_id },
+                    } = other
+                    {
+                        overlay_rows.insert((pid.clone(), group.clone(), root_id.clone()), None);
+                    } else if let Tier3Action::RowWrite {
+                        partition,
+                        collection,
+                        key,
+                        value,
+                    } = other
+                    {
+                        overlay_rows.insert(
+                            (partition.clone(), collection.clone(), key.clone()),
+                            value.clone(),
+                        );
+                    } else if let Tier3Action::RowOp {
+                        partition,
+                        op_bytes,
+                    } = other
+                        && let Ok(op) = Operation::decode(op_bytes)
+                    {
+                        let base_bytes = read_overlay_or_held_row(
+                            &snap,
+                            &held,
+                            &decided,
+                            &overlay_rows,
+                            partition,
+                            op.collection(),
+                            op.key(),
+                        );
+                        let mut cur = base_bytes.and_then(|b| Row::decode(&b).ok());
+                        if op.apply(&mut cur).is_ok() {
+                            overlay_rows.insert(
+                                (
+                                    partition.clone(),
+                                    op.collection().to_owned(),
+                                    op.key().to_owned(),
+                                ),
+                                cur.map(|r| r.encode()),
+                            );
+                        }
+                    }
+                    apply_local_overlay(unit, other, &mut rows, Some(&mut pending_keys));
+                }
+            }
         }
 
         // Non-destructive read-time expiry filter for AccountRoots rows (`LLP 5000.006 §3.2`).
@@ -618,12 +855,10 @@ impl<P: Port> Tier3SyncDriver<P> {
                     group: group.clone(),
                     root_id: root_id.clone(),
                 };
-                if let Some(bytes) = snap.get_driver_record(&readership_key(&pid))? {
-                    let meta: ReadershipMeta = serde_json::from_slice(&bytes)
-                        .map_err(|e| PortError::Corrupt(e.to_string()))?;
-                    if meta.expires_at.is_some_and(|exp| now_ms >= exp) {
-                        expired_keys.push((group.clone(), root_id.clone()));
-                    }
+                if let Some(meta) = readership.get(&pid)
+                    && meta.expires_at.is_some_and(|exp| now_ms >= exp)
+                {
+                    expired_keys.push((group.clone(), root_id.clone()));
                 }
             }
             for k in expired_keys {
@@ -783,6 +1018,7 @@ impl<P: Port> Tier3SyncDriver<P> {
                 let kept = Tier3KeptRefusal {
                     number: p.number,
                     reason: reason::FAMILY_RETIRED,
+                    app_reason: 0,
                     action: p.action,
                 };
                 driver_records.push((
@@ -1213,6 +1449,7 @@ impl<P: Port> Tier3SyncDriver<P> {
                     let kept = Tier3KeptRefusal {
                         number: out.number,
                         reason: out.reason,
+                        app_reason: out.app_reason,
                         action: p.action.clone(),
                     };
                     driver_records.push((
@@ -1236,6 +1473,7 @@ impl<P: Port> Tier3SyncDriver<P> {
             if dd.attached {
                 let meta = ReadershipMeta {
                     partition: dd.partition.clone(),
+                    parent_partition: dd.parent_partition.clone(),
                     role: dd.role,
                     expires_at: dd.expires_at,
                     order_key: dd.order_key,
@@ -1278,7 +1516,10 @@ impl<P: Port> Tier3SyncDriver<P> {
                 )),
                 _ => None,
             };
-            if pending_by_num.values().any(|pend| action_partition(&pend.action) == Some(p)) {
+            if pending_by_num
+                .values()
+                .any(|pend| action_touches_partition(&pend.action, p))
+            {
                 needs_pre_phase_a = true;
             }
             phase_a_detaches.push((p.canonical_key(), root_removal, p_records));
@@ -1498,7 +1739,7 @@ fn apply_staged_page_into_batch<S: Snapshot>(
     Ok(())
 }
 
-fn action_partition(action: &Tier3Action) -> Option<&PartitionId> {
+fn action_touches_partition(action: &Tier3Action, target: &PartitionId) -> bool {
     match action {
         Tier3Action::RowWrite { partition, .. }
         | Tier3Action::RowOp { partition, .. }
@@ -1506,8 +1747,566 @@ fn action_partition(action: &Tier3Action) -> Option<&PartitionId> {
         | Tier3Action::RevokeMember { partition, .. }
         | Tier3Action::LeavePartition { partition }
         | Tier3Action::DeleteRoot { partition }
-        | Tier3Action::ConditionalBackfill { partition, .. } => Some(partition),
-        Tier3Action::CreateRoot { parent_partition, .. } => parent_partition.as_ref(),
+        | Tier3Action::ConditionalBackfill { partition, .. } => partition == target,
+        Tier3Action::CreateRoot {
+            parent_partition, ..
+        } => parent_partition.as_ref() == Some(target),
+        Tier3Action::CallOp { partitions, .. } => partitions.iter().any(|p| p == target),
+    }
+}
+
+fn read_held_units_map<S: Snapshot>(snap: &S) -> Result<BTreeMap<UnitId, u64>, Tier3DriverError> {
+    let map = snap.list_driver_records(REC_T3_UNIT_CUT_PREFIX)?;
+    let mut out = BTreeMap::new();
+    for bytes in map.values() {
+        let (u, cut): (UnitId, u64) =
+            serde_json::from_slice(bytes).map_err(|e| PortError::Corrupt(e.to_string()))?;
+        out.insert(u, cut);
+    }
+    Ok(out)
+}
+
+fn read_readership_map<S: Snapshot>(
+    snap: &S,
+) -> Result<BTreeMap<PartitionId, ReadershipMeta>, Tier3DriverError> {
+    let map = snap.list_driver_records(REC_T3_READERSHIP_PREFIX)?;
+    let mut out = BTreeMap::new();
+    for bytes in map.values() {
+        let meta: ReadershipMeta =
+            serde_json::from_slice(bytes).map_err(|e| PortError::Corrupt(e.to_string()))?;
+        out.insert(meta.partition.clone(), meta);
+    }
+    Ok(out)
+}
+
+fn highest_held_segment(
+    held: &BTreeMap<UnitId, u64>,
+    partition: &PartitionId,
+    collection: &str,
+) -> Option<u32> {
+    held.keys()
+        .filter_map(|u| match u {
+            UnitId::Segment {
+                partition: sp,
+                collection: sc,
+                segment_index,
+            } if sp == partition && sc == collection => Some(*segment_index),
+            _ => None,
+        })
+        .max()
+}
+
+fn resolved_write_matches_unit(
+    unit: &UnitId,
+    rw: &ResolvedRowWrite,
+    written_units: &[UnitId],
+    existing_rows: &BTreeMap<(String, String), Vec<u8>>,
+) -> bool {
+    let is_root = matches!(
+        &rw.partition,
+        PartitionId::Root { group, root_id } if rw.collection == *group && rw.key == *root_id
+    );
+    match unit {
+        UnitId::AccountRoots => is_root,
+        UnitId::PartitionEager(p) => {
+            &rw.partition == p
+                && !is_root
+                && (written_units.is_empty() || written_units.contains(unit))
+        }
+        UnitId::Segment {
+            partition,
+            collection,
+            segment_index,
+        } => {
+            if &rw.partition != partition
+                || &rw.collection != collection
+                || is_root
+                || !written_units.contains(unit)
+            {
+                return false;
+            }
+            if existing_rows.contains_key(&(rw.collection.clone(), rw.key.clone())) {
+                return true;
+            }
+            let max_seg = written_units
+                .iter()
+                .filter_map(|u| match u {
+                    UnitId::Segment {
+                        partition: up,
+                        collection: uc,
+                        segment_index: s,
+                    } if up == partition && uc == collection => Some(*s),
+                    _ => None,
+                })
+                .max();
+            max_seg == Some(*segment_index)
+        }
+    }
+}
+
+fn mutation_matches_unit(
+    unit: &UnitId,
+    partition: &PartitionId,
+    collection: &str,
+    key: &str,
+    existing_rows: &BTreeMap<(String, String), Vec<u8>>,
+    highest_held_seg: Option<u32>,
+) -> bool {
+    let is_root = matches!(
+        partition,
+        PartitionId::Root { group, root_id } if collection == group && key == root_id
+    );
+    match unit {
+        UnitId::AccountRoots => is_root,
+        UnitId::PartitionEager(p) => partition == p && !is_root && highest_held_seg.is_none(),
+        UnitId::Segment {
+            partition: sp,
+            collection: sc,
+            segment_index,
+        } => {
+            if partition != sp || collection != sc || is_root {
+                return false;
+            }
+            existing_rows.contains_key(&(collection.to_owned(), key.to_owned()))
+                || highest_held_seg == Some(*segment_index)
+        }
+    }
+}
+
+type CollectionTarget = (PartitionId, String);
+
+/// Returns `(all_touched_targets, written_targets)` as `(PartitionId, collection)` pairs
+/// for collection-scoped causal barrier tracking (`LLP 5000.008 D5`).
+fn op_collection_targets(
+    op: &ClosedFormOp,
+    partitions: &[PartitionId],
+) -> (Vec<CollectionTarget>, Vec<CollectionTarget>) {
+    let mut slot_targets: [Option<(PartitionId, String)>; 8] = Default::default();
+    let mut touched = Vec::new();
+    let mut written = Vec::new();
+    for instr in &op.code {
+        match instr {
+            OpInstr::BindRow {
+                slot,
+                partition_idx,
+                collection,
+            }
+            | OpInstr::BindFreshRow {
+                slot,
+                partition_idx,
+                collection,
+            } => {
+                if let (Some(p), Some(s)) = (
+                    partitions.get(*partition_idx as usize),
+                    slot_targets.get_mut(*slot as usize),
+                ) {
+                    let pair = (p.clone(), collection.clone());
+                    if !touched.contains(&pair) {
+                        touched.push(pair.clone());
+                    }
+                    *s = Some(pair);
+                }
+            }
+            OpInstr::BindRoot {
+                slot,
+                partition_idx,
+            } => {
+                if let (Some(p @ PartitionId::Root { group, .. }), Some(s)) = (
+                    partitions.get(*partition_idx as usize),
+                    slot_targets.get_mut(*slot as usize),
+                ) {
+                    let pair = (p.clone(), group.clone());
+                    if !touched.contains(&pair) {
+                        touched.push(pair.clone());
+                    }
+                    *s = Some(pair);
+                }
+            }
+            OpInstr::WritePut { slot, .. }
+            | OpInstr::WriteSet { slot, .. }
+            | OpInstr::WriteJoin { slot, .. }
+            | OpInstr::WriteRemove { slot } => {
+                if let Some(Some(pair)) = slot_targets.get(*slot as usize)
+                    && !written.contains(pair)
+                {
+                    written.push(pair.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    (touched, written)
+}
+
+fn non_op_collection_targets(action: &Tier3Action) -> Vec<(PartitionId, String)> {
+    match action {
+        Tier3Action::RowWrite {
+            partition,
+            collection,
+            ..
+        } => vec![(partition.clone(), collection.clone())],
+        Tier3Action::RowOp {
+            partition,
+            op_bytes,
+        } => Operation::decode(op_bytes)
+            .map(|op| vec![(partition.clone(), op.collection().to_owned())])
+            .unwrap_or_default(),
+        Tier3Action::CreateRoot { group, root_id, .. } => vec![(
+            PartitionId::Root {
+                group: group.clone(),
+                root_id: root_id.clone(),
+            },
+            group.clone(),
+        )],
+        Tier3Action::DeleteRoot {
+            partition: p @ PartitionId::Root { group, .. },
+        } => vec![(p.clone(), group.clone())],
+        _ => Vec::new(),
+    }
+}
+
+fn local_role_for_op(
+    account_id: &str,
+    readership: &BTreeMap<PartitionId, ReadershipMeta>,
+    held: &BTreeMap<UnitId, u64>,
+    local_created_roots: &BTreeMap<PartitionId, Option<PartitionId>>,
+    p: &PartitionId,
+    now_ms: i64,
+) -> OpRole {
+    match p {
+        PartitionId::Account(owner) if owner == account_id => OpRole::Owner,
+        PartitionId::Everyone => OpRole::Member,
+        PartitionId::Root { .. } => {
+            if local_created_roots.contains_key(p) {
+                return OpRole::Owner;
+            }
+            let mut cur = p.clone();
+            let mut best = OpRole::None;
+            for _ in 0..4 {
+                if let Some(meta) = readership.get(&cur) {
+                    if meta.expires_at.is_none_or(|exp| now_ms < exp) {
+                        match meta.role {
+                            Some(Role::Owner) => return OpRole::Owner,
+                            Some(Role::Member) => best = OpRole::Member,
+                            None => {}
+                        }
+                    }
+                    if let Some(parent) = &meta.parent_partition {
+                        cur = parent.clone();
+                        continue;
+                    }
+                }
+                break;
+            }
+            if best != OpRole::None {
+                return best;
+            }
+            if held.keys().any(|u| u.partition() == Some(p)) {
+                OpRole::Member
+            } else {
+                OpRole::None
+            }
+        }
+        _ => OpRole::None,
+    }
+}
+
+fn read_single_unit_row_with_layer1<S: Snapshot>(
+    snap: &S,
+    unit: &UnitId,
+    unit_cut: u64,
+    decided: &[Tier3DecidedRecord],
+    collection: &str,
+    key: &str,
+) -> Option<Vec<u8>> {
+    let scoped = scoped_collection_name(unit, collection);
+    let mut cur = snap.get_row(&scoped, key).ok().flatten();
+    let target = (collection.to_owned(), key.to_owned());
+    for d in decided {
+        if !d.outcome.accepted || unit_cut >= d.outcome.position {
+            continue;
+        }
+        if matches!(d.action, Tier3Action::CallOp { .. }) {
+            for rw in &d.outcome.resolved_writes {
+                if rw.collection == collection && rw.key == key {
+                    let is_root = matches!(
+                        &rw.partition,
+                        PartitionId::Root { group, root_id } if rw.collection == *group && rw.key == *root_id
+                    );
+                    let matches_u = match unit {
+                        UnitId::AccountRoots => is_root,
+                        UnitId::PartitionEager(p) => {
+                            &rw.partition == p
+                                && !is_root
+                                && (d.outcome.written_units.is_empty()
+                                    || d.outcome.written_units.contains(unit))
+                        }
+                        UnitId::Segment {
+                            partition,
+                            collection: sc,
+                            ..
+                        } => {
+                            &rw.partition == partition
+                                && sc == collection
+                                && !is_root
+                                && d.outcome.written_units.contains(unit)
+                        }
+                    };
+                    if matches_u {
+                        cur = rw.value.clone();
+                    }
+                }
+            }
+        } else {
+            let mut single = BTreeMap::new();
+            if let Some(v) = cur.take() {
+                single.insert(target.clone(), v);
+            }
+            apply_local_overlay(unit, &d.action, &mut single, None);
+            cur = single.remove(&target);
+        }
+    }
+    cur
+}
+
+fn read_overlay_or_held_row<S: Snapshot>(
+    snap: &S,
+    held: &BTreeMap<UnitId, u64>,
+    decided: &[Tier3DecidedRecord],
+    overlay_rows: &BTreeMap<(PartitionId, String, String), Option<Vec<u8>>>,
+    partition: &PartitionId,
+    collection: &str,
+    key: &str,
+) -> Option<Vec<u8>> {
+    if let Some(ov) = overlay_rows.get(&(partition.clone(), collection.to_owned(), key.to_owned())) {
+        return ov.clone();
+    }
+    let is_root = matches!(
+        partition,
+        PartitionId::Root { group, root_id } if group == collection && root_id == key
+    );
+    if is_root {
+        let cut = *held.get(&UnitId::AccountRoots)?;
+        return read_single_unit_row_with_layer1(
+            snap,
+            &UnitId::AccountRoots,
+            cut,
+            decided,
+            collection,
+            key,
+        );
+    }
+    let eager_u = UnitId::PartitionEager(partition.clone());
+    if let Some(&cut) = held.get(&eager_u)
+        && let Some(v) =
+            read_single_unit_row_with_layer1(snap, &eager_u, cut, decided, collection, key)
+    {
+        return Some(v);
+    }
+    for (u, &cut) in held {
+        if let UnitId::Segment {
+            partition: sp,
+            collection: sc,
+            ..
+        } = u
+            && sp == partition
+            && sc == collection
+            && let Some(v) =
+                read_single_unit_row_with_layer1(snap, u, cut, decided, collection, key)
+        {
+            return Some(v);
+        }
+    }
+    None
+}
+
+struct DriverOpSnapshot<'a, S: Snapshot> {
+    snap: &'a S,
+    held: &'a BTreeMap<UnitId, u64>,
+    readership: &'a BTreeMap<PartitionId, ReadershipMeta>,
+    decided: &'a [Tier3DecidedRecord],
+    overlay_rows: &'a BTreeMap<(PartitionId, String, String), Option<Vec<u8>>>,
+    local_created_roots: &'a BTreeMap<PartitionId, Option<PartitionId>>,
+    now_ms: i64,
+    partitions: &'a [PartitionId],
+}
+
+impl<S: Snapshot> OpSnapshot for DriverOpSnapshot<'_, S> {
+    fn read_row(
+        &self,
+        partition_idx: u8,
+        collection: &str,
+        key: &str,
+        optimistic_fresh: bool,
+    ) -> OpSlotLookup {
+        let Some(p) = self.partitions.get(partition_idx as usize) else {
+            return OpSlotLookup::NotHeld;
+        };
+        if let Some(meta) = self.readership.get(p)
+            && meta.expires_at.is_some_and(|exp| self.now_ms >= exp)
+        {
+            return OpSlotLookup::NotHeld;
+        }
+        if let Some(ov) = self
+            .overlay_rows
+            .get(&(p.clone(), collection.to_owned(), key.to_owned()))
+        {
+            return OpSlotLookup::Held(ov.as_ref().and_then(|b| Row::decode(b).ok()));
+        }
+        let is_root = matches!(
+            p,
+            PartitionId::Root { group, root_id } if group == collection && root_id == key
+        );
+        if is_root {
+            let Some(&cut) = self.held.get(&UnitId::AccountRoots) else {
+                return OpSlotLookup::NotHeld;
+            };
+            let bytes = read_single_unit_row_with_layer1(
+                self.snap,
+                &UnitId::AccountRoots,
+                cut,
+                self.decided,
+                collection,
+                key,
+            );
+            return OpSlotLookup::Held(bytes.and_then(|b| Row::decode(&b).ok()));
+        }
+        let eager_u = UnitId::PartitionEager(p.clone());
+        let has_eager = self.held.contains_key(&eager_u);
+        let held_segs: Vec<(&UnitId, u64)> = self
+            .held
+            .iter()
+            .filter_map(|(u, &cut)| match u {
+                UnitId::Segment {
+                    partition: sp,
+                    collection: sc,
+                    ..
+                } if sp == p && sc == collection => Some((u, cut)),
+                _ => None,
+            })
+            .collect();
+        if !has_eager && held_segs.is_empty() {
+            return OpSlotLookup::NotHeld;
+        }
+        if !held_segs.is_empty() {
+            for (su, cut) in &held_segs {
+                if let Some(bytes) = read_single_unit_row_with_layer1(
+                    self.snap,
+                    su,
+                    *cut,
+                    self.decided,
+                    collection,
+                    key,
+                ) {
+                    return OpSlotLookup::Held(Row::decode(&bytes).ok());
+                }
+            }
+            // Partially-held lazy collection miss: `BindFreshRow` stays optimistic, existing-row
+            // read conservatively returns `NotHeld` (`LLP 5000.008 D5`)!
+            return if optimistic_fresh {
+                OpSlotLookup::Held(None)
+            } else {
+                OpSlotLookup::NotHeld
+            };
+        }
+        // Eager unit is held (at `Held` OR `Behind` cut per `P6`!):
+        let cut = self.held[&eager_u];
+        let bytes = read_single_unit_row_with_layer1(
+            self.snap,
+            &eager_u,
+            cut,
+            self.decided,
+            collection,
+            key,
+        );
+        OpSlotLookup::Held(bytes.and_then(|b| Row::decode(&b).ok()))
+    }
+
+    fn read_root(&self, partition_idx: u8) -> Option<(String, String, OpSlotLookup)> {
+        let p @ PartitionId::Root { group, root_id } =
+            self.partitions.get(partition_idx as usize)?
+        else {
+            return None;
+        };
+        if let Some(meta) = self.readership.get(p)
+            && meta.expires_at.is_some_and(|exp| self.now_ms >= exp)
+        {
+            return Some((group.clone(), root_id.clone(), OpSlotLookup::NotHeld));
+        }
+        if let Some(ov) = self
+            .overlay_rows
+            .get(&(p.clone(), group.clone(), root_id.clone()))
+        {
+            return Some((
+                group.clone(),
+                root_id.clone(),
+                OpSlotLookup::Held(ov.as_ref().and_then(|b| Row::decode(b).ok())),
+            ));
+        }
+        let Some(&cut) = self.held.get(&UnitId::AccountRoots) else {
+            return Some((group.clone(), root_id.clone(), OpSlotLookup::NotHeld));
+        };
+        let bytes = read_single_unit_row_with_layer1(
+            self.snap,
+            &UnitId::AccountRoots,
+            cut,
+            self.decided,
+            group,
+            root_id,
+        );
+        Some((
+            group.clone(),
+            root_id.clone(),
+            OpSlotLookup::Held(bytes.and_then(|b| Row::decode(&b).ok())),
+        ))
+    }
+
+    fn read_parent_root(&self, partition_idx: u8) -> OpSlotLookup {
+        let Some(p) = self.partitions.get(partition_idx as usize) else {
+            return OpSlotLookup::NotHeld;
+        };
+        let parent_opt = if let Some(lp) = self.local_created_roots.get(p) {
+            Some(lp.as_ref())
+        } else {
+            self.readership.get(p).map(|m| m.parent_partition.as_ref())
+        };
+        let Some(parent_ref) = parent_opt else {
+            return OpSlotLookup::NotHeld;
+        };
+        let Some(parent) = parent_ref else {
+            return OpSlotLookup::Held(None);
+        };
+        // Non-disclosure (`LLP 5000 §8.4`): if this viewer does not hold active readership on the
+        // parent partition, `BindParentRoot` evaluates as absent (`Held(None)`), matching server!
+        let parent_readable = self.local_created_roots.contains_key(parent)
+            || self
+                .readership
+                .get(parent)
+                .is_some_and(|m| m.expires_at.is_none_or(|exp| self.now_ms < exp));
+        if !parent_readable {
+            return OpSlotLookup::Held(None);
+        }
+        let PartitionId::Root { group, root_id } = parent else {
+            return OpSlotLookup::Held(None);
+        };
+        if let Some(ov) = self
+            .overlay_rows
+            .get(&(parent.clone(), group.clone(), root_id.clone()))
+        {
+            return OpSlotLookup::Held(ov.as_ref().and_then(|b| Row::decode(b).ok()));
+        }
+        let Some(&cut) = self.held.get(&UnitId::AccountRoots) else {
+            return OpSlotLookup::NotHeld;
+        };
+        let bytes = read_single_unit_row_with_layer1(
+            self.snap,
+            &UnitId::AccountRoots,
+            cut,
+            self.decided,
+            group,
+            root_id,
+        );
+        OpSlotLookup::Held(bytes.and_then(|b| Row::decode(&b).ok()))
     }
 }
 
@@ -1677,10 +2476,12 @@ mod tests {
                     number: n1,
                     accepted: true,
                     reason: 0,
+                    app_reason: 0,
                     position: 1,
                     chain: c1,
                     written_units: vec![acct_unit.clone()],
                     server_stamps: Vec::new(),
+                    resolved_writes: Vec::new(),
                 }],
                 directory_deltas: Vec::new(),
                 detached_partitions: Vec::new(),
@@ -1735,10 +2536,12 @@ mod tests {
                     number: n2,
                     accepted: false,
                     reason: reason::FORBIDDEN,
+                    app_reason: 0,
                     position: 2,
                     chain: c2,
                     written_units: Vec::new(),
                     server_stamps: Vec::new(),
+                    resolved_writes: Vec::new(),
                 }],
                 directory_deltas: Vec::new(),
                 detached_partitions: Vec::new(),
@@ -1805,6 +2608,7 @@ mod tests {
                 directory_deltas: vec![DirectoryDelta {
                     dir_pos: 5,
                     partition: chat.clone(),
+                    parent_partition: None,
                     attached: true,
                     role: Some(Role::Member),
                     expires_at: Some(5_000),
@@ -1930,19 +2734,23 @@ mod tests {
                         number: n1,
                         accepted: true,
                         reason: 0,
+                        app_reason: 0,
                         position: 1,
                         chain: c1,
                         written_units: vec![acct_u.clone()],
                         server_stamps: Vec::new(),
+                        resolved_writes: Vec::new(),
                     },
                     Tier3Outcome {
                         number: n2,
                         accepted: true,
                         reason: 0,
+                        app_reason: 0,
                         position: 2,
                         chain: c2,
                         written_units: vec![acct_u.clone()],
                         server_stamps: Vec::new(),
+                        resolved_writes: Vec::new(),
                     },
                 ],
                 directory_deltas: Vec::new(),
@@ -1998,10 +2806,12 @@ mod tests {
                         number: 2,
                         accepted: false,
                         reason: reason::FORBIDDEN,
+                        app_reason: 0,
                         position: 2,
                         chain: c2,
                         written_units: Vec::new(),
                         server_stamps: Vec::new(),
+                        resolved_writes: Vec::new(),
                     }],
                     directory_deltas: Vec::new(),
                     detached_partitions: Vec::new(),
@@ -2264,5 +3074,403 @@ mod tests {
             rv.rows.get(&("chats".into(), "c_local".into())),
             Some(&b"Draft Room".to_vec())
         );
+    }
+
+    #[test]
+    fn closed_form_cqrs_p6_behind_collection_scoped_notheld_and_layer1_resolved_writes() {
+        use snapback6_wire::row::FieldValue;
+        use snapback6_wire::rules::{
+            CallerPolicy, ClosedFormOp, OpInstr, OpType, OpValue,
+        };
+
+        let mut drv = Tier3SyncDriver::open_or_init(
+            MemoryPort::new(),
+            Tier3DriverLimits::default(),
+            1,
+            [9u8; 16],
+            "alice",
+            1,
+            1,
+        )
+        .unwrap();
+
+        let acct = PartitionId::Account("alice".into());
+        let acct_u = UnitId::PartitionEager(acct.clone());
+        let room = PartitionId::Root {
+            group: "rooms".into(),
+            root_id: "r1".into(),
+        };
+        let room_u = UnitId::PartitionEager(room.clone());
+
+        // Op 1: editMessage(key, new_body) — checks author(1) == actor, sets body(2) = new_body.
+        let op_edit_msg = ClosedFormOp {
+            op_id: 1,
+            name: "editMessage".into(),
+            partition_count: 1,
+            caller_policy: CallerPolicy::Readers,
+            params: vec![OpType::Text, OpType::Text],
+            writes_collections: vec!["messages".into()],
+            code: vec![
+                OpInstr::PushParam(0),
+                OpInstr::BindRow {
+                    slot: 0,
+                    partition_idx: 0,
+                    collection: "messages".into(),
+                },
+                OpInstr::RequireRow {
+                    slot: 0,
+                    app_code: 101,
+                },
+                OpInstr::ReadField {
+                    slot: 0,
+                    field_number: 1,
+                    ty: OpType::Text,
+                },
+                OpInstr::PushActor,
+                OpInstr::Eq,
+                OpInstr::Require { app_code: 102 },
+                OpInstr::PushParam(1),
+                OpInstr::WriteSet {
+                    slot: 0,
+                    field_numbers: vec![2],
+                },
+            ],
+        };
+
+        // Op 2: sendInRoom(key, body) — checks !room_root.locked(1), inserts fresh message.
+        // Reads `AccountRoots` (which we intentionally leave unattached to prove NotHeld!).
+        let op_send_room = ClosedFormOp {
+            op_id: 2,
+            name: "sendInRoom".into(),
+            partition_count: 1,
+            caller_policy: CallerPolicy::Readers,
+            params: vec![OpType::Text, OpType::Text],
+            writes_collections: vec!["messages".into()],
+            code: vec![
+                OpInstr::BindRoot {
+                    slot: 0,
+                    partition_idx: 0,
+                },
+                OpInstr::RequireRow {
+                    slot: 0,
+                    app_code: 201,
+                },
+                OpInstr::ReadField {
+                    slot: 0,
+                    field_number: 1,
+                    ty: OpType::Bool,
+                },
+                OpInstr::Not,
+                OpInstr::Require { app_code: 202 },
+                OpInstr::PushParam(0),
+                OpInstr::BindFreshRow {
+                    slot: 1,
+                    partition_idx: 0,
+                    collection: "messages".into(),
+                },
+                OpInstr::RequireAbsent {
+                    slot: 1,
+                    app_code: 203,
+                },
+                OpInstr::PushActor,
+                OpInstr::PushParam(1),
+                OpInstr::WritePut {
+                    slot: 1,
+                    field_numbers: vec![1, 2],
+                },
+            ],
+        };
+
+        // Op 3: acceptTimedQuote(quote_key) — checks expires_at(1) > now_ms, sets status(2) = "accepted".
+        let op_accept_quote = ClosedFormOp {
+            op_id: 3,
+            name: "acceptQuote".into(),
+            partition_count: 1,
+            caller_policy: CallerPolicy::Readers,
+            params: vec![OpType::Text],
+            writes_collections: vec!["quotes".into()],
+            code: vec![
+                OpInstr::PushParam(0),
+                OpInstr::BindRow {
+                    slot: 0,
+                    partition_idx: 0,
+                    collection: "quotes".into(),
+                },
+                OpInstr::RequireRow {
+                    slot: 0,
+                    app_code: 301,
+                },
+                OpInstr::ReadField {
+                    slot: 0,
+                    field_number: 1,
+                    ty: OpType::Int,
+                },
+                OpInstr::PushNowMs,
+                OpInstr::Gt,
+                OpInstr::Require { app_code: 302 },
+                OpInstr::PushLit(OpValue::Text("accepted".into())),
+                OpInstr::WriteSet {
+                    slot: 0,
+                    field_numbers: vec![2],
+                },
+            ],
+        };
+
+        // Op 4: writeNote(key, text) — writes into `notes` collection inside `Account(alice)`.
+        let op_write_note = ClosedFormOp {
+            op_id: 4,
+            name: "writeNote".into(),
+            partition_count: 1,
+            caller_policy: CallerPolicy::Readers,
+            params: vec![OpType::Text, OpType::Text],
+            writes_collections: vec!["notes".into()],
+            code: vec![
+                OpInstr::PushParam(0),
+                OpInstr::BindFreshRow {
+                    slot: 0,
+                    partition_idx: 0,
+                    collection: "notes".into(),
+                },
+                OpInstr::PushParam(1),
+                OpInstr::WritePut {
+                    slot: 0,
+                    field_numbers: vec![1],
+                },
+            ],
+        };
+
+        drv.set_closed_form_ops(BTreeMap::from([
+            (1, op_edit_msg),
+            (2, op_send_room),
+            (3, op_accept_quote),
+            (4, op_write_note),
+        ]));
+
+        // Seed `Account(alice)` at cut=2 with quote q1 (expires_at=500) AND message m1 (author=alice),
+        // and attach `room_u` at cut=2 (leaving `AccountRoots` UNATTACHED!), while global head.cut = 5
+        // so `acct_u` and `room_u` are both `Behind` (`P6` test)!
+        let mut m1 = Row::new();
+        m1.set(1, FieldValue::Text("alice".into()));
+        m1.set(2, FieldValue::Text("hello".into()));
+        let mut q1 = Row::new();
+        q1.set(1, FieldValue::Int(500));
+        q1.set(2, FieldValue::Text("open".into()));
+
+        let req0 = drv.prepare_request().unwrap();
+        drv.install_reply(
+            Tier3SyncReply::Ok(Tier3SyncResponse {
+                incarnation: 1,
+                installation: [9u8; 16],
+                base: 0,
+                position: 5,
+                durable_position: 5,
+                durability_mode: DurabilityModeFlag::SyncArchive,
+                frontier: 0,
+                chain: req0.chain,
+                attached_version: 1,
+                attached_digest: req0.attached_digest,
+                outcomes: Vec::new(),
+                directory_deltas: vec![DirectoryDelta {
+                    dir_pos: 2,
+                    partition: room.clone(),
+                    parent_partition: None,
+                    attached: true,
+                    role: Some(Role::Owner),
+                    expires_at: None,
+                    order_key: 2,
+                    initial_units: vec![room_u.clone()],
+                }],
+                detached_partitions: Vec::new(),
+                unit_deltas: vec![UnitDelta {
+                    unit: acct_u.clone(),
+                    cut: 2, // Intentionally BEHIND head.cut=5!
+                    rows: vec![
+                        RowDelta {
+                            collection: "messages".into(),
+                            key: "m1".into(),
+                            value: Some(m1.encode()),
+                        },
+                        RowDelta {
+                            collection: "quotes".into(),
+                            key: "q1".into(),
+                            value: Some(q1.encode()),
+                        },
+                    ],
+                }],
+                staged_pages: vec![StagedPage {
+                    unit: room_u.clone(),
+                    target_cut: 2, // Behind head.cut=5!
+                    page_index: 0,
+                    total_pages: 1,
+                    rows: Vec::new(),
+                    tombstones: Vec::new(),
+                    next_cursor: None,
+                    restart_required: false,
+                    publish: true,
+                }],
+                deferred_units: vec![acct_u.clone(), room_u.clone()],
+            }),
+            None,
+        )
+        .unwrap();
+
+        // 1. P6 Behind-unit evaluation: `acct_u` is `Behind` (cut=2 < 5), NOT `NotHeld`!
+        // Enqueue editMessage("m1", "edited") -> MUST project optimistically right now!
+        let _n1 = drv
+            .act(
+                Tier3Action::CallOp {
+                    partitions: vec![acct.clone()],
+                    op_id: 1,
+                    args: vec![
+                        OpValue::Text("m1".into()),
+                        OpValue::Text("edited".into()),
+                    ],
+                },
+                [1; 8],
+            )
+            .unwrap();
+        let v_behind = drv.read_unit(&acct_u, &["messages"], 100).unwrap();
+        assert_eq!(v_behind.coverage, UnitCoverage::Behind);
+        let m1_after =
+            Row::decode(v_behind.rows.get(&("messages".into(), "m1".into())).unwrap()).unwrap();
+        assert_eq!(m1_after.get(2), Some(&FieldValue::Text("edited".into())));
+        assert!(v_behind.pending_keys.contains(&("messages".into(), "m1".into())));
+
+        // 2. Collection-scoped NotHeld barrier:
+        // - Action #2 (`sendInRoom` on `room` reading unattached `AccountRoots`) returns `NotHeld`
+        //   and blocks ONLY `(room, "messages")`!
+        // - Action #3 (`writeNote` on `acct` `"notes"`) MUST STILL project optimistically!
+        // - Action #4 (`RowWrite` to `(room, "messages")` AFTER `NotHeld`) MUST be blocked!
+        let _n2 = drv
+            .act(
+                Tier3Action::CallOp {
+                    partitions: vec![room.clone()],
+                    op_id: 2,
+                    args: vec![
+                        OpValue::Text("m_new".into()),
+                        OpValue::Text("hi".into()),
+                    ],
+                },
+                [2; 8],
+            )
+            .unwrap();
+        let _n3 = drv
+            .act(
+                Tier3Action::CallOp {
+                    partitions: vec![acct.clone()],
+                    op_id: 4,
+                    args: vec![
+                        OpValue::Text("n1".into()),
+                        OpValue::Text("unrelated note stays optimistic!".into()),
+                    ],
+                },
+                [3; 8],
+            )
+            .unwrap();
+        let _n4 = drv
+            .act(
+                Tier3Action::RowWrite {
+                    partition: room.clone(),
+                    collection: "messages".into(),
+                    key: "m_after_barrier".into(),
+                    value: Some(b"blocked".to_vec()),
+                },
+                [4; 8],
+            )
+            .unwrap();
+
+        let v_acct_notes = drv.read_unit(&acct_u, &["notes"], 100).unwrap();
+        let n1_row =
+            Row::decode(v_acct_notes.rows.get(&("notes".into(), "n1".into())).unwrap()).unwrap();
+        assert_eq!(
+            n1_row.get(1),
+            Some(&FieldValue::Text("unrelated note stays optimistic!".into()))
+        );
+        let v_room = drv.read_unit(&room_u, &["messages"], 100).unwrap();
+        assert!(
+            v_room.rows.is_empty(),
+            "NotHeld sendInRoom AND subsequent causal write to (room, messages) must both pause"
+        );
+
+        // 3. Layer-1 `AcceptedBehind` CallOp pins verbatim `resolved_writes` even AFTER clock deadline passes!
+        // Submit `acceptQuote("q1")` (which passed at server time 400 < 500), receive `Accepted` at
+        // position 6 with `resolved_writes`, while `acct_u` stays Behind at cut=2 (`deferred_units`).
+        let n5 = drv
+            .act(
+                Tier3Action::CallOp {
+                    partitions: vec![acct.clone()],
+                    op_id: 3,
+                    args: vec![OpValue::Text("q1".into())],
+                },
+                [5; 8],
+            )
+            .unwrap();
+        let req = drv.prepare_request().unwrap();
+        let mut chain = req.chain;
+        let mut outcomes = Vec::new();
+        let mut q1_accepted = Row::new();
+        q1_accepted.set(1, FieldValue::Int(500));
+        q1_accepted.set(2, FieldValue::Text("accepted".into()));
+        for (i, sub) in req.actions.iter().enumerate() {
+            let num = req.first_number + i as u64;
+            chain = next_chain(&chain, &sub.salt, &sub.action.encode_binary());
+            let is_quote = num == n5;
+            outcomes.push(Tier3Outcome {
+                number: num,
+                accepted: is_quote,
+                reason: if is_quote { 0 } else { reason::RULE_REFUSED },
+                app_reason: if is_quote { 0 } else { 202 },
+                position: 6,
+                chain,
+                written_units: if is_quote { vec![acct_u.clone()] } else { Vec::new() },
+                server_stamps: Vec::new(),
+                resolved_writes: if is_quote {
+                    vec![ResolvedRowWrite {
+                        partition: acct.clone(),
+                        collection: "quotes".into(),
+                        key: "q1".into(),
+                        value: Some(q1_accepted.encode()),
+                    }]
+                } else {
+                    Vec::new()
+                },
+            });
+        }
+        drv.install_reply(
+            Tier3SyncReply::Ok(Tier3SyncResponse {
+                incarnation: 1,
+                installation: [9u8; 16],
+                base: 5,
+                position: 6,
+                durable_position: 6,
+                durability_mode: DurabilityModeFlag::SyncArchive,
+                frontier: n5,
+                chain,
+                attached_version: 2,
+                attached_digest: req.attached_digest,
+                outcomes,
+                directory_deltas: Vec::new(),
+                detached_partitions: Vec::new(),
+                unit_deltas: Vec::new(),
+                staged_pages: Vec::new(),
+                deferred_units: vec![acct_u.clone(), room_u.clone()],
+            }),
+            None,
+        )
+        .unwrap();
+
+        // Now read `acct_u` at `now_ms = 9999` (WELL PAST `expires_at = 500`!):
+        // Layer-1 MUST pin `resolved_writes` verbatim -> `status == "accepted"` AND `pending == false`!
+        let v_late = drv.read_unit(&acct_u, &["quotes"], 9_999).unwrap();
+        assert_eq!(v_late.coverage, UnitCoverage::Behind);
+        let q1_final =
+            Row::decode(v_late.rows.get(&("quotes".into(), "q1".into())).unwrap()).unwrap();
+        assert_eq!(q1_final.get(2), Some(&FieldValue::Text("accepted".into())));
+        assert!(
+            !v_late.pending_keys.contains(&("quotes".into(), "q1".into())),
+            "Layer-1 accepted CallOp must have pending = false (P6)"
+        );
+        // Kept refusal captured permanent `app_reason = 202`!
+        assert!(drv.kept_refusals().unwrap().iter().any(|r| r.app_reason == 202));
     }
 }

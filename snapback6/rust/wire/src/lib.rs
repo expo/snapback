@@ -13,6 +13,7 @@ extern crate alloc;
 
 pub mod codec;
 pub mod row;
+pub mod rules;
 pub mod tier3_wire;
 
 use alloc::string::String;
@@ -144,7 +145,7 @@ pub enum Verdict {
     Refused { reason: u8, position: u64 },
 }
 
-/// Standard refusal reason codes for generic and convergent operations.
+/// Standard refusal reason codes for generic, convergent, and closed-form operations.
 pub mod reason {
     pub const MALFORMED: u8 = 1;
     pub const MISSING: u8 = 2;
@@ -154,6 +155,10 @@ pub mod reason {
     pub const FAMILY_RETIRED: u8 = 6;
     pub const CLOSED_BY_OPERATION: u8 = 7;
     pub const INVALID_FIELD: u8 = 8;
+    pub const UNKNOWN_OP: u8 = 16;
+    pub const BAD_OP_ARGS: u8 = 17;
+    pub const ARITH_OVERFLOW: u8 = 18;
+    pub const RULE_REFUSED: u8 = 19;
 }
 
 /// One numbered action submitted on the wire, carrying an 8-byte save salt.
