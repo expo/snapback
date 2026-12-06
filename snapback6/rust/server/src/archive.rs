@@ -118,6 +118,52 @@ pub struct BackupManifest {
     pub sha256: String,
 }
 
+/// Abstract off-machine archive sink supporting both local/mounted directories
+/// ([`DirectoryArchive`]) and S3/R2-compatible object stores (`S3Archive`).
+pub trait ArchiveSink: Send {
+    fn contiguous_acked(&self) -> u64;
+    fn highest_advertised_d(&self) -> u64;
+    fn append_contiguous(&mut self, record: &LogicalLogRecord) -> Result<u64, String>;
+    fn read_all_records(&self) -> Result<Vec<LogicalLogRecord>, String>;
+    fn read_erasure_records(&self) -> Result<Vec<LogicalLogRecord>, String>;
+}
+
+/// Exclusive single-writer directory lock (`.serve.lock`) ensuring two server
+/// processes cannot serve the same SQLite directory simultaneously (`LLP 5000 §10.1`).
+pub struct ServeLock {
+    path: PathBuf,
+}
+
+impl ServeLock {
+    pub fn acquire(data_dir: &Path) -> Result<Self, String> {
+        fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
+        let path = data_dir.join(".serve.lock");
+        let mut f = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+            .map_err(|e| {
+                format!(
+                    "failed to acquire exclusive lock {} (another snapback6 server may be running): {e}",
+                    path.display()
+                )
+            })?;
+        let _ = writeln!(f, "pid={}", std::process::id());
+        let _ = f.sync_all();
+        Ok(Self { path })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ServeLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 /// Off-machine archive sink storing the contiguous logical log prefix and
 /// a filtered erasure log (defense-in-depth for disaster restores).
 pub struct DirectoryArchive {
@@ -213,6 +259,24 @@ impl DirectoryArchive {
     }
 }
 
+impl ArchiveSink for DirectoryArchive {
+    fn contiguous_acked(&self) -> u64 {
+        self.contiguous_acked()
+    }
+    fn highest_advertised_d(&self) -> u64 {
+        self.highest_advertised_d()
+    }
+    fn append_contiguous(&mut self, record: &LogicalLogRecord) -> Result<u64, String> {
+        DirectoryArchive::append_contiguous(self, record)
+    }
+    fn read_all_records(&self) -> Result<Vec<LogicalLogRecord>, String> {
+        DirectoryArchive::read_all_records(self)
+    }
+    fn read_erasure_records(&self) -> Result<Vec<LogicalLogRecord>, String> {
+        DirectoryArchive::read_erasure_records(self)
+    }
+}
+
 fn read_jsonl(path: &Path) -> Result<Vec<LogicalLogRecord>, String> {
     if !path.exists() {
         return Ok(Vec::new());
@@ -230,6 +294,13 @@ fn read_jsonl(path: &Path) -> Result<Vec<LogicalLogRecord>, String> {
         out.push(rec);
     }
     Ok(out)
+}
+
+/// Convenience wrapper opening a SQLite file and running [`backup_online`].
+pub fn backup_sqlite_file(db_path: &Path, dest_path: &Path) -> Result<BackupManifest, String> {
+    let conn = Connection::open(db_path)
+        .map_err(|e| format!("open {}: {e}", db_path.display()))?;
+    backup_online(&conn, dest_path)
 }
 
 /// Take a live, non-blocking SQLite snapshot via `VACUUM INTO` while the server
@@ -420,6 +491,17 @@ pub fn apply_logical_record(tx: &rusqlite::Transaction<'_>, rec: &LogicalLogReco
 pub fn restore_from_backup(
     backup_sqlite: &Path,
     archive: &DirectoryArchive,
+    target_sqlite: &Path,
+    accept_data_loss: bool,
+) -> Result<(u64, u64), String> {
+    restore_from_archive_sink(backup_sqlite, archive, target_sqlite, accept_data_loss)
+}
+
+/// Restore a database from a `VACUUM INTO` snapshot base + any [`ArchiveSink`]
+/// (`DirectoryArchive` or `S3Archive`).
+pub fn restore_from_archive_sink(
+    backup_sqlite: &Path,
+    archive: &dyn ArchiveSink,
     target_sqlite: &Path,
     accept_data_loss: bool,
 ) -> Result<(u64, u64), String> {

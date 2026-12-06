@@ -15,6 +15,8 @@
 // @ref LLP 5000.002#d3-exact3-linking-seam-one-versioned-port-contract-two-packagings-joint-proposal-to-exact3 — versioned public port ABI with zero SQLite
 #![forbid(unsafe_code)]
 
+pub mod preview_v1;
+
 use std::collections::BTreeMap;
 
 use snapback6_core::port::{Batch, Port, PortError, Snapshot};

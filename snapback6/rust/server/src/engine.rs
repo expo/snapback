@@ -5,10 +5,10 @@
 // @ref LLP 5000.003#d2-transactional-identity-doors-in-the-server--first-party-oauth-front-door-module — deterministic identity doors with zero outbound HTTP
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use hmac::{Hmac, Mac};
+use p256::ecdsa::SigningKey;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use sha2::Sha256;
 use snapback6_schema::{Audience, FunctionAudience, Schema};
 use snapback6_wire::row::{Operation, Row};
 use snapback6_wire::{
@@ -18,11 +18,10 @@ use snapback6_wire::{
 };
 
 use crate::archive::{
-    BackupManifest, DirectoryArchive, DurabilityMode, LogicalChange, LogicalLogRecord,
+    ArchiveSink, BackupManifest, DirectoryArchive, DurabilityMode, LogicalChange, LogicalLogRecord,
     backup_online,
 };
-
-type HmacSha256 = Hmac<Sha256>;
+use crate::auth_crypto::{AppleP8Signer, load_or_create_key, seal_aead, unseal_aead};
 
 #[derive(Clone, Debug)]
 pub struct CompatibilityPolicy {
@@ -135,14 +134,14 @@ pub struct ServerEngine {
     schema: Schema,
     limits: Limits,
     durability: DurabilityMode,
-    archive: Option<DirectoryArchive>,
+    archive: Option<Box<dyn ArchiveSink>>,
     /// Unflushed logical records awaiting off-machine archive acknowledgement (for `AsyncArchive`).
     pending_archive: VecDeque<LogicalLogRecord>,
     compat: CompatibilityPolicy,
     service_token_digest: String,
     sealing_key: [u8; 32],
     tombstone_pepper: [u8; 32],
-    apple_signing_key_id: String,
+    apple_signer: AppleP8Signer,
 }
 
 impl ServerEngine {
@@ -154,6 +153,28 @@ impl ServerEngine {
         incarnation: u64,
         durability: DurabilityMode,
         archive: Option<DirectoryArchive>,
+        service_token: &str,
+    ) -> Result<Self, String> {
+        let sink: Option<Box<dyn ArchiveSink>> = archive.map(|a| Box::new(a) as Box<dyn ArchiveSink>);
+        Self::open_with_sink(
+            sqlite_path,
+            schema,
+            limits,
+            incarnation,
+            durability,
+            sink,
+            service_token,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_sink(
+        sqlite_path: &Path,
+        schema: Schema,
+        limits: Limits,
+        incarnation: u64,
+        durability: DurabilityMode,
+        archive: Option<Box<dyn ArchiveSink>>,
         service_token: &str,
     ) -> Result<Self, String> {
         snapback6_schema::validate(&schema).map_err(|e| format!("invalid schema: {e}"))?;
@@ -261,6 +282,21 @@ impl ServerEngine {
         }
 
         let service_token_digest = hex_encode(&sha256(service_token.as_bytes()));
+        let key_dir = sqlite_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(".keys");
+        let sealing_key = load_or_create_key(&key_dir.join("sealing.key"))?;
+        let tombstone_pepper = load_or_create_key(&key_dir.join("tombstone.key"))?;
+        let dev_apple_sk_bytes = load_or_create_key(&key_dir.join("apple-dev-p256.key"))?;
+        let dev_apple_sk = SigningKey::from_bytes((&dev_apple_sk_bytes).into())
+            .map_err(|e| format!("init dev P-256 key: {e}"))?;
+        let apple_signer = AppleP8Signer::from_signing_key(
+            "APPLE_KEY_V1",
+            "TEAM_DEV",
+            "com.snapback6.app",
+            dev_apple_sk,
+        );
         Ok(Self {
             conn,
             schema,
@@ -270,10 +306,26 @@ impl ServerEngine {
             pending_archive: VecDeque::new(),
             compat: CompatibilityPolicy::default(),
             service_token_digest,
-            sealing_key: sha256(b"snapback6-dev-sealing-key-v1"),
-            tombstone_pepper: sha256(b"snapback6-tombstone-pepper-v1"),
-            apple_signing_key_id: "APPLE_KEY_V1".into(),
+            sealing_key,
+            tombstone_pepper,
+            apple_signer,
         })
+    }
+
+    pub fn set_sealing_key(&mut self, key: [u8; 32]) {
+        self.sealing_key = key;
+    }
+
+    pub fn set_tombstone_pepper(&mut self, pepper: [u8; 32]) {
+        self.tombstone_pepper = pepper;
+    }
+
+    pub fn set_apple_signer(&mut self, signer: AppleP8Signer) {
+        self.apple_signer = signer;
+    }
+
+    pub fn apple_signer(&self) -> &AppleP8Signer {
+        &self.apple_signer
     }
 
     pub fn set_compat_policy(&mut self, policy: CompatibilityPolicy) {
@@ -380,42 +432,23 @@ impl ServerEngine {
         }
     }
 
-    /// Seal a provider refresh token using keyed HMAC + XOR stream (deterministic AEAD substitute
-    /// keeping zero extra crates; production deployments use AES-GCM-SIV / ChaCha20Poly1305).
-    fn seal_token(&self, raw: &str) -> String {
-        let key_stream = sha256(&[&self.sealing_key[..], b"seal"].concat());
-        let masked: Vec<u8> = raw
-            .as_bytes()
-            .iter()
-            .enumerate()
-            .map(|(i, b)| b ^ key_stream[i % key_stream.len()])
-            .collect();
-        let mut mac = <HmacSha256 as Mac>::new_from_slice(&self.sealing_key).unwrap();
-        mac.update(&masked);
-        let tag = mac.finalize().into_bytes();
-        format!("v1:{}:{}", hex_encode(&tag), hex_encode(&masked))
+    /// Seal a provider refresh token using ChaCha20-Poly1305 AEAD bound to `(account_id, provider)`.
+    fn seal_token(
+        &self,
+        account_id: &str,
+        provider: &str,
+        raw: &str,
+    ) -> Result<String, ServerError> {
+        seal_aead(&self.sealing_key, account_id, provider, raw).map_err(ServerError::Internal)
     }
 
-    fn unseal_token(&self, sealed: &str) -> Result<String, ServerError> {
-        let parts: Vec<&str> = sealed.split(':').collect();
-        if parts.len() != 3 || parts[0] != "v1" {
-            return Err(ServerError::Internal("invalid sealed token".into()));
-        }
-        let tag = snapback6_wire::hex_decode(parts[1])
-            .ok_or_else(|| ServerError::Internal("bad sealed tag".into()))?;
-        let masked = snapback6_wire::hex_decode(parts[2])
-            .ok_or_else(|| ServerError::Internal("bad sealed payload".into()))?;
-        let mut mac = <HmacSha256 as Mac>::new_from_slice(&self.sealing_key).unwrap();
-        mac.update(&masked);
-        mac.verify_slice(&tag)
-            .map_err(|_| ServerError::Internal("sealed token auth failed".into()))?;
-        let key_stream = sha256(&[&self.sealing_key[..], b"seal"].concat());
-        let plain: Vec<u8> = masked
-            .iter()
-            .enumerate()
-            .map(|(i, b)| b ^ key_stream[i % key_stream.len()])
-            .collect();
-        String::from_utf8(plain).map_err(|e| ServerError::Internal(e.to_string()))
+    fn unseal_token(
+        &self,
+        account_id: &str,
+        provider: &str,
+        sealed: &str,
+    ) -> Result<String, ServerError> {
+        unseal_aead(&self.sealing_key, account_id, provider, sealed).map_err(ServerError::Internal)
     }
 
     fn installation_tombstone_digest(&self, inst: &Installation) -> String {
@@ -480,7 +513,6 @@ impl ServerEngine {
         let token = format!("sb6s_{}", Self::mint_random_hex(24)?);
         let token_digest = hex_encode(&sha256(token.as_bytes()));
         let expires_at = now_ms + 30 * 86_400_000;
-        let sealed = refresh_token.map(|t| self.seal_token(t));
         let new_acct_id = format!("acct:{}", Self::mint_random_hex(12)?);
 
         let tx = self
@@ -548,7 +580,9 @@ impl ServerEngine {
             }
         };
 
-        if let Some(ref sealed_tok) = sealed {
+        if let Some(raw_tok) = refresh_token {
+            let sealed_tok = seal_aead(&self.sealing_key, &account_id, provider, raw_tok)
+                .map_err(ServerError::Internal)?;
             tx.execute(
                 "INSERT INTO sb6_revocation_tokens (account_id, provider, sealed_token)
                  VALUES (?1, ?2, ?3)
@@ -666,7 +700,10 @@ impl ServerEngine {
         subject: &str,
         refresh_token: Option<&str>,
     ) -> Result<(), ServerError> {
-        let sealed = refresh_token.map(|t| self.seal_token(t));
+        let sealed = match refresh_token {
+            Some(t) => Some(self.seal_token(caller_account, provider, t)?),
+            None => None,
+        };
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1123,10 +1160,14 @@ impl ServerEngine {
         drop(stmt);
 
         let mut effects = Vec::new();
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
         for (effect_id, account_id, provider, sealed_token) in rows {
-            let refresh_token = self.unseal_token(&sealed_token)?;
+            let refresh_token = self.unseal_token(&account_id, &provider, &sealed_token)?;
             let apple_jwt = if provider == "apple" {
-                Some(self.sign_apple_client_secret(&account_id))
+                Some(self.apple_signer.sign_client_secret(now_secs, 300))
             } else {
                 None
             };
@@ -1145,19 +1186,6 @@ impl ServerEngine {
             });
         }
         Ok(effects)
-    }
-
-    fn sign_apple_client_secret(&self, sub_hint: &str) -> String {
-        use base64::Engine as _;
-        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(format!(r#"{{"alg":"ES256","kid":"{}"}}"#, self.apple_signing_key_id));
-        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(format!(r#"{{"aud":"https://appleid.apple.com","sub":"{sub_hint}"}}"#));
-        let signing_input = format!("{header}.{payload}");
-        let mut mac = <HmacSha256 as Mac>::new_from_slice(&self.sealing_key).unwrap();
-        mac.update(signing_input.as_bytes());
-        let sig = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
-        format!("{signing_input}.{sig}")
     }
 
     pub fn register_installation(

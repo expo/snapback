@@ -10,8 +10,8 @@
 
 // @ref LLP 5000.003#d2-transactional-identity-doors-in-the-server--first-party-oauth-front-door-module — narrow OAuth front door supporting GET, form_post, 302, and deletion HTML page
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::io::{BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex,
@@ -20,9 +20,11 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use snapback6_wire::row::{FieldValue, Row};
 use snapback6_wire::{ClientVersion, Installation, codec, hex_encode, sha256};
 
+use crate::auth_crypto::OAuthVerifier;
 use crate::engine::{ScopedReadSnapshot, ServerEngine, ServerError};
 
 /// Pluggable public §3.7 read function handler operating strictly over a server-scoped
@@ -46,6 +48,7 @@ pub struct HttpServerState {
     pub allowlisted_redirect_scheme: String,
     handoff_codes: BTreeMap<String, OneTimeHandoff>,
     public_handlers: BTreeMap<String, PublicFnHandler>,
+    oauth_verifier: Option<Arc<dyn OAuthVerifier>>,
 }
 
 impl HttpServerState {
@@ -55,11 +58,16 @@ impl HttpServerState {
             allowlisted_redirect_scheme: allowlisted_redirect_scheme.into(),
             handoff_codes: BTreeMap::new(),
             public_handlers: BTreeMap::new(),
+            oauth_verifier: None,
         }
     }
 
     pub fn register_public_fn(&mut self, name: impl Into<String>, handler: PublicFnHandler) {
         self.public_handlers.insert(name.into(), handler);
+    }
+
+    pub fn set_oauth_verifier(&mut self, verifier: Arc<dyn OAuthVerifier>) {
+        self.oauth_verifier = Some(verifier);
     }
 }
 
@@ -72,7 +80,11 @@ pub struct RunningServer {
 
 impl RunningServer {
     pub fn start(state: HttpServerState) -> Result<Self, String> {
-        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        Self::start_on(state, "127.0.0.1:0")
+    }
+
+    pub fn start_on(state: HttpServerState, bind_addr: &str) -> Result<Self, String> {
+        let listener = TcpListener::bind(bind_addr).map_err(|e| e.to_string())?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let addr = listener.local_addr().map_err(|e| e.to_string())?;
         let shared = Arc::new(Mutex::new(state));
@@ -88,6 +100,68 @@ impl RunningServer {
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
                         let _ = handle_connection(&mut stream, &shared_bg);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Ok(Self {
+            addr,
+            state: shared,
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    /// Start an HTTPS listener backed by `rustls` using PEM certificate chain + private key.
+    pub fn start_tls(
+        state: HttpServerState,
+        bind_addr: &str,
+        cert_pem: &[u8],
+        key_pem: &[u8],
+    ) -> Result<Self, String> {
+        let mut cert_reader = BufReader::new(cert_pem);
+        let cert_chain = rustls_pemfile::certs(&mut cert_reader)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("parse TLS cert PEM: {e}"))?;
+        if cert_chain.is_empty() {
+            return Err("TLS cert PEM contains no certificates".into());
+        }
+        let mut key_reader = BufReader::new(key_pem);
+        let key = rustls_pemfile::private_key(&mut key_reader)
+            .map_err(|e| format!("parse TLS key PEM: {e}"))?
+            .ok_or_else(|| "TLS key PEM contains no private key".to_string())?;
+
+        let tls_cfg = Arc::new(
+            ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(cert_chain, key)
+                .map_err(|e| format!("rustls ServerConfig: {e}"))?,
+        );
+
+        let listener = TcpListener::bind(bind_addr).map_err(|e| e.to_string())?;
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let shared = Arc::new(Mutex::new(state));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let shared_bg = Arc::clone(&shared);
+        let stop_bg = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((tcp, _)) => {
+                        let _ = tcp.set_nonblocking(false);
+                        let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+                        let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+                        if let Ok(conn) = ServerConnection::new(Arc::clone(&tls_cfg)) {
+                            let mut tls = StreamOwned::new(conn, tcp);
+                            let _ = handle_connection(&mut tls, &shared_bg);
+                        }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
@@ -156,7 +230,7 @@ impl IncomingRequest {
     }
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Result<IncomingRequest, String> {
+fn read_http_request<S: Read>(stream: &mut S) -> Result<IncomingRequest, String> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let head_end;
@@ -251,8 +325,8 @@ fn url_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn write_response(
-    stream: &mut TcpStream,
+fn write_response<S: Write>(
+    stream: &mut S,
     status: u16,
     reason: &str,
     headers: &[(&str, &str)],
@@ -276,7 +350,7 @@ fn write_response(
     stream.flush().map_err(|e| e.to_string())
 }
 
-fn write_json(stream: &mut TcpStream, status: u16, value: &serde_json::Value) -> Result<(), String> {
+fn write_json<S: Write>(stream: &mut S, status: u16, value: &serde_json::Value) -> Result<(), String> {
     let body = serde_json::to_vec(value).unwrap();
     write_response(
         stream,
@@ -287,7 +361,7 @@ fn write_json(stream: &mut TcpStream, status: u16, value: &serde_json::Value) ->
     )
 }
 
-fn write_server_error(stream: &mut TcpStream, err: ServerError) -> Result<(), String> {
+fn write_server_error<S: Write>(stream: &mut S, err: ServerError) -> Result<(), String> {
     match err {
         ServerError::UpdateRequired(info) => write_json(
             stream,
@@ -370,10 +444,27 @@ fn now_ms() -> i64 {
         .unwrap_or(1_700_000_000_000)
 }
 
-fn handle_connection(stream: &mut TcpStream, shared: &Arc<Mutex<HttpServerState>>) -> Result<(), String> {
+fn handle_connection<S: Read + Write>(
+    stream: &mut S,
+    shared: &Arc<Mutex<HttpServerState>>,
+) -> Result<(), String> {
     let req = read_http_request(stream)?;
     let now = now_ms();
     let mut state = shared.lock().unwrap();
+
+    // 0. Health probe (GET /healthz).
+    if req.method == "GET" && req.path == "/healthz" {
+        return write_json(
+            stream,
+            200,
+            &serde_json::json!({
+                "ok": true,
+                "incarnation": state.engine.incarnation(),
+                "position": state.engine.position(),
+                "durablePosition": state.engine.durable_position(),
+            }),
+        );
+    }
 
     // 1. Public GET /fn/<name>?... — ZERO auth, ZERO guest minting, ZERO header-based 426!
     if req.method == "GET" && let Some(fn_name) = req.path.strip_prefix("/fn/") {
@@ -524,7 +615,11 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<Mutex<HttpServerState>
             return write_server_error(stream, ServerError::UpdateRequired(info));
         }
         let val: serde_json::Value = serde_json::from_slice(&req.body).map_err(|_| "invalid json")?;
-        let (provider, subject, refresh) = match parse_assertion_json(&val) {
+        let (provider, subject, refresh) = match parse_assertion_json(
+            &val,
+            state.oauth_verifier.as_deref(),
+            now / 1000,
+        ) {
             Ok(v) => v,
             Err(e) => return write_server_error(stream, e),
         };
@@ -559,7 +654,11 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<Mutex<HttpServerState>
             Err(e) => return write_server_error(stream, e),
         };
         let val: serde_json::Value = serde_json::from_slice(&req.body).map_err(|_| "invalid json")?;
-        let (provider, subject, refresh) = match parse_assertion_json(&val) {
+        let (provider, subject, refresh) = match parse_assertion_json(
+            &val,
+            state.oauth_verifier.as_deref(),
+            now / 1000,
+        ) {
             Ok(v) => v,
             Err(e) => return write_server_error(stream, e),
         };
@@ -739,23 +838,36 @@ fn handle_connection(stream: &mut TcpStream, shared: &Arc<Mutex<HttpServerState>
     write_json(stream, 404, &serde_json::json!({ "denied": { "code": "E_NOT_FOUND" } }))
 }
 
-fn parse_assertion_json(val: &serde_json::Value) -> Result<(String, String, Option<String>), ServerError> {
+fn parse_assertion_json(
+    val: &serde_json::Value,
+    verifier: Option<&dyn OAuthVerifier>,
+    now_secs: i64,
+) -> Result<(String, String, Option<String>), ServerError> {
+    let resolve_subject = |provider: &str| -> Result<String, ServerError> {
+        if let Some(v) = verifier {
+            let id_token = val["id_token"]
+                .as_str()
+                .ok_or_else(|| ServerError::Auth("missing id_token for OAuth verification".into()))?;
+            let nonce = val["nonce"].as_str();
+            return v
+                .verify_id_token(provider, id_token, nonce, now_secs)
+                .map_err(ServerError::Auth);
+        }
+        val["subject"]
+            .as_str()
+            .ok_or_else(|| ServerError::InvalidInput("missing subject".into()))
+            .map(str::to_owned)
+    };
     match val.get("kind").and_then(|k| k.as_str()) {
         Some("apple_native") => {
-            let subject = val["subject"]
-                .as_str()
-                .ok_or_else(|| ServerError::InvalidInput("missing subject".into()))?
-                .to_owned();
+            let subject = resolve_subject("apple")?;
             let auth_code = val["authorization_code"]
                 .as_str()
                 .ok_or_else(|| ServerError::InvalidInput("missing authorization_code".into()))?;
             Ok(("apple".into(), subject, Some(format!("apple-rt:{auth_code}"))))
         }
         Some("google_native") => {
-            let subject = val["subject"]
-                .as_str()
-                .ok_or_else(|| ServerError::InvalidInput("missing subject".into()))?
-                .to_owned();
+            let subject = resolve_subject("google")?;
             Ok(("google".into(), subject, None))
         }
         _ => Err(ServerError::InvalidInput("unsupported provider assertion".into())),

@@ -1205,3 +1205,116 @@ fn disaster_restore_erasure_log_and_guest_upgrade_in_place() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn trial6_jwks_es256_oauth_healthz_and_apple_p8_revocation() {
+    use snapback6_server::auth_crypto::{
+        JwksKeySet, JwksOAuthVerifier, ProviderOidcConfig, verify_oidc_jwt,
+    };
+    use snapback6_wire::{hex_encode, sha256};
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let dir = temp_dir("trial6-jwks");
+    let archive = DirectoryArchive::open(dir.join("archive")).unwrap();
+    let engine = ServerEngine::open(
+        &dir.join("server.sqlite"),
+        wiggle_room_schema(),
+        Limits::default(),
+        801,
+        DurabilityMode::SyncArchive,
+        Some(archive),
+        "svc-secret",
+    )
+    .unwrap();
+    let apple_signer = engine.apple_signer().clone();
+    let apple_vk = apple_signer.verifying_key();
+
+    let mut verifier = JwksOAuthVerifier::default();
+    verifier.providers.insert(
+        "apple".into(),
+        ProviderOidcConfig {
+            issuer: "https://appleid.apple.com".into(),
+            allowed_audiences: vec!["com.wiggleroom.app".into()],
+            jwks: JwksKeySet::from_p256_key(apple_signer.key_id.clone(), &apple_vk),
+            accept_sha256_hashed_nonce: true,
+        },
+    );
+
+    let mut state = HttpServerState::new(engine, "wiggleroom://");
+    state.set_oauth_verifier(Arc::new(verifier));
+    let server = RunningServer::start(state).unwrap();
+    let transport = HttpTransport::new(server.addr);
+
+    // 1. Health probe returns live incarnation & positions!
+    let health = transport.request("GET", "/healthz", &[], b"").unwrap();
+    assert_eq!(health.status, 200);
+    let hj: serde_json::Value = serde_json::from_slice(&health.body).unwrap();
+    assert_eq!(hj["ok"], true);
+    assert_eq!(hj["incarnation"], 801);
+
+    // 2. Forged/unsigned id_token MUST be refused with 401!
+    let bad_body = serde_json::to_vec(&serde_json::json!({
+        "kind": "apple_native",
+        "id_token": "not.a.jwt",
+        "authorization_code": "ac-bad",
+        "nonce": "nonce-1"
+    }))
+    .unwrap();
+    let bad_resp = transport
+        .request("POST", "/auth/oauth/exchange", &[("Content-Type", "application/json")], &bad_body)
+        .unwrap();
+    assert_eq!(bad_resp.status, 401);
+
+    // 3. Real ES256-signed Apple id_token with SHA-256 hashed nonce succeeds!
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let raw_nonce = "wiggle-nonce-99";
+    let hashed_nonce = hex_encode(&sha256(raw_nonce.as_bytes()));
+    let valid_jwt = apple_signer.sign_es256_jwt(&serde_json::json!({
+        "iss": "https://appleid.apple.com",
+        "aud": "com.wiggleroom.app",
+        "sub": "009988.real-apple-sub",
+        "nonce": hashed_nonce,
+        "exp": now_secs + 600,
+    }));
+    let ok_body = serde_json::to_vec(&serde_json::json!({
+        "kind": "apple_native",
+        "id_token": valid_jwt,
+        "authorization_code": "ac-real-7",
+        "nonce": raw_nonce
+    }))
+    .unwrap();
+    let ok_resp = transport
+        .request("POST", "/auth/oauth/exchange", &[("Content-Type", "application/json")], &ok_body)
+        .unwrap();
+    assert_eq!(ok_resp.status, 200);
+    let sj: serde_json::Value = serde_json::from_slice(&ok_resp.body).unwrap();
+    let tok = sj["token"].as_str().unwrap().to_owned();
+
+    // 4. Delete account -> verify queued Apple ES256 client_secret JWT cryptographically!
+    let auth = AuthClient::new(transport, ClientVersion::default());
+    auth.delete_account(&tok, false).unwrap();
+    let effects = server
+        .state
+        .lock()
+        .unwrap()
+        .engine
+        .drain_revocation_effects()
+        .unwrap();
+    assert_eq!(effects.len(), 1);
+    assert_eq!(effects[0].refresh_token, "apple-rt:ac-real-7");
+    let secret_jwt = effects[0].apple_client_secret_jwt.as_deref().unwrap();
+    let secret_cfg = ProviderOidcConfig {
+        issuer: apple_signer.team_id.clone(),
+        allowed_audiences: vec!["https://appleid.apple.com".into()],
+        jwks: JwksKeySet::from_p256_key(apple_signer.key_id.clone(), &apple_vk),
+        accept_sha256_hashed_nonce: false,
+    };
+    let verified_secret = verify_oidc_jwt(secret_jwt, &secret_cfg, None, now_secs + 1).unwrap();
+    assert_eq!(verified_secret.subject, apple_signer.client_id);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
