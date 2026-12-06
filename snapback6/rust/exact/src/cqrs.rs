@@ -198,7 +198,30 @@ pub struct StagedPublishPlan {
     pub post_publish_reclaim_keys: Vec<Vec<u8>>,
 }
 
-/// Reference Tier-3 materialized-store CQRS coordinator enforcing Exact3 LLP 1203.004 D2.
+/// Accepted decided write pinned to ONE specific unit while that unit's cut lags
+/// `decision_pos` (`LLP 5000.006 §4.1` Layer 1: materialized live, NOT marked `pending`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcceptedBehindWrite {
+    pub op_id: u64,
+    pub decision_pos: u64,
+    pub unit_key: String,
+    pub collection: CollectionId,
+    pub key: String,
+    pub op: ReplayableOp,
+}
+
+/// Logical row envelope separating live payload, Exact3 `local_only` `_sb6_pending`,
+/// and trailing nullable `_sb6_extra` unknown higher-numbered LLP 1202 fields
+/// (`LLP 5000.006 §1.2`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Exact3RowEnvelope {
+    pub payload: Vec<u8>,
+    pub pending: Option<bool>,
+    pub extra_unknown_fields: Option<Vec<u8>>,
+}
+
+/// Reference Tier-3 materialized-store CQRS coordinator enforcing Exact3 LLP 1203.004 D2
+/// and Snapback 6 LLP 5000.006 §4 (per-unit Layer-1 `AcceptedBehind` + Layer-2 `Undecided`).
 pub struct MaterializedCqrsEngine {
     shape: u32,
     version: u32,
@@ -208,6 +231,9 @@ pub struct MaterializedCqrsEngine {
     confirmed_live: BTreeMap<(CollectionId, String), Vec<u8>>,
     live_rows: BTreeMap<(CollectionId, String), Vec<u8>>,
     bases: BTreeMap<(CollectionId, String), TaggedBaseRecord>,
+    /// Layer 1: accepted decided writes awaiting per-unit catch-up (`!pending`).
+    accepted_behind: Vec<AcceptedBehindWrite>,
+    /// Layer 2: undecided pending actions (`pending`).
     outbox: Vec<PendingAction>,
 }
 
@@ -222,8 +248,142 @@ impl MaterializedCqrsEngine {
             confirmed_live: BTreeMap::new(),
             live_rows: BTreeMap::new(),
             bases: BTreeMap::new(),
+            accepted_behind: Vec::new(),
             outbox: Vec::new(),
         }
+    }
+
+    pub fn accepted_behind(&self) -> &[AcceptedBehindWrite] {
+        &self.accepted_behind
+    }
+
+    /// Returns `true` iff `(collection, key)` carries a Layer-2 undecided prediction
+    /// (`_sb6_pending = Some(true)`). Returns `false` when ONLY Layer-1 accepted-behind
+    /// writes are present (`LLP 5000.006 §5.1` / `LLP 5000.000 P6`).
+    pub fn is_pending_marked(&self, collection: CollectionId, key: &str) -> bool {
+        self.outbox.iter().any(|p| {
+            p.collection == collection && p.key == key && p.mode == PredictionMode::Predicted
+        })
+    }
+
+    /// Admits a local action that also declares read dependencies (`read_keys`), enforcing
+    /// a read+write causal barrier (`LLP 5000.006 §4.2`): if any prior `NoLocalPrediction`
+    /// action writes a key in `read_keys` OR `(collection, key)`, this action also queues
+    /// as `NoLocalPrediction`. Note: held `behind` units DO evaluate per P6!
+    pub fn admit_local_with_reads(
+        &mut self,
+        collection: CollectionId,
+        key: impl Into<String>,
+        op: ReplayableOp,
+        read_keys: &[(CollectionId, String)],
+        hits_unheld_or_staged: bool,
+    ) -> (PendingAction, CqrsBatchPlan) {
+        let key = key.into();
+        let read_hits_demoted = read_keys.iter().any(|(rc, rk)| {
+            self.outbox.iter().any(|p| {
+                p.collection == *rc && p.key == *rk && p.mode == PredictionMode::NoLocalPrediction
+            })
+        });
+        self.admit_local(collection, key, op, hits_unheld_or_staged || read_hits_demoted)
+    }
+
+    /// Promotes an accepted undecided action (`op_id`, decided at `decision_pos`) out of
+    /// Layer 2 (`pending`) into per-unit Layer 1 (`AcceptedBehind`, `!pending`) for every
+    /// held unit still behind `decision_pos` (`LLP 5000.006 §4.1`).
+    pub fn promote_accepted_to_behind_units(
+        &mut self,
+        op_id: u64,
+        decision_pos: u64,
+        behind_writes: Vec<(String, CollectionId, String, ReplayableOp)>,
+    ) -> CqrsBatchPlan {
+        let mut touched_keys = BTreeSet::new();
+        self.outbox.retain(|p| {
+            if p.op_id == op_id {
+                touched_keys.insert((p.collection, p.key.clone()));
+                false
+            } else {
+                true
+            }
+        });
+        for (unit_key, collection, key, op) in behind_writes {
+            let ck = (collection, key.clone());
+            touched_keys.insert(ck.clone());
+            if !self.bases.contains_key(&ck) {
+                let confirmed = match self.confirmed_live.get(&ck) {
+                    Some(bytes) => ConfirmedBase::Present(bytes.clone()),
+                    None => ConfirmedBase::Absent,
+                };
+                self.bases.insert(
+                    ck,
+                    TaggedBaseRecord {
+                        shape: self.shape,
+                        version: self.version,
+                        state: confirmed,
+                    },
+                );
+            }
+            self.accepted_behind.push(AcceptedBehindWrite {
+                op_id,
+                decision_pos,
+                unit_key,
+                collection,
+                key,
+                op,
+            });
+        }
+        let mut combined = CqrsBatchPlan::default();
+        for (col, key) in touched_keys {
+            let sub = self.recompute_key_plan(col, &key);
+            combined.live_puts.extend(sub.live_puts);
+            combined.live_removes.extend(sub.live_removes);
+            combined.record_puts.extend(sub.record_puts);
+            combined.record_deletes.extend(sub.record_deletes);
+        }
+        combined
+    }
+
+    /// Settles ONE specific unit `unit_key` to `unit_cut` (`LLP 5000.006 §4.1`):
+    /// drops ONLY Layer-1 writes belonging to `unit_key` with `decision_pos <= unit_cut`,
+    /// preserving Layer-1 writes from the same action targeting any other still-behind unit!
+    pub fn settle_unit(
+        &mut self,
+        unit_key: &str,
+        unit_cut: u64,
+        confirmed_updates: &[(CollectionId, String, ConfirmedBase)],
+    ) -> CqrsBatchPlan {
+        let mut touched = BTreeSet::new();
+        self.accepted_behind.retain(|w| {
+            if w.unit_key == unit_key && w.decision_pos <= unit_cut {
+                touched.insert((w.collection, w.key.clone()));
+                false
+            } else {
+                true
+            }
+        });
+        for (col, key, conf) in confirmed_updates {
+            let ck = (*col, key.clone());
+            touched.insert(ck.clone());
+            match conf {
+                ConfirmedBase::Present(bytes) => {
+                    self.confirmed_live.insert(ck.clone(), bytes.clone());
+                }
+                ConfirmedBase::Absent | ConfirmedBase::Unheld => {
+                    self.confirmed_live.remove(&ck);
+                }
+            }
+            if let Some(existing_base) = self.bases.get_mut(&ck) {
+                existing_base.state = conf.clone();
+            }
+        }
+        let mut combined = CqrsBatchPlan::default();
+        for (col, key) in touched {
+            let sub = self.recompute_key_plan(col, &key);
+            combined.live_puts.extend(sub.live_puts);
+            combined.live_removes.extend(sub.live_removes);
+            combined.record_puts.extend(sub.record_puts);
+            combined.record_deletes.extend(sub.record_deletes);
+        }
+        combined
     }
 
     pub fn current_epoch(&self, collection: CollectionId) -> u32 {
@@ -560,25 +720,28 @@ impl MaterializedCqrsEngine {
         chunks
     }
 
-    /// Verifies the exact D2 CQRS invariant across EVERY key in memory!
+    /// Verifies the exact two-layer D2/LLP 5000.006 CQRS invariant across EVERY key in memory!
     pub fn assert_invariant(&self) {
-        let mut predicted_keys = BTreeSet::new();
+        let mut overlaid_keys = BTreeSet::new();
+        for w in &self.accepted_behind {
+            overlaid_keys.insert((w.collection, w.key.clone()));
+        }
         for p in &self.outbox {
             if p.mode == PredictionMode::Predicted {
-                predicted_keys.insert((p.collection, p.key.clone()));
+                overlaid_keys.insert((p.collection, p.key.clone()));
             }
         }
-        // 1. Base record set MUST equal predicted_keys exactly (zero leaked bases!).
+        // 1. Base record set MUST equal overlaid_keys (Layer 1 U Layer 2) exactly!
         let base_keys: BTreeSet<(CollectionId, String)> = self.bases.keys().cloned().collect();
-        assert_eq!(base_keys, predicted_keys, "base record set drifted from predicted keys");
+        assert_eq!(base_keys, overlaid_keys, "base record set drifted from overlaid keys");
 
-        // 2. Every live key matches confirmed (if unpredicted) or replay(base, predicted_ops).
+        // 2. Every live key matches confirmed (if unoverlaid) or replay(base, Layer 1 ++ Layer 2).
         let mut all_keys: BTreeSet<(CollectionId, String)> = BTreeSet::new();
         all_keys.extend(self.confirmed_live.keys().cloned());
         all_keys.extend(self.live_rows.keys().cloned());
-        all_keys.extend(predicted_keys.iter().cloned());
+        all_keys.extend(overlaid_keys.iter().cloned());
         for (col, key) in all_keys {
-            let expected = if predicted_keys.contains(&(col, key.clone())) {
+            let expected = if overlaid_keys.contains(&(col, key.clone())) {
                 self.replay_predicted(col, &key)
             } else {
                 self.confirmed_live.get(&(col, key.clone())).cloned()
@@ -597,6 +760,13 @@ impl MaterializedCqrsEngine {
             Some(ConfirmedBase::Present(bytes)) => Some(bytes.clone()),
             Some(ConfirmedBase::Absent) | Some(ConfirmedBase::Unheld) | None => None,
         };
+        // Layer 1: accepted decided writes for behind units (in decision/op order).
+        for w in &self.accepted_behind {
+            if w.collection == collection && w.key == key {
+                current = w.op.apply(current.as_deref());
+            }
+        }
+        // Layer 2: undecided predicted ops (in outbox order).
         for p in &self.outbox {
             if p.collection == collection && p.key == key && p.mode == PredictionMode::Predicted {
                 current = p.op.apply(current.as_deref());
@@ -608,12 +778,16 @@ impl MaterializedCqrsEngine {
     fn recompute_key_plan(&mut self, collection: CollectionId, key: &str) -> CqrsBatchPlan {
         let ck = (collection, key.to_owned());
         let mut plan = CqrsBatchPlan::default();
-        let has_predicted = self
+        let has_layer1 = self
+            .accepted_behind
+            .iter()
+            .any(|w| w.collection == collection && w.key == key);
+        let has_layer2 = self
             .outbox
             .iter()
             .any(|p| p.collection == collection && p.key == key && p.mode == PredictionMode::Predicted);
 
-        if !has_predicted {
+        if !has_layer1 && !has_layer2 {
             if self.bases.remove(&ck).is_some() {
                 plan.record_deletes.push(self.base_key_for(collection, key));
             }
@@ -766,6 +940,68 @@ mod tests {
         );
         let _ = eng.settle_key(1, "row1", None, Some(k1.op_id), None);
         assert_eq!(eng.live_row(1, "row1"), None);
+        eng.assert_invariant();
+    }
+
+    #[test]
+    fn per_unit_layer1_keeps_behind_message_visible_after_account_roots_settles() {
+        let mut eng = MaterializedCqrsEngine::new(1, 1, 4096);
+        let roots_col = 10u32;
+        let msgs_col = 11u32;
+
+        // Undecided chat send writes message key "m1" (marked pending = true).
+        let (send_act, _) = eng.admit_local(msgs_col, "m1", ReplayableOp::Put(b"hi".to_vec()), false);
+        assert!(eng.is_pending_marked(msgs_col, "m1"));
+
+        // Server accepts send at decision_pos = 50 touching BOTH AccountRoots ("roots") and behind segment ("seg:c1:0").
+        eng.promote_accepted_to_behind_units(
+            send_act.op_id,
+            50,
+            vec![
+                ("roots".into(), roots_col, "c1".into(), ReplayableOp::Put(b"latest=50".to_vec())),
+                ("seg:c1:0".into(), msgs_col, "m1".into(), ReplayableOp::Put(b"hi".to_vec())),
+            ],
+        );
+        // P6: accepted-but-behind is NOT marked pending, yet stays materialized live!
+        assert!(!eng.is_pending_marked(msgs_col, "m1"));
+        assert_eq!(eng.live_row(msgs_col, "m1"), Some(b"hi".as_slice()));
+        assert_eq!(eng.live_row(roots_col, "c1"), Some(b"latest=50".as_slice()));
+        eng.assert_invariant();
+
+        // Settling AccountRoots ("roots") to cut 50 MUST clear ONLY "roots", keeping "seg:c1:0" message "m1" alive!
+        let _ = eng.settle_unit(
+            "roots",
+            50,
+            &[(roots_col, "c1".into(), ConfirmedBase::Present(b"latest=50".to_vec()))],
+        );
+        assert!(eng.base_record(roots_col, "c1").is_none());
+        assert!(eng.base_record(msgs_col, "m1").is_some());
+        assert_eq!(eng.live_row(msgs_col, "m1"), Some(b"hi".as_slice()));
+        eng.assert_invariant();
+
+        // Now settling "seg:c1:0" to cut 50 cleans up the base record with zero double-replay!
+        let settle_seg = eng.settle_unit(
+            "seg:c1:0",
+            50,
+            &[(msgs_col, "m1".into(), ConfirmedBase::Present(b"hi".to_vec()))],
+        );
+        assert_eq!(settle_seg.record_deletes.len(), 1);
+        assert!(eng.base_record(msgs_col, "m1").is_none());
+        assert_eq!(eng.live_row(msgs_col, "m1"), Some(b"hi".as_slice()));
+        eng.assert_invariant();
+
+        // Read+write causal barrier: if an oversize action writing "k_w" is demoted, a later action
+        // READING "k_w" and writing a DIFFERENT key "k_other" MUST also queue NoLocalPrediction!
+        let (big, _) = eng.admit_local(msgs_col, "k_w", ReplayableOp::Put(vec![7u8; 5000]), false);
+        assert_eq!(big.mode, PredictionMode::NoLocalPrediction);
+        let (dep, _) = eng.admit_local_with_reads(
+            msgs_col,
+            "k_other",
+            ReplayableOp::Put(b"small".to_vec()),
+            &[(msgs_col, "k_w".into())],
+            false,
+        );
+        assert_eq!(dep.mode, PredictionMode::NoLocalPrediction);
         eng.assert_invariant();
     }
 }

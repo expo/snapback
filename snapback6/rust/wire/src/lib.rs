@@ -13,6 +13,7 @@ extern crate alloc;
 
 pub mod codec;
 pub mod row;
+pub mod tier3_wire;
 
 use alloc::string::String;
 use alloc::vec::Vec;

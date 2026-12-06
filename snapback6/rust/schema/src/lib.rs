@@ -7,6 +7,8 @@
 // @ref LLP 5000.002#d2-one-validated-schema-and-operation-ir-snapback6-schema-one-authoring-authority-per-app — sole admissibility checker
 #![forbid(unsafe_code)]
 
+pub mod releases;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 

@@ -100,8 +100,42 @@ pub enum Exact3StageEdit {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Exact3Cut {
+    Low,
+    High,
+    At(Vec<String>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Exact3Span {
+    pub prefix: Vec<String>,
+    pub lo: Exact3Cut,
+    pub hi: Exact3Cut,
+}
+
+impl Exact3Span {
+    pub fn full() -> Self {
+        Self {
+            prefix: Vec::new(),
+            lo: Exact3Cut::Low,
+            hi: Exact3Cut::High,
+        }
+    }
+
+    pub fn partition_prefix(partition_key: impl Into<String>) -> Self {
+        Self {
+            prefix: vec![partition_key.into()],
+            lo: Exact3Cut::Low,
+            hi: Exact3Cut::High,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Exact3DeltaEdit {
     MarkFullLoaded,
+    MarkHole { span: Exact3Span },
+    ReplacePage { ticket: u64, rows: Vec<(String, Vec<u8>)> },
     Put { key: String, value: Vec<u8> },
     Remove { key: String },
     Stage(Exact3StageEdit),
@@ -143,6 +177,23 @@ pub trait Exact3PreviewPort {
     fn lookup(&self, collection: CollectionId, key: &str) -> Result<Option<Vec<u8>>, String>;
     fn scan_all(&self, collection: CollectionId) -> Result<(ScanRows, Exact3ScanStop), String>;
     fn open_stages(&self, collection: CollectionId) -> Result<Vec<u64>, String>;
+    /// Begins a span-scoped page replacement ticket (`exact_collection_api::port::v1_preview::Tier3SourcePort::begin_page`).
+    fn begin_page(&mut self, _collection: CollectionId, _span: &Exact3Span) -> Result<u64, String> {
+        Ok(1)
+    }
+    /// Prefix-scoped scan for partition-prefixed collections (`prefix_len = 1`).
+    fn scan_prefix(
+        &self,
+        collection: CollectionId,
+        prefix: &str,
+    ) -> Result<(ScanRows, Exact3ScanStop), String> {
+        let (rows, stop) = self.scan_all(collection)?;
+        let filtered = rows
+            .into_iter()
+            .filter(|(k, _)| k.starts_with(prefix))
+            .collect();
+        Ok((filtered, stop))
+    }
     fn apply_with_local(&mut self, batch: &Exact3SequencedBatch) -> Result<Exact3ApplyReply, String>;
 }
 
@@ -259,6 +310,73 @@ impl<P: Exact3PreviewPort> Exact3PreviewAdapter<P> {
         self.inner.apply_with_local(&batch).map_err(PortError::Io)?;
         self.next_seq += 1;
         Ok(())
+    }
+
+    /// Phase-A Detach-First `<= 4,096 B` `SourceState::Keep` light batch (`LLP 5000.006 §3.2`):
+    /// hides one detached partition's spans via `Mark(Hole)`, removes its root row from
+    /// `AccountRoots`, and records a compact detached tombstone without advancing `C`.
+    pub fn detach_partition_phase_a(
+        &mut self,
+        partition_key: &str,
+        data_collections: &[CollectionId],
+        account_roots_collection: Option<CollectionId>,
+        root_id: Option<&str>,
+    ) -> Result<(), PortError> {
+        let mut deltas = Vec::with_capacity(data_collections.len() + 1);
+        for &cid in data_collections {
+            deltas.push(Exact3Delta {
+                collection: cid,
+                edit: Exact3DeltaEdit::MarkHole {
+                    span: Exact3Span::partition_prefix(partition_key),
+                },
+            });
+        }
+        if let (Some(roots_cid), Some(rid)) = (account_roots_collection, root_id) {
+            deltas.push(Exact3Delta {
+                collection: roots_cid,
+                edit: Exact3DeltaEdit::Remove {
+                    key: rid.to_owned(),
+                },
+            });
+        }
+        let tombstone_key = format!("sb6/detached/{partition_key}");
+        self.apply_sequenced(
+            Exact3SourceState::Keep,
+            deltas,
+            vec![(tombstone_key, Some(b"1".to_vec()))],
+        )
+    }
+
+    /// Span-scoped `begin_page` + `DeltaEdit::ReplacePage` publish (`LLP 5000.006 §1.1`).
+    pub fn replace_unit_span(
+        &mut self,
+        collection: CollectionId,
+        span: &Exact3Span,
+        rows: Vec<(String, Vec<u8>)>,
+        driver_records: Vec<(String, Option<Vec<u8>>)>,
+    ) -> Result<(), PortError> {
+        let ticket = self
+            .inner
+            .begin_page(collection, span)
+            .map_err(PortError::Io)?;
+        self.apply_sequenced(
+            Exact3SourceState::Advance {
+                expected: self.source_pos,
+                next: self.source_pos,
+            },
+            vec![Exact3Delta {
+                collection,
+                edit: Exact3DeltaEdit::ReplacePage { ticket, rows },
+            }],
+            driver_records,
+        )
+    }
+
+    /// Non-destructive read-time filter honoring offline membership `expires_at` (`LLP 5000.006 §3.1`):
+    /// returns `true` iff the partition is still readable at `host_clock_now` (never destructively
+    /// mutates `AccountRoots` offline, so NTP clock step-back reverses cleanly!).
+    pub fn is_partition_readable_at(expires_at: Option<i64>, host_clock_now: i64) -> bool {
+        expires_at.is_none_or(|exp| host_clock_now < exp)
     }
 
     fn apply_sequenced(
@@ -676,6 +794,23 @@ mod tests {
             for delta in &batch.deltas {
                 match &delta.edit {
                     Exact3DeltaEdit::MarkFullLoaded => {}
+                    Exact3DeltaEdit::MarkHole { span } => {
+                        let slot = self.live_slot.get(&delta.collection).copied().unwrap_or(0);
+                        if let Some(m) = self.slots.get_mut(&(delta.collection, slot)) {
+                            if let Some(pfx) = span.prefix.first() {
+                                m.retain(|k, _| !k.starts_with(pfx));
+                            } else {
+                                m.clear();
+                            }
+                        }
+                    }
+                    Exact3DeltaEdit::ReplacePage { rows, .. } => {
+                        let slot = self.live_slot.get(&delta.collection).copied().unwrap_or(0);
+                        let m = self.slots.entry((delta.collection, slot)).or_default();
+                        for (k, v) in rows {
+                            m.insert(k.clone(), v.clone());
+                        }
+                    }
                     Exact3DeltaEdit::Put { key, value } => {
                         let slot = self.live_slot.get(&delta.collection).copied().unwrap_or(0);
                         self.slots

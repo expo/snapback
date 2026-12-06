@@ -1,27 +1,33 @@
-//! Pure-Rust deterministic Tier-3 reference server (`LLP 5000` §8.2).
+//! Pure-Rust deterministic Tier-3 reference server (`LLP 5000` §8.2, `LLP 5000.006`,
+//! `LLP 5000.007 D1–D2`).
 //!
-//! Zero SQL, zero system clock, zero randomness: every reply is a pure function
-//! of the sequence of `(account_id, now_ms, request)` calls and explicit restores.
-//! `Tier3SqlServer` is held to this reference byte-for-byte through the exact same
-//! `Tier3SyncRequest` / `Tier3SyncReply` door!
+//! Zero SQL, zero system clock, zero randomness: every reply is a pure function of
+//! the sequence of `(account_id, now_ms, request)` calls and explicit restores.
+//! `Tier3SqlServer` is held to this reference byte-for-byte over canonical binary wire
+//! encoding (`snapback6_wire::tier3_wire::encode_tier3_reply`)!
 //!
 //! `#![forbid(unsafe_code)]`.
 
 // @ref LLP 5000#82-the-wire-is-a-function-and-the-server-equals-a-reference — pure-Rust reference server with zero SQL/clock/randomness
+// @ref LLP 5000.006#22-finite-stateless-keyset-transfers--append-only-sealed-segments — stateless (collection, row_key) keyset cursor with frozen finite catchup_end_pos
+// @ref LLP 5000.007#d1-unified-reference-first-tier-3-engine--canonical-binary-wire — unified Tier-3 reference with AccountRoots, maintained fields, RowOp, ConditionalBackfill, and attached_version
 use std::collections::{BTreeMap, BTreeSet};
 
+use snapback6_schema::releases::enforce_declared_bounds;
+use snapback6_wire::row::{FieldValue, Operation, Row};
 use snapback6_wire::{Chain, Installation, genesis_chain, next_chain, reason};
 
 use crate::types::{
-    DirectoryDelta, PartitionId, Role, RowDelta, SeededFault, StagedPage, Tier3Action,
-    Tier3Outcome, Tier3Refusal, Tier3Schema, Tier3SyncReply, Tier3SyncRequest, Tier3SyncResponse,
-    UnitDelta, UnitId,
+    DirectoryDelta, DurabilityModeFlag, PartitionId, Role, RowDelta, SeededFault, StagedPage,
+    Tier3Action, Tier3Outcome, Tier3Refusal, Tier3Schema, Tier3SyncReply, Tier3SyncRequest,
+    Tier3SyncResponse, TransferCursor, TransferPhase, UnitDelta, UnitId, attached_units_digest,
 };
 
 #[derive(Clone, Debug)]
 struct PartitionMeta {
     parent: Option<PartitionId>,
     deleted_at_pos: Option<u64>,
+    order_key: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -36,13 +42,16 @@ struct MembershipState {
 struct RowEntry {
     value: Vec<u8>,
     updated_pos: u64,
+    /// `None` = eager child row, `Some(seg)` = lazy segment row; `is_root = true` = `AccountRoots` row.
     segment_index: Option<u32>,
+    is_root: bool,
 }
 
 #[derive(Clone, Debug)]
 struct GoneEntry {
     gone_pos: u64,
     segment_index: Option<u32>,
+    is_root: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -51,8 +60,10 @@ struct InstallationState {
     frontier: u64,
     chain: Chain,
     verdicts: BTreeMap<u64, Tier3Outcome>,
-    /// Per-unit staged pagination cursor: `unit -> (target_cut, next_page_index)`.
-    staging_progress: BTreeMap<UnitId, (u64, u32)>,
+    attached_version: u64,
+    attached_set: BTreeSet<UnitId>,
+    prev_attached_version: Option<u64>,
+    prev_attached_set: BTreeSet<UnitId>,
 }
 
 #[derive(Clone, Debug)]
@@ -64,7 +75,8 @@ struct SnapshotPoint {
     rows: BTreeMap<(PartitionId, String, String), RowEntry>,
     gone: BTreeMap<(PartitionId, String, String), GoneEntry>,
     active_segments: BTreeMap<(PartitionId, String), u32>,
-    segment_counts: BTreeMap<(PartitionId, String, u32), usize>,
+    segment_stats: BTreeMap<(PartitionId, String, u32), (usize, usize)>,
+    installations: BTreeMap<Installation, InstallationState>,
 }
 
 #[derive(Clone, Debug)]
@@ -73,7 +85,7 @@ pub struct ReferenceTier3Server {
     incarnation: u64,
     position: u64,
     durable_position: u64,
-    sync_durable: bool,
+    durability_mode: DurabilityModeFlag,
     partitions: BTreeMap<PartitionId, PartitionMeta>,
     memberships: BTreeMap<(PartitionId, String), MembershipState>,
     dir_log: Vec<(u64, String, DirectoryDelta)>,
@@ -81,8 +93,8 @@ pub struct ReferenceTier3Server {
     gone: BTreeMap<(PartitionId, String, String), GoneEntry>,
     /// `(partition, lazy_collection) -> current active tail segment index`.
     active_segments: BTreeMap<(PartitionId, String), u32>,
-    /// `(partition, lazy_collection, seg_idx) -> number of rows ever allocated in segment`.
-    segment_counts: BTreeMap<(PartitionId, String, u32), usize>,
+    /// `(partition, lazy_collection, seg_idx) -> (row_count, total_bytes)`.
+    segment_stats: BTreeMap<(PartitionId, String, u32), (usize, usize)>,
     installations: BTreeMap<Installation, InstallationState>,
     history: BTreeMap<u64, SnapshotPoint>,
     pub seeded_fault: SeededFault,
@@ -90,19 +102,32 @@ pub struct ReferenceTier3Server {
 
 impl ReferenceTier3Server {
     pub fn new(schema: Tier3Schema, incarnation: u64, sync_durable: bool) -> Self {
+        let mode = if sync_durable {
+            DurabilityModeFlag::SyncArchive
+        } else {
+            DurabilityModeFlag::AsyncArchive
+        };
+        Self::with_durability_mode(schema, incarnation, mode)
+    }
+
+    pub fn with_durability_mode(
+        schema: Tier3Schema,
+        incarnation: u64,
+        durability_mode: DurabilityModeFlag,
+    ) -> Self {
         let mut s = Self {
             schema,
             incarnation,
             position: 0,
             durable_position: 0,
-            sync_durable,
+            durability_mode,
             partitions: BTreeMap::new(),
             memberships: BTreeMap::new(),
             dir_log: Vec::new(),
             rows: BTreeMap::new(),
             gone: BTreeMap::new(),
             active_segments: BTreeMap::new(),
-            segment_counts: BTreeMap::new(),
+            segment_stats: BTreeMap::new(),
             installations: BTreeMap::new(),
             history: BTreeMap::new(),
             seeded_fault: SeededFault::None,
@@ -112,6 +137,7 @@ impl ReferenceTier3Server {
             PartitionMeta {
                 parent: None,
                 deleted_at_pos: None,
+                order_key: 0,
             },
         );
         s.record_history();
@@ -127,26 +153,38 @@ impl ReferenceTier3Server {
     }
 
     pub fn durable_position(&self) -> u64 {
-        self.durable_position
+        if self.durability_mode == DurabilityModeFlag::Ephemeral {
+            0
+        } else {
+            self.durable_position
+        }
+    }
+
+    pub fn durability_mode(&self) -> DurabilityModeFlag {
+        self.durability_mode
+    }
+
+    /// Server-side durability gate (`LLP 5000.007 D2.3`): `C` in `Ephemeral`, `D` in archive modes.
+    pub fn effective_gate_pos(&self) -> u64 {
+        match self.durability_mode {
+            DurabilityModeFlag::Ephemeral => self.position,
+            DurabilityModeFlag::AsyncArchive | DurabilityModeFlag::SyncArchive => {
+                self.durable_position
+            }
+        }
     }
 
     pub fn advance_durable(&mut self, pos: u64) {
-        self.durable_position = self.durable_position.max(pos.min(self.position));
+        if self.durability_mode != DurabilityModeFlag::Ephemeral {
+            self.durable_position = self.durable_position.max(pos.min(self.position));
+        }
     }
 
-    pub fn register_installation(&mut self, account_id: &str, installation: Installation) -> u64 {
-        let acct_part = PartitionId::Account(account_id.to_owned());
-        self.partitions.entry(acct_part.clone()).or_insert(PartitionMeta {
-            parent: None,
-            deleted_at_pos: None,
-        });
-        self.memberships
-            .entry((acct_part, account_id.to_owned()))
-            .or_insert(MembershipState {
-                role: Role::Owner,
-                expires_at: None,
-                granted_pos: 0,
-            });
+    pub fn set_schema_release(&mut self, manifest: snapback6_schema::releases::ReleaseManifest) {
+        self.schema.release = Some(manifest);
+    }
+
+    pub fn register_installation(&mut self, account_id: &str, installation: Installation) {
         self.installations
             .entry(installation)
             .or_insert_with(|| InstallationState {
@@ -154,40 +192,12 @@ impl ReferenceTier3Server {
                 frontier: 0,
                 chain: genesis_chain(&installation, self.incarnation),
                 verdicts: BTreeMap::new(),
-                staging_progress: BTreeMap::new(),
+                attached_version: 0,
+                attached_set: BTreeSet::new(),
+                prev_attached_version: None,
+                prev_attached_set: BTreeSet::new(),
             });
-        self.incarnation
-    }
-
-    /// Restore server state back to `target_pos` (must be >= `durable_position` unless forced)
-    /// and mint `new_incarnation` (must differ from current incarnation unless `P13ReuseIncarnation` fault).
-    pub fn restore(&mut self, target_pos: u64, new_incarnation: u64) -> Result<(), String> {
-        let snap = self
-            .history
-            .get(&target_pos)
-            .cloned()
-            .ok_or_else(|| format!("unknown restore position {target_pos}"))?;
-        let inc = if self.seeded_fault == SeededFault::P13ReuseIncarnation {
-            self.incarnation
-        } else {
-            if new_incarnation == 0 || new_incarnation == self.incarnation {
-                return Err("restore requires strictly new non-zero incarnation".into());
-            }
-            new_incarnation
-        };
-        self.incarnation = inc;
-        self.position = snap.position;
-        self.durable_position = snap.position;
-        self.partitions = snap.partitions;
-        self.memberships = snap.memberships;
-        self.dir_log = snap.dir_log;
-        self.rows = snap.rows;
-        self.gone = snap.gone;
-        self.active_segments = snap.active_segments;
-        self.segment_counts = snap.segment_counts;
-        self.installations.clear();
-        self.history.retain(|&p, _| p <= target_pos);
-        Ok(())
+        self.record_history();
     }
 
     fn record_history(&mut self) {
@@ -201,42 +211,85 @@ impl ReferenceTier3Server {
                 rows: self.rows.clone(),
                 gone: self.gone.clone(),
                 active_segments: self.active_segments.clone(),
-                segment_counts: self.segment_counts.clone(),
+                segment_stats: self.segment_stats.clone(),
+                installations: self.installations.clone(),
             },
         );
     }
 
-    /// Check whether `account_id` can read `partition` at `now_ms`, honoring:
-    /// - `Everyone` readable by all
-    /// - `Account(a)` readable by `a`
-    /// - `Root` direct membership (unexpired) OR `through` parent inheritance (`LLP 5000` §2.3)
+    /// Restores the server to historical `target_pos` (`LLP 5000.006 §5.5`, `LLP 5000.007 D2.4`):
+    /// allocates a new `incarnation` while **preserving recoverable installation frontiers,
+    /// chains, and verdicts strictly through `target_pos`** for chain-equality reconciliation!
+    pub fn restore_to_position(&mut self, target_pos: u64, new_incarnation: u64) -> Result<(), String> {
+        let snap = self
+            .history
+            .get(&target_pos)
+            .cloned()
+            .ok_or_else(|| format!("no snapshot recorded at position {target_pos}"))?;
+        let next_inc = if self.seeded_fault == SeededFault::P13ReuseIncarnation {
+            self.incarnation
+        } else {
+            new_incarnation
+        };
+        self.incarnation = next_inc;
+        self.position = snap.position;
+        self.durable_position = if self.durability_mode == DurabilityModeFlag::Ephemeral {
+            0
+        } else {
+            snap.position
+        };
+        self.partitions = snap.partitions;
+        self.memberships = snap.memberships;
+        self.dir_log = snap.dir_log;
+        self.rows = snap.rows;
+        self.gone = snap.gone;
+        self.active_segments = snap.active_segments;
+        self.segment_stats = snap.segment_stats;
+        // Preserve recoverable decision identities (frontiers, chains, verdicts) up to target_pos;
+        // normalize fresh-incarnation genesis chain only for frontier-0 installations!
+        self.installations = snap.installations;
+        for (inst_id, st) in &mut self.installations {
+            if st.frontier == 0 {
+                st.chain = genesis_chain(inst_id, next_inc);
+            }
+            st.attached_version = 0;
+            st.attached_set.clear();
+            st.prev_attached_version = None;
+            st.prev_attached_set.clear();
+        }
+        self.history.retain(|&p, _| p <= target_pos);
+        Ok(())
+    }
+
     pub fn can_read(&self, account_id: &str, partition: &PartitionId, now_ms: i64) -> bool {
         match partition {
             PartitionId::Everyone => true,
             PartitionId::Account(owner) => owner == account_id,
             PartitionId::Root { .. } => {
-                let Some(meta) = self.partitions.get(partition) else {
-                    return false;
-                };
-                if meta.deleted_at_pos.is_some() {
-                    return false;
-                }
-                if let Some(m) = self.memberships.get(&(partition.clone(), account_id.to_owned()))
-                    && m.expires_at.is_none_or(|exp| now_ms < exp)
-                {
-                    return true;
-                }
-                if let Some(ref parent) = meta.parent {
-                    return self.can_read(account_id, parent, now_ms);
+                let mut cur = Some(partition);
+                while let Some(p) = cur {
+                    let Some(meta) = self.partitions.get(p) else {
+                        return false;
+                    };
+                    if meta.deleted_at_pos.is_some() {
+                        return false;
+                    }
+                    if let Some(m) = self.memberships.get(&(p.clone(), account_id.to_owned()))
+                        && m.expires_at.is_none_or(|exp| now_ms < exp)
+                    {
+                        return true;
+                    }
+                    cur = meta.parent.as_ref();
                 }
                 false
             }
         }
     }
 
-    fn is_owner(&self, account_id: &str, partition: &PartitionId, now_ms: i64) -> bool {
+    pub fn is_owner(&self, account_id: &str, partition: &PartitionId, now_ms: i64) -> bool {
         match partition {
             PartitionId::Account(owner) => owner == account_id,
+            PartitionId::Everyone => false,
             PartitionId::Root { .. } => {
                 let Some(meta) = self.partitions.get(partition) else {
                     return false;
@@ -244,59 +297,55 @@ impl ReferenceTier3Server {
                 if meta.deleted_at_pos.is_some() {
                     return false;
                 }
-                if let Some(m) = self.memberships.get(&(partition.clone(), account_id.to_owned()))
+                if let Some(m) = self
+                    .memberships
+                    .get(&(partition.clone(), account_id.to_owned()))
                     && m.role == Role::Owner
                     && m.expires_at.is_none_or(|exp| now_ms < exp)
                 {
                     return true;
                 }
-                if let Some(ref parent) = meta.parent {
+                if let Some(parent) = &meta.parent {
                     return self.is_owner(account_id, parent, now_ms);
                 }
                 false
             }
-            PartitionId::Everyone => false,
         }
     }
 
-    fn owner_count(&self, partition: &PartitionId, now_ms: i64) -> usize {
-        self.memberships
-            .iter()
-            .filter(|((p, _), m)| {
-                p == partition
-                    && m.role == Role::Owner
-                    && m.expires_at.is_none_or(|exp| now_ms < exp)
-            })
-            .count()
+    fn group_spec(&self, partition: &PartitionId) -> Option<&crate::types::Tier3GroupSpec> {
+        match partition {
+            PartitionId::Root { group, .. } => self.schema.groups.get(group),
+            PartitionId::Account(_) => self.schema.groups.get("account"),
+            PartitionId::Everyone => self.schema.groups.get("everyone"),
+        }
     }
 
-    fn lazy_config(&self, partition: &PartitionId, collection: &str) -> Option<(u32, usize)> {
-        let PartitionId::Root { group, .. } = partition else {
-            return None;
-        };
-        let g = self.schema.groups.get(group)?;
-        let cfg = g.lazy_collections.get(collection)?;
-        Some((cfg.hold_newest, cfg.segment_capacity.max(1)))
+    fn lazy_config(
+        &self,
+        partition: &PartitionId,
+        collection: &str,
+    ) -> Option<&crate::types::LazyCollectionConfig> {
+        self.group_spec(partition)
+            .and_then(|g| g.lazy_collections.get(collection))
     }
 
-    fn initial_units_for_partition(&self, partition: &PartitionId) -> Vec<UnitId> {
+    fn initial_units_for(&self, partition: &PartitionId) -> Vec<UnitId> {
         let mut units = vec![UnitId::PartitionEager(partition.clone())];
-        if let PartitionId::Root { group, .. } = partition
-            && let Some(g) = self.schema.groups.get(group)
-        {
-            for (coll, cfg) in &g.lazy_collections {
-                let active = self
+        if let Some(gs) = self.group_spec(partition) {
+            for (coll, cfg) in &gs.lazy_collections {
+                let tail = self
                     .active_segments
                     .get(&(partition.clone(), coll.clone()))
                     .copied()
                     .unwrap_or(0);
                 let hold = cfg.hold_newest.max(1);
-                let first = active.saturating_sub(hold - 1);
-                for idx in first..=active {
+                let start = tail.saturating_sub(hold - 1);
+                for seg in start..=tail {
                     units.push(UnitId::Segment {
                         partition: partition.clone(),
                         collection: coll.clone(),
-                        segment_index: idx,
+                        segment_index: seg,
                     });
                 }
             }
@@ -304,15 +353,36 @@ impl ReferenceTier3Server {
         units
     }
 
-    /// Return the exact server rows belonging to `unit` at the current position (for oracle P7 checks!).
-    pub fn snapshot_unit_rows(&self, unit: &UnitId) -> BTreeMap<(String, String), Vec<u8>> {
+    /// Snapshot all currently readable rows of one unit whose `updated_pos <= max_pos`
+    /// (sorted by `(collection, key)`). Used by `TransferPhase::Scan` so scans are strictly
+    /// finite under continuous writes (`LLP 5000.006 §2.2`).
+    pub fn snapshot_unit_rows_up_to(
+        &self,
+        account_id: &str,
+        unit: &UnitId,
+        max_pos: u64,
+        now_ms: i64,
+    ) -> BTreeMap<(String, String), Vec<u8>> {
         let mut out = BTreeMap::new();
         match unit {
-            UnitId::AccountRoots => {}
+            UnitId::AccountRoots => {
+                for ((p, c, k), entry) in &self.rows {
+                    if entry.is_root
+                        && entry.updated_pos <= max_pos
+                        && self.can_read(account_id, p, now_ms)
+                    {
+                        out.insert((c.clone(), k.clone()), entry.value.clone());
+                    }
+                }
+            }
             UnitId::PartitionEager(p) => {
-                for ((rp, coll, key), entry) in &self.rows {
-                    if rp == p && entry.segment_index.is_none() {
-                        out.insert((coll.clone(), key.clone()), entry.value.clone());
+                for ((rp, c, k), entry) in &self.rows {
+                    if rp == p
+                        && !entry.is_root
+                        && entry.segment_index.is_none()
+                        && entry.updated_pos <= max_pos
+                    {
+                        out.insert((c.clone(), k.clone()), entry.value.clone());
                     }
                 }
             }
@@ -321,12 +391,14 @@ impl ReferenceTier3Server {
                 collection,
                 segment_index,
             } => {
-                for ((rp, coll, key), entry) in &self.rows {
+                for ((rp, c, k), entry) in &self.rows {
                     if rp == partition
-                        && coll == collection
+                        && c == collection
+                        && !entry.is_root
                         && entry.segment_index == Some(*segment_index)
+                        && entry.updated_pos <= max_pos
                     {
-                        out.insert((coll.clone(), key.clone()), entry.value.clone());
+                        out.insert((c.clone(), k.clone()), entry.value.clone());
                     }
                 }
             }
@@ -334,150 +406,312 @@ impl ReferenceTier3Server {
         out
     }
 
-    /// Handle one sync request deterministically at explicit `(account_id, now_ms)`.
+    pub fn snapshot_unit_rows_for(
+        &self,
+        account_id: &str,
+        unit: &UnitId,
+        now_ms: i64,
+    ) -> BTreeMap<(String, String), Vec<u8>> {
+        self.snapshot_unit_rows_up_to(account_id, unit, u64::MAX, now_ms)
+    }
+
+    fn expand_through_descendants(&self, root: &PartitionId) -> Vec<PartitionId> {
+        let mut out = vec![root.clone()];
+        let mut idx = 0;
+        while idx < out.len() {
+            let cur = out[idx].clone();
+            for (p, meta) in &self.partitions {
+                if meta.parent.as_ref() == Some(&cur) && !out.contains(p) {
+                    out.push(p.clone());
+                }
+            }
+            idx += 1;
+        }
+        out
+    }
+
+    /// Back-compat snapshot helper for non-`AccountRoots` units.
+    pub fn snapshot_unit_rows(&self, unit: &UnitId) -> BTreeMap<(String, String), Vec<u8>> {
+        self.snapshot_unit_rows_for("", unit, 0)
+    }
+
+    /// Handle one Tier-3 sync request as a pure function of `(account_id, now_ms, req)`.
     pub fn handle_sync(
         &mut self,
         account_id: &str,
         now_ms: i64,
         req: &Tier3SyncRequest,
     ) -> Tier3SyncReply {
+        // 1. Check incarnation — carry preserved verdicts/frontier/chain for chain-equality restore!
         if req.incarnation != self.incarnation {
+            let (restored_frontier, restored_chain, preserved_verdicts) =
+                if let Some(inst) = self.installations.get(&req.installation) {
+                    if inst.account_id == account_id {
+                        let list: Vec<Tier3Outcome> = inst
+                            .verdicts
+                            .range(req.first_number..)
+                            .map(|(_, o)| o.clone())
+                            .collect();
+                        (inst.frontier, inst.chain, list)
+                    } else {
+                        (0, genesis_chain(&req.installation, self.incarnation), Vec::new())
+                    }
+                } else {
+                    (0, genesis_chain(&req.installation, self.incarnation), Vec::new())
+                };
             return Tier3SyncReply::Refused(Tier3Refusal::WrongIncarnation {
                 server_incarnation: self.incarnation,
+                restored_frontier,
+                restored_chain,
+                preserved_verdicts,
             });
-        }
-        let Some(inst) = self.installations.get(&req.installation).cloned() else {
-            return Tier3SyncReply::Refused(Tier3Refusal::Unauthorized);
-        };
-        if inst.account_id != account_id {
-            return Tier3SyncReply::Refused(Tier3Refusal::Unauthorized);
         }
         if req.base > self.position {
             return Tier3SyncReply::Refused(Tier3Refusal::WrongBase);
         }
 
-        // Detect copied store (P14): client sends a chain at `first_number - 1` or overlapping
-        // already-decided actions whose chain diverges from the server's chain!
-        let expected_prev_chain = if req.first_number <= 1 {
-            genesis_chain(&req.installation, self.incarnation)
-        } else if let Some(prev) = inst.verdicts.get(&(req.first_number - 1)) {
-            prev.chain
-        } else {
-            return Tier3SyncReply::Refused(Tier3Refusal::WrongBase);
-        };
-
-        // Check whether client's starting chain matches the server's chain at `first_number - 1`.
-        let mut cursor_chain = expected_prev_chain;
-        let mut diverged = false;
-        let mut matched_verdicts = Vec::new();
-        for (idx, sub) in req.actions.iter().enumerate() {
-            let num = req.first_number + idx as u64;
-            let op_bytes = sub.action.encode();
-            let cand_chain = next_chain(&cursor_chain, &sub.salt, &op_bytes);
-            if num <= inst.frontier
-                && let Some(existing) = inst.verdicts.get(&num)
-            {
-                if existing.chain == cand_chain {
-                    matched_verdicts.push(existing.clone());
-                    cursor_chain = cand_chain;
-                    continue;
-                }
-                diverged = true;
-                break;
-            }
-            cursor_chain = cand_chain;
-        }
-        if diverged || (req.actions.is_empty() && req.first_number == inst.frontier + 1 && req.chain != inst.chain) {
-            return Tier3SyncReply::Refused(Tier3Refusal::CopiedStore {
-                server_frontier: inst.frontier,
-                server_chain: inst.chain,
-                matched_verdicts,
+        // Check schema family if a release manifest is attached (`LLP 5000.007 D4` Tier 4).
+        if let Some(rel) = &self.schema.release
+            && req.schema_family != 0
+            && req.schema_family < rel.schema.family
+        {
+            return Tier3SyncReply::Refused(Tier3Refusal::FamilyRetired {
+                min_schema_family: rel.schema.family,
             });
         }
 
-        // Decide each submitted action in strict number order.
-        let mut frontier = inst.frontier;
-        let mut chain = inst.chain;
-        let mut verdicts = inst.verdicts;
-        let mut staging_progress = inst.staging_progress;
-        let mut outcomes = Vec::new();
+        // 2. Load or initialize installation state & verify account binding.
+        let inst_entry = self.installations.get(&req.installation).cloned();
+        let (
+            mut frontier,
+            mut chain,
+            mut verdicts,
+            mut attached_version,
+            mut attached_set,
+            mut prev_attached_version,
+            mut prev_attached_set,
+        ) = match inst_entry {
+            Some(st) => {
+                if st.account_id != account_id {
+                    return Tier3SyncReply::Refused(Tier3Refusal::Unauthorized);
+                }
+                (
+                    st.frontier,
+                    st.chain,
+                    st.verdicts,
+                    st.attached_version,
+                    st.attached_set,
+                    st.prev_attached_version,
+                    st.prev_attached_set,
+                )
+            }
+            None => (
+                0,
+                genesis_chain(&req.installation, self.incarnation),
+                BTreeMap::new(),
+                0,
+                BTreeSet::new(),
+                None,
+                BTreeSet::new(),
+            ),
+        };
 
+        // 3. Chain & copied-store check (`LLP 5000.000` P14).
+        let expected_chain_before = if req.first_number == 1 {
+            genesis_chain(&req.installation, self.incarnation)
+        } else if let Some(prev) = verdicts.get(&(req.first_number - 1)) {
+            prev.chain
+        } else {
+            return Tier3SyncReply::Refused(Tier3Refusal::CopiedStore {
+                server_frontier: frontier,
+                server_chain: chain,
+                matched_verdicts: Vec::new(),
+            });
+        };
+
+        if req.chain != expected_chain_before {
+            return Tier3SyncReply::Refused(Tier3Refusal::CopiedStore {
+                server_frontier: frontier,
+                server_chain: chain,
+                matched_verdicts: Vec::new(),
+            });
+        }
+
+        // Check if submitted actions overlap already-decided numbers with divergent chains (P14).
+        let mut probe_chain = req.chain;
+        let mut matched_verdicts = Vec::new();
         for (idx, sub) in req.actions.iter().enumerate() {
             let num = req.first_number + idx as u64;
+            let op_bytes = sub.action.encode_binary();
+            probe_chain = next_chain(&probe_chain, &sub.salt, &op_bytes);
             if num <= frontier {
-                if let Some(v) = verdicts.get(&num) {
-                    outcomes.push(v.clone());
+                match verdicts.get(&num) {
+                    Some(existing) if existing.chain == probe_chain => {
+                        matched_verdicts.push(existing.clone());
+                    }
+                    _ => {
+                        return Tier3SyncReply::Refused(Tier3Refusal::CopiedStore {
+                            server_frontier: frontier,
+                            server_chain: chain,
+                            matched_verdicts,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 4. Reconcile idempotent server-stored attached set (`LLP 5000.007 D1.2`).
+        if !req.attached_units.is_empty() {
+            let next_set: BTreeSet<UnitId> = req.attached_units.iter().cloned().collect();
+            if next_set != attached_set {
+                prev_attached_version = Some(attached_version);
+                prev_attached_set = attached_set;
+                attached_set = next_set;
+                attached_version += 1;
+            }
+        } else if req.attached_version != 0 {
+            let cur_vec: Vec<UnitId> = attached_set.iter().cloned().collect();
+            let cur_digest = attached_units_digest(&cur_vec);
+            if req.attached_version == attached_version && req.attached_digest == cur_digest {
+                // Exact match: reuse server's stored attached set (zero poll bloat!).
+            } else if prev_attached_version == Some(req.attached_version) {
+                let prev_vec: Vec<UnitId> = prev_attached_set.iter().cloned().collect();
+                if req.attached_digest == attached_units_digest(&prev_vec) {
+                    // Lost-reply idempotent retry: roll back to prev_attached_set and replay!
+                    attached_set = prev_attached_set.clone();
+                    attached_version = req.attached_version;
+                } else {
+                    return Tier3SyncReply::Refused(Tier3Refusal::AttachedResyncRequired {
+                        server_attached_version: attached_version,
+                    });
+                }
+            } else {
+                return Tier3SyncReply::Refused(Tier3Refusal::AttachedResyncRequired {
+                    server_attached_version: attached_version,
+                });
+            }
+        }
+
+        // 5. Decide submitted actions (prefix fitting `max_reply_bytes` per LLP 5000.006 §2.1!).
+        let budget = if req.max_reply_bytes == 0 {
+            usize::MAX
+        } else {
+            req.max_reply_bytes as usize
+        };
+        let mut used_bytes = 128usize; // response header reserve
+        let mut outcomes = Vec::new();
+        for (idx, sub) in req.actions.iter().enumerate() {
+            let num = req.first_number + idx as u64;
+            let op_bytes = sub.action.encode_binary();
+            if num <= frontier {
+                if let Some(existing) = verdicts.get(&num) {
+                    outcomes.push(existing.clone());
+                    used_bytes += 96;
                 }
                 continue;
             }
-            if num != frontier + 1 {
-                return Tier3SyncReply::Refused(Tier3Refusal::WrongBase);
+            if !outcomes.is_empty() && used_bytes + 128 > budget {
+                break;
             }
-            let op_bytes = sub.action.encode();
             let next_c = next_chain(&chain, &sub.salt, &op_bytes);
-            let next_pos = self.position + 1;
-            let (accepted, code) = self.apply_action(account_id, now_ms, next_pos, &sub.action);
-            self.position = next_pos;
-            if self.sync_durable {
-                self.durable_position = next_pos;
-            }
-            self.record_history();
+            let (accepted, code, written_units, server_stamps) =
+                self.decide_one(account_id, now_ms, &sub.action);
             frontier = num;
             chain = next_c;
             let outcome = Tier3Outcome {
                 number: num,
                 accepted,
                 reason: code,
-                position: next_pos,
+                position: self.position,
                 chain: next_c,
+                written_units,
+                server_stamps,
             };
             verdicts.insert(num, outcome.clone());
             outcomes.push(outcome);
+            used_bytes += 96;
         }
 
-        // Release any units explicitly requested.
-        for u in &req.want_release {
-            staging_progress.remove(u);
+        // 6. Collect directory deltas strictly after `req.base` for `account_id`.
+        let mut directory_deltas: Vec<DirectoryDelta> = self
+            .dir_log
+            .iter()
+            .filter(|(pos, acct, _)| *pos > req.base && acct == account_id)
+            .map(|(_, _, d)| d.clone())
+            .collect();
+        if self.seeded_fault == SeededFault::P12DelayDetach {
+            directory_deltas.retain(|d| d.attached);
         }
 
-        // Compute directory deltas since `req.base` for `account_id`.
-        let mut directory_deltas = Vec::new();
-        for (pos, acct, delta) in &self.dir_log {
-            if acct == account_id && *pos > req.base {
-                if self.seeded_fault == SeededFault::P12DelayDetach && !delta.attached {
-                    continue;
-                }
-                directory_deltas.push(delta.clone());
-            }
-        }
-
-        // Determine detached partitions among currently attached units (`P12`).
+        // 7. Compute detached partitions (including O(1) deleted roots & `through` revocations!).
         let mut detached_set = BTreeSet::new();
-        for u in &req.attached_units {
-            if let Some(p) = u.partition()
+        for unit in &attached_set {
+            if let Some(p) = unit.partition()
                 && !self.can_read(account_id, p, now_ms)
-                && self.seeded_fault != SeededFault::P12DelayDetach
             {
                 detached_set.insert(p.clone());
             }
         }
+        // Also detect newly deleted/revoked partitions visible in AccountRoots when attached.
+        if attached_set.contains(&UnitId::AccountRoots) {
+            for (p, meta) in &self.partitions {
+                if let PartitionId::Root { .. } = p
+                    && meta.deleted_at_pos.is_some_and(|dp| dp > req.base)
+                    && self
+                        .memberships
+                        .contains_key(&(p.clone(), account_id.to_owned()))
+                {
+                    detached_set.insert(p.clone());
+                }
+            }
+        }
+        if self.seeded_fault == SeededFault::P12DelayDetach {
+            detached_set.clear();
+        }
         let detached_partitions: Vec<PartitionId> = detached_set.iter().cloned().collect();
 
-        // Compute unit deltas for attached (and still-readable) units at `self.position` (single cut!).
-        let mut unit_deltas = Vec::new();
-        let mut attached_set: BTreeSet<UnitId> = req.attached_units.iter().cloned().collect();
+        // Update attached set for explicit releases & detaches cleanly.
+        let mut next_attached = attached_set.clone();
         for rel in &req.want_release {
-            attached_set.remove(rel);
+            next_attached.remove(rel);
         }
+        next_attached.retain(|u| u.partition().is_none_or(|p| !detached_set.contains(p)));
 
-        for unit in &attached_set {
+        // Build per-unit behind cut map (`LLP 5000.006 §2.1`).
+        let behind_map: BTreeMap<&UnitId, u64> =
+            req.behind_units.iter().map(|(u, c)| (u, *c)).collect();
+
+        // 8. Collect unit deltas (respecting `max_reply_bytes` & listing `deferred_units`!).
+        let mut unit_deltas = Vec::new();
+        let mut deferred_units = Vec::new();
+        let mut admitted_any_unit = false;
+
+        for unit in &next_attached {
             if let Some(p) = unit.partition()
                 && (detached_set.contains(p) || !self.can_read(account_id, p, now_ms))
             {
                 continue;
             }
-            let rows = self.collect_unit_delta(unit, req.base);
+            let unit_base = behind_map.get(unit).copied().unwrap_or(req.base);
+            let rows = self.collect_unit_delta(
+                account_id,
+                unit,
+                unit_base,
+                now_ms,
+                &directory_deltas,
+                &detached_set,
+            );
             if !rows.is_empty() {
+                let delta_bytes: usize = rows
+                    .iter()
+                    .map(|r| 32 + r.collection.len() + r.key.len() + r.value.as_ref().map_or(0, Vec::len))
+                    .sum();
+                if admitted_any_unit && used_bytes + delta_bytes > budget {
+                    deferred_units.push(unit.clone());
+                    continue;
+                }
+                used_bytes += delta_bytes;
+                admitted_any_unit = true;
                 let reported_cut = if self.seeded_fault == SeededFault::P7TwoCutsTear {
                     self.position.saturating_sub(1)
                 } else {
@@ -491,47 +725,63 @@ impl ReferenceTier3Server {
             }
         }
 
-        // Bounded staged pages for `want_attach` units (`P15`).
-        let page_limit = req.page_rows_limit.max(1);
-        let mut staged_pages = Vec::new();
+        // 9. Stateless client-owned `(collection, row_key)` keyset transfers with finite `catchup_end_pos`!
+        let page_limit = (req.page_rows_limit as usize).max(1);
+        let mut transfer_inputs: Vec<TransferCursor> = req.transfers.clone();
+        let in_flight: BTreeSet<UnitId> = transfer_inputs.iter().map(|t| t.unit.clone()).collect();
         for unit in &req.want_attach {
-            if let Some(p) = unit.partition()
+            if !in_flight.contains(unit) {
+                transfer_inputs.push(TransferCursor {
+                    unit: unit.clone(),
+                    start_pos: self.position,
+                    catchup_end_pos: None,
+                    last_collection: None,
+                    last_key: None,
+                    last_catchup_pos: self.position,
+                    phase: TransferPhase::Scan,
+                });
+            }
+        }
+
+        let mut staged_pages = Vec::new();
+        for cursor in transfer_inputs {
+            if let Some(p) = cursor.unit.partition()
                 && !self.can_read(account_id, p, now_ms)
             {
                 continue;
             }
-            let all_rows: Vec<(String, String, Vec<u8>)> = self
-                .snapshot_unit_rows(unit)
-                .into_iter()
-                .map(|((c, k), v)| (c, k, v))
-                .collect();
-            let total_pages = all_rows.len().div_ceil(page_limit).max(1) as u32;
-            let (target_cut, page_idx) = match staging_progress.get(unit).copied() {
-                Some((cut, idx)) if cut == self.position => (cut, idx),
-                _ => (self.position, 0),
-            };
-            let start = (page_idx as usize) * page_limit;
-            let end = (start + page_limit).min(all_rows.len());
-            let page_rows = if start < all_rows.len() {
-                all_rows[start..end].to_vec()
-            } else {
-                Vec::new()
-            };
-            let publish = page_idx + 1 >= total_pages;
-            if publish {
-                staging_progress.remove(unit);
-            } else {
-                staging_progress.insert(unit.clone(), (target_cut, page_idx + 1));
+            let page = self.serve_keyset_transfer_step(account_id, &cursor, page_limit, now_ms);
+            let page_bytes: usize = 64
+                + page
+                    .rows
+                    .iter()
+                    .map(|(c, k, v)| 24 + c.len() + k.len() + v.len())
+                    .sum::<usize>()
+                + page
+                    .tombstones
+                    .iter()
+                    .map(|(c, k)| 16 + c.len() + k.len())
+                    .sum::<usize>();
+            if admitted_any_unit && used_bytes + page_bytes > budget {
+                deferred_units.push(cursor.unit.clone());
+                continue;
             }
-            staged_pages.push(StagedPage {
-                unit: unit.clone(),
-                target_cut,
-                page_index: page_idx,
-                total_pages,
-                rows: page_rows,
-                publish,
-            });
+            used_bytes += page_bytes;
+            admitted_any_unit = true;
+            if page.publish {
+                next_attached.insert(cursor.unit.clone());
+            }
+            staged_pages.push(page);
         }
+
+        if next_attached != attached_set {
+            prev_attached_version = Some(attached_version);
+            prev_attached_set = attached_set;
+            attached_set = next_attached;
+            attached_version += 1;
+        }
+        let att_vec: Vec<UnitId> = attached_set.iter().cloned().collect();
+        let attached_digest = attached_units_digest(&att_vec);
 
         self.installations.insert(
             req.installation,
@@ -540,97 +790,308 @@ impl ReferenceTier3Server {
                 frontier,
                 chain,
                 verdicts,
-                staging_progress,
+                attached_version,
+                attached_set,
+                prev_attached_version,
+                prev_attached_set,
             },
         );
+        self.record_history();
 
         Tier3SyncReply::Ok(Tier3SyncResponse {
             incarnation: self.incarnation,
             installation: req.installation,
             base: req.base,
             position: self.position,
-            durable_position: self.durable_position,
+            durable_position: self.durable_position(),
+            durability_mode: self.durability_mode,
             frontier,
             chain,
+            attached_version,
+            attached_digest,
             outcomes,
             directory_deltas,
             detached_partitions,
             unit_deltas,
             staged_pages,
+            deferred_units,
         })
     }
 
-    fn collect_unit_delta(&self, unit: &UnitId, base: u64) -> Vec<RowDelta> {
-        let mut out = Vec::new();
-        match unit {
-            UnitId::AccountRoots => {}
-            UnitId::PartitionEager(p) => {
-                for ((rp, coll, key), entry) in &self.rows {
-                    if rp == p && entry.segment_index.is_none() && entry.updated_pos > base {
-                        out.push(RowDelta {
-                            collection: coll.clone(),
-                            key: key.clone(),
-                            value: Some(entry.value.clone()),
-                        });
+    fn serve_keyset_transfer_step(
+        &self,
+        account_id: &str,
+        cursor: &TransferCursor,
+        page_limit: usize,
+        now_ms: i64,
+    ) -> StagedPage {
+        match cursor.phase {
+            TransferPhase::Scan => {
+                let all_rows = self.snapshot_unit_rows_up_to(
+                    account_id,
+                    &cursor.unit,
+                    cursor.start_pos,
+                    now_ms,
+                );
+                let total_pages = all_rows.len().div_ceil(page_limit).max(1) as u32;
+                let remaining: Vec<(String, String, Vec<u8>)> = all_rows
+                    .into_iter()
+                    .filter(|((c, k), _)| match (&cursor.last_collection, &cursor.last_key) {
+                        (Some(lc), Some(lk)) => (c.as_str(), k.as_str()) > (lc.as_str(), lk.as_str()),
+                        _ => true,
+                    })
+                    .map(|((c, k), v)| (c, k, v))
+                    .collect();
+
+                // Fast path: whole unit fits in a single fresh scan page!
+                if cursor.last_key.is_none() && remaining.len() <= page_limit {
+                    return StagedPage {
+                        unit: cursor.unit.clone(),
+                        target_cut: self.position,
+                        page_index: 0,
+                        total_pages: 1,
+                        rows: remaining,
+                        tombstones: Vec::new(),
+                        next_cursor: None,
+                        restart_required: false,
+                        publish: true,
+                    };
+                }
+
+                let take_n = remaining.len().min(page_limit);
+                let has_more = remaining.len() > take_n;
+                let page_rows: Vec<(String, String, Vec<u8>)> =
+                    remaining.into_iter().take(take_n).collect();
+                let last_pair = page_rows.last().map(|(c, k, _)| (c.clone(), k.clone()));
+
+                if has_more {
+                    let next_cursor = TransferCursor {
+                        unit: cursor.unit.clone(),
+                        start_pos: cursor.start_pos,
+                        catchup_end_pos: None,
+                        last_collection: last_pair.as_ref().map(|(c, _)| c.clone()),
+                        last_key: last_pair.map(|(_, k)| k),
+                        last_catchup_pos: cursor.start_pos,
+                        phase: TransferPhase::Scan,
+                    };
+                    StagedPage {
+                        unit: cursor.unit.clone(),
+                        target_cut: cursor.start_pos,
+                        page_index: 0,
+                        total_pages,
+                        rows: page_rows,
+                        tombstones: Vec::new(),
+                        next_cursor: Some(next_cursor),
+                        restart_required: false,
+                        publish: false,
+                    }
+                } else if self.position == cursor.start_pos {
+                    // Zero commits occurred during scan -> publish immediately at start_pos!
+                    StagedPage {
+                        unit: cursor.unit.clone(),
+                        target_cut: cursor.start_pos,
+                        page_index: total_pages.saturating_sub(1),
+                        total_pages,
+                        rows: page_rows,
+                        tombstones: Vec::new(),
+                        next_cursor: None,
+                        restart_required: false,
+                        publish: true,
+                    }
+                } else {
+                    // Freeze finite `catchup_end_pos = self.position` so Catchup ALWAYS terminates!
+                    let next_cursor = TransferCursor {
+                        unit: cursor.unit.clone(),
+                        start_pos: cursor.start_pos,
+                        catchup_end_pos: Some(self.position),
+                        last_collection: None,
+                        last_key: None,
+                        last_catchup_pos: cursor.start_pos,
+                        phase: TransferPhase::Catchup,
+                    };
+                    StagedPage {
+                        unit: cursor.unit.clone(),
+                        target_cut: self.position,
+                        page_index: total_pages.saturating_sub(1),
+                        total_pages: total_pages + 1,
+                        rows: page_rows,
+                        tombstones: Vec::new(),
+                        next_cursor: Some(next_cursor),
+                        restart_required: false,
+                        publish: false,
                     }
                 }
-                if base > 0 {
-                    for ((rp, coll, key), g) in &self.gone {
-                        if rp == p && g.segment_index.is_none() && g.gone_pos > base {
-                            out.push(RowDelta {
-                                collection: coll.clone(),
-                                key: key.clone(),
-                                value: None,
-                            });
+            }
+            TransferPhase::Catchup => {
+                let end_pos = cursor.catchup_end_pos.unwrap_or(self.position);
+                // Reconstruct finite delta set strictly within `(start_pos, end_pos]` using
+                // the historical snapshot at `end_pos` (or current state if `end_pos == self.position`).
+                let snap = self.history.get(&end_pos);
+                let (rows_map, gone_map) = match snap {
+                    Some(s) => (&s.rows, &s.gone),
+                    None => (&self.rows, &self.gone),
+                };
+
+                let mut changes: Vec<(u64, String, String, Option<Vec<u8>>)> = Vec::new();
+                for ((p, c, k), entry) in rows_map {
+                    if entry.updated_pos > cursor.start_pos
+                        && entry.updated_pos <= end_pos
+                        && unit_owns_entry(&cursor.unit, p, c, entry.segment_index, entry.is_root)
+                        && (cursor.unit != UnitId::AccountRoots || self.can_read(account_id, p, now_ms))
+                    {
+                        changes.push((entry.updated_pos, c.clone(), k.clone(), Some(entry.value.clone())));
+                    }
+                }
+                for ((p, c, k), entry) in gone_map {
+                    if entry.gone_pos > cursor.start_pos
+                        && entry.gone_pos <= end_pos
+                        && unit_owns_entry(&cursor.unit, p, c, entry.segment_index, entry.is_root)
+                    {
+                        changes.push((entry.gone_pos, c.clone(), k.clone(), None));
+                    }
+                }
+                changes.sort_by(|a, b| (a.0, &a.1, &a.2).cmp(&(b.0, &b.1, &b.2)));
+
+                let filtered: Vec<_> = changes
+                    .into_iter()
+                    .filter(|(pos, c, k, _)| match (&cursor.last_collection, &cursor.last_key) {
+                        (Some(lc), Some(lk)) => {
+                            (*pos, c.as_str(), k.as_str())
+                                > (cursor.last_catchup_pos, lc.as_str(), lk.as_str())
+                        }
+                        _ => *pos > cursor.last_catchup_pos,
+                    })
+                    .collect();
+
+                let take_n = filtered.len().min(page_limit);
+                let has_more = filtered.len() > take_n;
+                let mut page_rows = Vec::new();
+                let mut tombstones = Vec::new();
+                let mut last_triple = None;
+                for (pos, c, k, val) in filtered.into_iter().take(take_n) {
+                    last_triple = Some((pos, c.clone(), k.clone()));
+                    match val {
+                        Some(v) => page_rows.push((c, k, v)),
+                        None => tombstones.push((c, k)),
+                    }
+                }
+                let next_cursor = if has_more {
+                    let (lp, lc, lk) = last_triple.unwrap();
+                    Some(TransferCursor {
+                        unit: cursor.unit.clone(),
+                        start_pos: cursor.start_pos,
+                        catchup_end_pos: Some(end_pos),
+                        last_collection: Some(lc),
+                        last_key: Some(lk),
+                        last_catchup_pos: lp,
+                        phase: TransferPhase::Catchup,
+                    })
+                } else {
+                    None
+                };
+                StagedPage {
+                    unit: cursor.unit.clone(),
+                    target_cut: end_pos,
+                    page_index: 0,
+                    total_pages: 1,
+                    rows: page_rows,
+                    tombstones,
+                    next_cursor,
+                    restart_required: false,
+                    publish: !has_more,
+                }
+            }
+        }
+    }
+
+    fn collect_unit_delta(
+        &self,
+        account_id: &str,
+        unit: &UnitId,
+        base: u64,
+        now_ms: i64,
+        directory_deltas: &[DirectoryDelta],
+        detached_set: &BTreeSet<PartitionId>,
+    ) -> Vec<RowDelta> {
+        let mut by_key: BTreeMap<(String, String), Option<Vec<u8>>> = BTreeMap::new();
+        for ((p, c, k), entry) in &self.rows {
+            if entry.updated_pos > base
+                && unit_owns_entry(unit, p, c, entry.segment_index, entry.is_root)
+                && (unit != &UnitId::AccountRoots || self.can_read(account_id, p, now_ms))
+            {
+                by_key.insert((c.clone(), k.clone()), Some(entry.value.clone()));
+            }
+        }
+        for ((p, c, k), entry) in &self.gone {
+            if entry.gone_pos > base
+                && unit_owns_entry(unit, p, c, entry.segment_index, entry.is_root)
+            {
+                by_key.entry((c.clone(), k.clone())).or_insert(None);
+            }
+        }
+        // For AccountRoots, emit removals for partitions this viewer lost access to
+        // (via deletion, revoke, leave, or `through` ancestor revocation) with zero §8.4 leakage!
+        if unit == &UnitId::AccountRoots {
+            for (p, meta) in &self.partitions {
+                if let PartitionId::Root { group, root_id } = p
+                    && meta.deleted_at_pos.is_some_and(|dp| dp > base)
+                    && self
+                        .memberships
+                        .contains_key(&(p.clone(), account_id.to_owned()))
+                {
+                    by_key.insert((group.clone(), root_id.clone()), None);
+                }
+            }
+            for dd in directory_deltas {
+                if !dd.attached {
+                    for desc in self.expand_through_descendants(&dd.partition) {
+                        if let PartitionId::Root { group, root_id } = desc
+                            && !self.can_read(account_id, &PartitionId::Root {
+                                group: group.clone(),
+                                root_id: root_id.clone(),
+                            }, now_ms)
+                        {
+                            by_key.insert((group, root_id), None);
                         }
                     }
                 }
             }
-            UnitId::Segment {
-                partition,
-                collection,
-                segment_index,
-            } => {
-                for ((rp, coll, key), entry) in &self.rows {
-                    if rp == partition
-                        && coll == collection
-                        && entry.segment_index == Some(*segment_index)
-                        && entry.updated_pos > base
+            for p in detached_set {
+                for desc in self.expand_through_descendants(p) {
+                    if let PartitionId::Root { group, root_id } = desc
+                        && !self.can_read(account_id, &PartitionId::Root {
+                            group: group.clone(),
+                            root_id: root_id.clone(),
+                        }, now_ms)
                     {
-                        out.push(RowDelta {
-                            collection: coll.clone(),
-                            key: key.clone(),
-                            value: Some(entry.value.clone()),
-                        });
-                    }
-                }
-                if base > 0 {
-                    for ((rp, coll, key), g) in &self.gone {
-                        if rp == partition
-                            && coll == collection
-                            && g.segment_index == Some(*segment_index)
-                            && g.gone_pos > base
-                        {
-                            out.push(RowDelta {
-                                collection: coll.clone(),
-                                key: key.clone(),
-                                value: None,
-                            });
-                        }
+                        by_key.insert((group, root_id), None);
                     }
                 }
             }
         }
-        out
+        by_key
+            .into_iter()
+            .map(|((collection, key), value)| RowDelta {
+                collection,
+                key,
+                value,
+            })
+            .collect()
     }
 
-    fn apply_action(
+    fn bump_position(&mut self) {
+        self.position += 1;
+        if self.durability_mode == DurabilityModeFlag::SyncArchive {
+            self.durable_position = self.position;
+        }
+    }
+
+    fn decide_one(
         &mut self,
         actor: &str,
         now_ms: i64,
-        pos: u64,
         action: &Tier3Action,
-    ) -> (bool, u8) {
+    ) -> (bool, u8, Vec<UnitId>, Vec<(u32, i64)>) {
         match action {
             Tier3Action::CreateRoot {
                 group,
@@ -638,67 +1099,76 @@ impl ReferenceTier3Server {
                 parent_partition,
                 root_value,
             } => {
-                let Some(gspec) = self.schema.groups.get(group).cloned() else {
-                    return (false, reason::MALFORMED);
+                let Some(gs) = self.schema.groups.get(group).cloned() else {
+                    self.bump_position();
+                    return (false, reason::MALFORMED, Vec::new(), Vec::new());
                 };
-                if !gspec.by_root {
-                    return (false, reason::MALFORMED);
+                if !gs.by_root {
+                    self.bump_position();
+                    return (false, reason::FORBIDDEN, Vec::new(), Vec::new());
                 }
-                if let Some(ref want_parent) = gspec.through_parent {
-                    let Some(parent_p) = parent_partition else {
-                        return (false, reason::MALFORMED);
-                    };
-                    let PartitionId::Root { group: pg, .. } = parent_p else {
-                        return (false, reason::MALFORMED);
-                    };
-                    if pg != want_parent || !self.can_read(actor, parent_p, now_ms) {
-                        return (false, reason::FORBIDDEN);
+                if let Some(parent_group) = &gs.through_parent {
+                    match parent_partition {
+                        Some(PartitionId::Root { group: pg, .. })
+                            if pg == parent_group
+                                && self.can_read(actor, parent_partition.as_ref().unwrap(), now_ms) => {}
+                        _ => {
+                            self.bump_position();
+                            return (false, reason::FORBIDDEN, Vec::new(), Vec::new());
+                        }
                     }
                 }
-                let part = PartitionId::Root {
+                let p = PartitionId::Root {
                     group: group.clone(),
                     root_id: root_id.clone(),
                 };
-                if self.partitions.contains_key(&part) {
-                    return (false, reason::EXISTS);
+                if self.partitions.contains_key(&p) {
+                    self.bump_position();
+                    return (false, reason::EXISTS, Vec::new(), Vec::new());
                 }
+                self.bump_position();
+                let pos = self.position;
                 self.partitions.insert(
-                    part.clone(),
+                    p.clone(),
                     PartitionMeta {
                         parent: parent_partition.clone(),
                         deleted_at_pos: None,
+                        order_key: pos as i64,
                     },
                 );
                 self.memberships.insert(
-                    (part.clone(), actor.to_owned()),
+                    (p.clone(), actor.to_owned()),
                     MembershipState {
                         role: Role::Owner,
                         expires_at: None,
                         granted_pos: pos,
                     },
                 );
+                // Store root row disjointly under `AccountRoots` (`is_root = true`)!
                 self.rows.insert(
-                    (part.clone(), group.clone(), root_id.clone()),
+                    (p.clone(), group.clone(), root_id.clone()),
                     RowEntry {
                         value: root_value.clone(),
                         updated_pos: pos,
                         segment_index: None,
+                        is_root: true,
                     },
                 );
-                let init_units = self.initial_units_for_partition(&part);
+                let initial_units = self.initial_units_for(&p);
                 self.dir_log.push((
                     pos,
                     actor.to_owned(),
                     DirectoryDelta {
                         dir_pos: pos,
-                        partition: part,
+                        partition: p,
                         attached: true,
                         role: Some(Role::Owner),
                         expires_at: None,
-                        initial_units: init_units,
+                        order_key: pos as i64,
+                        initial_units,
                     },
                 ));
-                (true, 0)
+                (true, 0, vec![UnitId::AccountRoots], Vec::new())
             }
             Tier3Action::GrantMember {
                 partition,
@@ -707,8 +1177,11 @@ impl ReferenceTier3Server {
                 expires_at,
             } => {
                 if !self.is_owner(actor, partition, now_ms) {
-                    return (false, reason::FORBIDDEN);
+                    self.bump_position();
+                    return (false, reason::FORBIDDEN, Vec::new(), Vec::new());
                 }
+                self.bump_position();
+                let pos = self.position;
                 self.memberships.insert(
                     (partition.clone(), target_account.clone()),
                     MembershipState {
@@ -717,7 +1190,11 @@ impl ReferenceTier3Server {
                         granted_pos: pos,
                     },
                 );
-                let init_units = self.initial_units_for_partition(partition);
+                let order_key = self
+                    .partitions
+                    .get(partition)
+                    .map_or(pos as i64, |m| m.order_key);
+                let initial_units = self.initial_units_for(partition);
                 self.dir_log.push((
                     pos,
                     target_account.clone(),
@@ -727,28 +1204,26 @@ impl ReferenceTier3Server {
                         attached: true,
                         role: Some(*role),
                         expires_at: *expires_at,
-                        initial_units: init_units,
+                        order_key,
+                        initial_units,
                     },
                 ));
-                (true, 0)
+                (true, 0, vec![UnitId::AccountRoots], Vec::new())
             }
             Tier3Action::RevokeMember {
                 partition,
                 target_account,
             } => {
                 if !self.is_owner(actor, partition, now_ms) {
-                    return (false, reason::FORBIDDEN);
+                    self.bump_position();
+                    return (false, reason::FORBIDDEN, Vec::new(), Vec::new());
                 }
-                let Some(existing) = self
-                    .memberships
-                    .get(&(partition.clone(), target_account.clone()))
-                else {
-                    return (false, reason::MISSING);
-                };
-                // Last-owner guard (`LLP 5000` §2.3)!
-                if existing.role == Role::Owner && self.owner_count(partition, now_ms) <= 1 {
-                    return (false, reason::FORBIDDEN);
+                if target_account == actor && self.owner_count(partition, now_ms) <= 1 {
+                    self.bump_position();
+                    return (false, reason::FORBIDDEN, Vec::new(), Vec::new());
                 }
+                self.bump_position();
+                let pos = self.position;
                 self.memberships
                     .remove(&(partition.clone(), target_account.clone()));
                 self.dir_log.push((
@@ -760,19 +1235,25 @@ impl ReferenceTier3Server {
                         attached: false,
                         role: None,
                         expires_at: None,
+                        order_key: 0,
                         initial_units: Vec::new(),
                     },
                 ));
-                (true, 0)
+                (true, 0, Vec::new(), Vec::new())
             }
             Tier3Action::LeavePartition { partition } => {
-                let Some(existing) = self.memberships.get(&(partition.clone(), actor.to_owned())) else {
-                    return (false, reason::MISSING);
+                let key = (partition.clone(), actor.to_owned());
+                let Some(m) = self.memberships.get(&key).cloned() else {
+                    self.bump_position();
+                    return (false, reason::MISSING, Vec::new(), Vec::new());
                 };
-                if existing.role == Role::Owner && self.owner_count(partition, now_ms) <= 1 {
-                    return (false, reason::FORBIDDEN);
+                if m.role == Role::Owner && self.owner_count(partition, now_ms) <= 1 {
+                    self.bump_position();
+                    return (false, reason::FORBIDDEN, Vec::new(), Vec::new());
                 }
-                self.memberships.remove(&(partition.clone(), actor.to_owned()));
+                self.bump_position();
+                let pos = self.position;
+                self.memberships.remove(&key);
                 self.dir_log.push((
                     pos,
                     actor.to_owned(),
@@ -782,41 +1263,24 @@ impl ReferenceTier3Server {
                         attached: false,
                         role: None,
                         expires_at: None,
+                        order_key: 0,
                         initial_units: Vec::new(),
                     },
                 ));
-                (true, 0)
+                (true, 0, Vec::new(), Vec::new())
             }
             Tier3Action::DeleteRoot { partition } => {
-                // O(1) root deletion (`LLP 5000` §2.3): tombstone partition metadata and emit detach.
                 if !self.is_owner(actor, partition, now_ms) {
-                    return (false, reason::FORBIDDEN);
+                    self.bump_position();
+                    return (false, reason::FORBIDDEN, Vec::new(), Vec::new());
                 }
+                self.bump_position();
+                let pos = self.position;
+                // O(1) tombstone only — ZERO per-member `dir_log` loop!
                 if let Some(meta) = self.partitions.get_mut(partition) {
                     meta.deleted_at_pos = Some(pos);
                 }
-                let members: Vec<String> = self
-                    .memberships
-                    .keys()
-                    .filter(|(p, _)| p == partition)
-                    .map(|(_, a)| a.clone())
-                    .collect();
-                for acct in members {
-                    self.memberships.remove(&(partition.clone(), acct.clone()));
-                    self.dir_log.push((
-                        pos,
-                        acct,
-                        DirectoryDelta {
-                            dir_pos: pos,
-                            partition: partition.clone(),
-                            attached: false,
-                            role: None,
-                            expires_at: None,
-                            initial_units: Vec::new(),
-                        },
-                    ));
-                }
-                (true, 0)
+                (true, 0, vec![UnitId::AccountRoots], Vec::new())
             }
             Tier3Action::RowWrite {
                 partition,
@@ -825,70 +1289,305 @@ impl ReferenceTier3Server {
                 value,
             } => {
                 if !self.can_read(actor, partition, now_ms) {
-                    return (false, reason::FORBIDDEN);
+                    self.bump_position();
+                    return (false, reason::FORBIDDEN, Vec::new(), Vec::new());
                 }
-                let seg_idx = if let Some((_, cap)) = self.lazy_config(partition, collection) {
-                    if let Some(existing) =
-                        self.rows.get(&(partition.clone(), collection.clone(), key.clone()))
-                    {
+                self.bump_position();
+                let pos = self.position;
+                let (written_units, stamps) =
+                    self.apply_raw_row_write(partition, collection, key, value.clone(), pos);
+                (true, 0, written_units, stamps)
+            }
+            Tier3Action::RowOp {
+                partition,
+                op_bytes,
+            } => {
+                if !self.can_read(actor, partition, now_ms) {
+                    self.bump_position();
+                    return (false, reason::FORBIDDEN, Vec::new(), Vec::new());
+                }
+                let Ok(op) = Operation::decode(op_bytes) else {
+                    self.bump_position();
+                    return (false, reason::MALFORMED, Vec::new(), Vec::new());
+                };
+                if let Some(rel) = &self.schema.release {
+                    if let Err(code) = rel.schema.admit_operation(&op, false) {
+                        self.bump_position();
+                        return (false, code, Vec::new(), Vec::new());
+                    }
+                    if let Err(code) = enforce_declared_bounds(rel, &op) {
+                        self.bump_position();
+                        return (false, code, Vec::new(), Vec::new());
+                    }
+                }
+                let collection = op.collection().to_owned();
+                let key = op.key().to_owned();
+                let rkey = (partition.clone(), collection.clone(), key.clone());
+                let existing = self
+                    .rows
+                    .get(&rkey)
+                    .and_then(|e| Row::decode(&e.value).ok());
+                let next_val = match op {
+                    Operation::Add { row, .. } => {
+                        if existing.is_some() {
+                            self.bump_position();
+                            return (false, reason::EXISTS, Vec::new(), Vec::new());
+                        }
+                        Some(row.encode())
+                    }
+                    Operation::Put { row, .. } => Some(row.encode()),
+                    Operation::PutIfAbsent { row, .. } => match existing {
+                        Some(cur) => Some(cur.encode()),
+                        None => Some(row.encode()),
+                    },
+                    Operation::Set { fields, .. } => {
+                        let Some(mut cur) = existing else {
+                            self.bump_position();
+                            return (false, reason::MISSING, Vec::new(), Vec::new());
+                        };
+                        for (num, val) in fields {
+                            cur.fields.insert(num, val);
+                        }
+                        Some(cur.encode())
+                    }
+                    Operation::Join { joins, .. } => {
+                        let mut cur = existing.unwrap_or_default();
+                        for (num, kind, incoming) in joins {
+                            let merged = match cur.fields.get(&num) {
+                                Some(prev) => kind.apply(Some(prev), &incoming).unwrap_or(incoming),
+                                None => incoming,
+                            };
+                            cur.fields.insert(num, merged);
+                        }
+                        Some(cur.encode())
+                    }
+                    Operation::Remove { .. } => None,
+                };
+                self.bump_position();
+                let pos = self.position;
+                let (written_units, stamps) =
+                    self.apply_raw_row_write(partition, &collection, &key, next_val, pos);
+                (true, 0, written_units, stamps)
+            }
+            Tier3Action::ConditionalBackfill {
+                partition,
+                collection,
+                key,
+                field_number,
+                monotonic_i64,
+            } => {
+                // Conditional monotonic update (`LLP 5000.007 D4` Tier 3): never moves a
+                // maintained field backwards even if a newer live message already committed!
+                let rkey = (partition.clone(), collection.clone(), key.clone());
+                let Some(existing) = self.rows.get(&rkey).cloned() else {
+                    self.bump_position();
+                    return (false, reason::MISSING, Vec::new(), Vec::new());
+                };
+                let mut row = Row::decode(&existing.value).unwrap_or_default();
+                let cur_val = match row.fields.get(field_number) {
+                    Some(FieldValue::Int(v)) => Some(*v),
+                    _ => None,
+                };
+                let new_val = cur_val.map_or(*monotonic_i64, |c| c.max(*monotonic_i64));
+                self.bump_position();
+                let pos = self.position;
+                row.fields.insert(*field_number, FieldValue::Int(new_val));
+                let encoded = row.encode();
+                if let Some(entry) = self.rows.get_mut(&rkey) {
+                    entry.value = encoded;
+                    entry.updated_pos = pos;
+                }
+                if let Some(meta) = self.partitions.get_mut(partition) {
+                    meta.order_key = meta.order_key.max(new_val);
+                }
+                let unit = if existing.is_root {
+                    UnitId::AccountRoots
+                } else {
+                    match existing.segment_index {
+                        Some(seg) => UnitId::Segment {
+                            partition: partition.clone(),
+                            collection: collection.clone(),
+                            segment_index: seg,
+                        },
+                        None => UnitId::PartitionEager(partition.clone()),
+                    }
+                };
+                (
+                    true,
+                    0,
+                    vec![unit],
+                    vec![(*field_number, new_val)],
+                )
+            }
+        }
+    }
+
+    fn apply_raw_row_write(
+        &mut self,
+        partition: &PartitionId,
+        collection: &str,
+        key: &str,
+        value: Option<Vec<u8>>,
+        pos: u64,
+    ) -> (Vec<UnitId>, Vec<(u32, i64)>) {
+        let rkey = (partition.clone(), collection.to_owned(), key.to_owned());
+        let is_root = matches!(
+            partition,
+            PartitionId::Root { group, root_id } if group == collection && root_id == key
+        );
+        let lazy_cfg = self.lazy_config(partition, collection).cloned();
+        let mut written_units = Vec::new();
+        let mut server_stamps = Vec::new();
+
+        match value {
+            Some(bytes) => {
+                let row_len = bytes.len() + key.len() + collection.len() + 32;
+                let seg_idx = if is_root {
+                    None
+                } else if let Some(cfg) = lazy_cfg {
+                    if let Some(existing) = self.rows.get(&rkey) {
                         existing.segment_index
                     } else {
-                        let cur_seg = *self
-                            .active_segments
-                            .entry((partition.clone(), collection.clone()))
-                            .or_insert(0);
-                        let cur_count = *self
-                            .segment_counts
-                            .entry((partition.clone(), collection.clone(), cur_seg))
-                            .or_insert(0);
-                        let chosen = if cur_count >= cap {
-                            let next_seg = cur_seg + 1;
-                            self.active_segments
-                                .insert((partition.clone(), collection.clone()), next_seg);
-                            next_seg
-                        } else {
-                            cur_seg
-                        };
-                        *self
-                            .segment_counts
-                            .entry((partition.clone(), collection.clone(), chosen))
-                            .or_insert(0) += 1;
-                        Some(chosen)
+                        let tail_key = (partition.clone(), collection.to_owned());
+                        let mut seg = self.active_segments.get(&tail_key).copied().unwrap_or(0);
+                        let (count, cur_bytes) = self
+                            .segment_stats
+                            .get(&(partition.clone(), collection.to_owned(), seg))
+                            .copied()
+                            .unwrap_or((0, 0));
+                        // Append-only segment roll-over: seals old `seg` without moving ANY row!
+                        if count >= cfg.segment_capacity.max(1)
+                            || (count > 0 && cur_bytes + row_len > cfg.max_unit_bytes.max(128))
+                        {
+                            seg += 1;
+                            self.active_segments.insert(tail_key, seg);
+                        }
+                        let st = self
+                            .segment_stats
+                            .entry((partition.clone(), collection.to_owned(), seg))
+                            .or_insert((0, 0));
+                        st.0 += 1;
+                        st.1 += row_len;
+                        Some(seg)
                     }
                 } else {
                     None
                 };
-
-                match value {
-                    Some(bytes) => {
-                        self.gone
-                            .remove(&(partition.clone(), collection.clone(), key.clone()));
-                        self.rows.insert(
-                            (partition.clone(), collection.clone(), key.clone()),
-                            RowEntry {
-                                value: bytes.clone(),
-                                updated_pos: pos,
-                                segment_index: seg_idx,
-                            },
-                        );
+                self.gone.remove(&rkey);
+                self.rows.insert(
+                    rkey,
+                    RowEntry {
+                        value: bytes.clone(),
+                        updated_pos: pos,
+                        segment_index: seg_idx,
+                        is_root,
+                    },
+                );
+                let unit = if is_root {
+                    UnitId::AccountRoots
+                } else if let Some(s) = seg_idx {
+                    UnitId::Segment {
+                        partition: partition.clone(),
+                        collection: collection.to_owned(),
+                        segment_index: s,
                     }
-                    None => {
-                        let old_seg = self
-                            .rows
-                            .remove(&(partition.clone(), collection.clone(), key.clone()))
-                            .and_then(|e| e.segment_index)
-                            .or(seg_idx);
-                        self.gone.insert(
-                            (partition.clone(), collection.clone(), key.clone()),
-                            GoneEntry {
-                                gone_pos: pos,
-                                segment_index: old_seg,
-                            },
-                        );
+                } else {
+                    UnitId::PartitionEager(partition.clone())
+                };
+                written_units.push(unit);
+
+                // Update server-maintained root fields (`latest = max(...)`) inside same decision!
+                if let PartitionId::Root { group, root_id } = partition
+                    && let Some(gs) = self.schema.groups.get(group).cloned()
+                {
+                    for mf in &gs.maintained_root_fields {
+                        if mf.source_collection == collection
+                            && let Ok(src_row) = Row::decode(&bytes)
+                            && let Some(FieldValue::Int(val)) =
+                                src_row.fields.get(&mf.source_field_number)
+                        {
+                            let root_rkey = (partition.clone(), group.clone(), root_id.clone());
+                            if let Some(root_entry) = self.rows.get_mut(&root_rkey) {
+                                let mut rrow =
+                                    Row::decode(&root_entry.value).unwrap_or_default();
+                                let cur = match rrow.fields.get(&mf.root_field_number) {
+                                    Some(FieldValue::Int(v)) => *v,
+                                    _ => i64::MIN,
+                                };
+                                let next_v = cur.max(*val);
+                                rrow.fields
+                                    .insert(mf.root_field_number, FieldValue::Int(next_v));
+                                root_entry.value = rrow.encode();
+                                root_entry.updated_pos = pos;
+                                if let Some(meta) = self.partitions.get_mut(partition) {
+                                    meta.order_key = meta.order_key.max(next_v);
+                                }
+                                if !written_units.contains(&UnitId::AccountRoots) {
+                                    written_units.push(UnitId::AccountRoots);
+                                }
+                                server_stamps.push((mf.root_field_number, next_v));
+                            }
+                        }
                     }
                 }
-                (true, 0)
+            }
+            None => {
+                let prev = self.rows.remove(&rkey);
+                let (seg, was_root) = match prev {
+                    Some(e) => (e.segment_index, e.is_root),
+                    None => (None, is_root),
+                };
+                self.gone.insert(
+                    rkey,
+                    GoneEntry {
+                        gone_pos: pos,
+                        segment_index: seg,
+                        is_root: was_root,
+                    },
+                );
+                let unit = if was_root {
+                    UnitId::AccountRoots
+                } else if let Some(s) = seg {
+                    UnitId::Segment {
+                        partition: partition.clone(),
+                        collection: collection.to_owned(),
+                        segment_index: s,
+                    }
+                } else {
+                    UnitId::PartitionEager(partition.clone())
+                };
+                written_units.push(unit);
             }
         }
+        (written_units, server_stamps)
+    }
+
+    fn owner_count(&self, partition: &PartitionId, now_ms: i64) -> usize {
+        self.memberships
+            .iter()
+            .filter(|((p, _), m)| {
+                p == partition
+                    && m.role == Role::Owner
+                    && m.expires_at.is_none_or(|exp| now_ms < exp)
+            })
+            .count()
+    }
+}
+
+fn unit_owns_entry(
+    unit: &UnitId,
+    partition: &PartitionId,
+    collection: &str,
+    segment_index: Option<u32>,
+    is_root: bool,
+) -> bool {
+    match unit {
+        UnitId::AccountRoots => is_root,
+        UnitId::PartitionEager(p) => p == partition && !is_root && segment_index.is_none(),
+        UnitId::Segment {
+            partition: sp,
+            collection: sc,
+            segment_index: sidx,
+        } => sp == partition && sc == collection && !is_root && segment_index == Some(*sidx),
     }
 }

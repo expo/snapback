@@ -1,95 +1,57 @@
-//! Core Tier-3 multi-partition types, units, membership ops, and canonical wire
-//! serialization (`LLP 5000` §2–§3, `LLP 5000.000`).
+//! Core Tier-3 multi-partition types, units, schema topology, immutable stamp snapshots,
+//! and canonical `#![no_std]` binary wire re-exports (`LLP 5000` §2–§3, `LLP 5000.000`,
+//! `LLP 5000.006`, `LLP 5000.007 D1`).
 //!
 //! `#![forbid(unsafe_code)]`.
 
-use std::collections::BTreeMap;
+// @ref LLP 5000.007#d1-unified-reference-first-tier-3-engine--canonical-binary-wire — re-exports canonical binary Tier-3 wire types
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
-use snapback6_wire::{Chain, Installation, Salt, Verdict};
+pub use snapback6_wire::tier3_wire::{
+    DirectoryDelta, DurabilityModeFlag, PartitionId, Role, RowDelta, StagedPage, Tier3Action,
+    Tier3Outcome, Tier3Refusal, Tier3SubmittedAction, Tier3SyncReply, Tier3SyncRequest,
+    Tier3SyncResponse, TransferCursor, TransferPhase, UnitDelta, UnitId, attached_units_digest,
+    decode_tier3_reply, decode_tier3_request, encode_tier3_reply, encode_tier3_request,
+};
 
-/// Partition identity (`LLP 5000` §2.2–§2.3).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum PartitionId {
-    Everyone,
-    Account(String),
-    Root { group: String, root_id: String },
+/// Default server-enforced serialized byte ceiling per unit (`LLP 5000.006 §2.1`).
+pub const DEFAULT_MAX_UNIT_BYTES: usize = 256 * 1024;
+/// Default whole-reply byte budget (`LLP 5000.006 §2.1`).
+pub const DEFAULT_MAX_REPLY_BYTES: u32 = 1_048_576;
+
+/// Canonical binary encoding extension for byte-for-byte Reference vs. SQLite parity
+/// (`LLP 5000 §8.2`) and disclosure non-interference (`LLP 5000 §8.4`).
+pub trait CanonicalTier3Wire {
+    fn encode_canonical(&self) -> Vec<u8>;
 }
 
-impl PartitionId {
-    pub fn canonical_key(&self) -> String {
-        match self {
-            Self::Everyone => "everyone".into(),
-            Self::Account(a) => format!("acct:{a}"),
-            Self::Root { group, root_id } => format!("root:{group}:{root_id}"),
-        }
+impl CanonicalTier3Wire for Tier3SyncReply {
+    fn encode_canonical(&self) -> Vec<u8> {
+        encode_tier3_reply(self)
     }
-
-    pub fn parse_canonical(s: &str) -> Result<Self, String> {
-        if s == "everyone" {
-            return Ok(Self::Everyone);
-        }
-        if let Some(a) = s.strip_prefix("acct:") {
-            return Ok(Self::Account(a.to_owned()));
-        }
-        if let Some(rest) = s.strip_prefix("root:")
-            && let Some((g, r)) = rest.split_once(':')
-        {
-            return Ok(Self::Root {
-                group: g.to_owned(),
-                root_id: r.to_owned(),
-            });
-        }
-        Err(format!("invalid canonical partition key `{s}`"))
-    }
-}
-
-/// Unit held whole or not at all by a device (`LLP 5000.000` §1).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum UnitId {
-    AccountRoots,
-    PartitionEager(PartitionId),
-    Segment {
-        partition: PartitionId,
-        collection: String,
-        segment_index: u32,
-    },
-}
-
-impl UnitId {
-    pub fn canonical_key(&self) -> String {
-        match self {
-            Self::AccountRoots => "roots".into(),
-            Self::PartitionEager(p) => format!("eager:{}", p.canonical_key()),
-            Self::Segment {
-                partition,
-                collection,
-                segment_index,
-            } => format!("seg:{}:{collection}:{segment_index}", partition.canonical_key()),
-        }
-    }
-
-    pub fn partition(&self) -> Option<&PartitionId> {
-        match self {
-            Self::AccountRoots => None,
-            Self::PartitionEager(p) => Some(p),
-            Self::Segment { partition, .. } => Some(partition),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum Role {
-    Owner,
-    Member,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LazyCollectionConfig {
     /// Number of newest segments attached automatically when the partition attaches.
     pub hold_newest: u32,
-    /// Maximum rows per segment before the server splits into a new active tail segment.
+    /// Maximum rows per segment before sealing and opening a new append-only tail segment.
     pub segment_capacity: usize,
+    /// Server-enforced serialized byte cap per segment (`LLP 5000.006 §2.1`).
+    #[serde(default = "default_max_unit_bytes")]
+    pub max_unit_bytes: usize,
+}
+
+fn default_max_unit_bytes() -> usize {
+    DEFAULT_MAX_UNIT_BYTES
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaintainedRootField {
+    pub root_field_number: u32,
+    pub source_collection: String,
+    pub source_field_number: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,176 +61,136 @@ pub struct Tier3GroupSpec {
     /// Optional parent group name for `through` membership inheritance (`LLP 5000` §2.3).
     pub through_parent: Option<String>,
     pub lazy_collections: BTreeMap<String, LazyCollectionConfig>,
+    /// Optional server-maintained monotonic `MAX` field on the group's root row (e.g. `latest`).
+    #[serde(default)]
+    pub maintained_root_fields: Vec<MaintainedRootField>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tier3Schema {
     pub groups: BTreeMap<String, Tier3GroupSpec>,
+    /// Optional validated `snapback6-schema` release manifest for convergent ops & field bounds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<snapback6_schema::releases::ReleaseManifest>,
 }
 
-/// One numbered Tier-3 action submitted by an installation.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Tier3Action {
-    RowWrite {
-        partition: PartitionId,
-        collection: String,
-        key: String,
-        value: Option<Vec<u8>>,
-    },
-    CreateRoot {
-        group: String,
-        root_id: String,
-        parent_partition: Option<PartitionId>,
-        root_value: Vec<u8>,
-    },
-    GrantMember {
-        partition: PartitionId,
-        target_account: String,
-        role: Role,
-        expires_at: Option<i64>,
-    },
-    RevokeMember {
-        partition: PartitionId,
-        target_account: String,
-    },
-    LeavePartition {
-        partition: PartitionId,
-    },
-    DeleteRoot {
-        partition: PartitionId,
-    },
-}
-
-impl Tier3Action {
-    pub fn encode(&self) -> Vec<u8> {
-        serde_json::to_vec(self).expect("Tier3Action serializes deterministically")
-    }
-
-    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
-        serde_json::from_slice(bytes).map_err(|e| e.to_string())
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Tier3SubmittedAction {
-    pub salt: Salt,
-    pub action: Tier3Action,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DirectoryDelta {
-    pub dir_pos: u64,
-    pub partition: PartitionId,
-    pub attached: bool,
-    pub role: Option<Role>,
-    pub expires_at: Option<i64>,
-    /// Newest segment indices to auto-attach for lazy collections in this partition.
-    pub initial_units: Vec<UnitId>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RowDelta {
-    pub collection: String,
-    pub key: String,
-    pub value: Option<Vec<u8>>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UnitDelta {
-    pub unit: UnitId,
-    pub cut: u64,
-    pub rows: Vec<RowDelta>,
-}
-
-/// One bounded staged page for attaching or replacing a unit (`LLP 5000.000` P3, P15).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StagedPage {
-    pub unit: UnitId,
-    pub target_cut: u64,
-    pub page_index: u32,
-    pub total_pages: u32,
-    pub rows: Vec<(String, String, Vec<u8>)>,
-    pub publish: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Tier3Outcome {
-    pub number: u64,
-    pub accepted: bool,
-    pub reason: u8,
+/// Immutable position-tagged stamp & membership snapshot published atomically by the
+/// SQLite writer actor after every commit (`LLP 5000.007 D3.1–D3.2`).
+///
+/// Consumed off the writer thread by:
+/// - `SQLITE_OPEN_READ_ONLY` WAL sync-reply readers (zero P7 tear!),
+/// - the off-writer `through`-aware `<= 4 KiB` hint broker, and
+/// - stateless ephemeral `/v1/presence` authorization checks.
+#[derive(Clone, Debug, Default)]
+pub struct StampsSnapshot {
+    pub incarnation: u64,
     pub position: u64,
-    pub chain: Chain,
+    pub durable_position: u64,
+    pub durability_mode: DurabilityModeFlag,
+    pub unit_stamp: HashMap<UnitId, u64>,
+    pub account_dir_stamp: HashMap<String, u64>,
+    pub partition_auth_stamp: HashMap<PartitionId, u64>,
+    pub root_stamp: HashMap<PartitionId, u64>,
+    pub partitions: HashMap<PartitionId, SnapshotPartitionMeta>,
+    pub through_children: HashMap<PartitionId, BTreeSet<PartitionId>>,
+    pub memberships_by_account: HashMap<String, HashMap<PartitionId, SnapshotMembership>>,
+    pub members_by_partition: HashMap<PartitionId, BTreeMap<String, SnapshotMembership>>,
+    pub active_segments: HashMap<(PartitionId, String), u32>,
 }
 
-impl Tier3Outcome {
-    pub fn verdict(&self) -> Verdict {
-        if self.accepted {
-            Verdict::Accepted {
-                position: self.position,
-            }
-        } else {
-            Verdict::Refused {
-                reason: self.reason,
-                position: self.position,
+#[derive(Clone, Debug)]
+pub struct SnapshotPartitionMeta {
+    pub parent: Option<PartitionId>,
+    pub deleted_at_pos: Option<u64>,
+    pub order_key: i64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SnapshotMembership {
+    pub role: Role,
+    pub expires_at: Option<i64>,
+}
+
+impl StampsSnapshot {
+    /// Checks whether `account_id` can read `partition` at `now_ms`, resolving `through`
+    /// parent inheritance in O(depth) with zero SQLite queries.
+    pub fn can_read(&self, account_id: &str, partition: &PartitionId, now_ms: i64) -> bool {
+        match partition {
+            PartitionId::Everyone => true,
+            PartitionId::Account(owner) => owner == account_id,
+            PartitionId::Root { .. } => {
+                let mut cur = Some(partition);
+                while let Some(p) = cur {
+                    let Some(meta) = self.partitions.get(p) else {
+                        return false;
+                    };
+                    if meta.deleted_at_pos.is_some() {
+                        return false;
+                    }
+                    if let Some(m) = self
+                        .memberships_by_account
+                        .get(account_id)
+                        .and_then(|map| map.get(p))
+                        && m.expires_at.is_none_or(|exp| now_ms < exp)
+                    {
+                        return true;
+                    }
+                    cur = meta.parent.as_ref();
+                }
+                false
             }
         }
     }
-}
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Tier3SyncRequest {
-    pub incarnation: u64,
-    pub installation: Installation,
-    pub base: u64,
-    pub first_number: u64,
-    pub chain: Chain,
-    pub attached_units: Vec<UnitId>,
-    pub want_attach: Vec<UnitId>,
-    pub want_release: Vec<UnitId>,
-    /// Bounded rows per staged page (scaled down to 1 in small-history conformance search).
-    pub page_rows_limit: usize,
-    pub actions: Vec<Tier3SubmittedAction>,
-}
+    /// Returns all accounts currently authorized to read `partition` (walking `through` ancestors)
+    /// for off-writer hint wakeup routing (`LLP 5000.007 D3.2`).
+    pub fn readers_for_partition(&self, partition: &PartitionId, now_ms: i64) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        match partition {
+            PartitionId::Everyone => {}
+            PartitionId::Account(a) => {
+                out.insert(a.clone());
+            }
+            PartitionId::Root { .. } => {
+                let mut cur = Some(partition);
+                while let Some(p) = cur {
+                    let Some(meta) = self.partitions.get(p) else {
+                        break;
+                    };
+                    if meta.deleted_at_pos.is_some() {
+                        return BTreeSet::new();
+                    }
+                    if let Some(members) = self.members_by_partition.get(p) {
+                        for (acct, m) in members {
+                            if m.expires_at.is_none_or(|exp| now_ms < exp) {
+                                out.insert(acct.clone());
+                            }
+                        }
+                    }
+                    cur = meta.parent.as_ref();
+                }
+            }
+        }
+        out
+    }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Tier3Refusal {
-    WrongIncarnation { server_incarnation: u64 },
-    WrongBase,
-    CopiedStore {
-        server_frontier: u64,
-        server_chain: Chain,
-        matched_verdicts: Vec<Tier3Outcome>,
-    },
-    Unauthorized,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Tier3SyncResponse {
-    pub incarnation: u64,
-    pub installation: Installation,
-    pub base: u64,
-    pub position: u64,
-    pub durable_position: u64,
-    pub frontier: u64,
-    pub chain: Chain,
-    pub outcomes: Vec<Tier3Outcome>,
-    pub directory_deltas: Vec<DirectoryDelta>,
-    pub detached_partitions: Vec<PartitionId>,
-    pub unit_deltas: Vec<UnitDelta>,
-    pub staged_pages: Vec<StagedPage>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Tier3SyncReply {
-    Ok(Tier3SyncResponse),
-    Refused(Tier3Refusal),
-}
-
-impl Tier3SyncReply {
-    /// Canonical deterministic byte encoding used for byte-for-byte Reference vs SQLite
-    /// equivalence (`LLP 5000` §8.2) and disclosure non-interference (`LLP 5000` §8.4).
-    pub fn encode_canonical(&self) -> Vec<u8> {
-        serde_json::to_vec(self).expect("Tier3SyncReply serializes deterministically")
+    /// Returns the effective partition & all `through` descendants touched when `partition`
+    /// changes membership/deletion.
+    pub fn expand_through_descendants(&self, partition: &PartitionId) -> Vec<PartitionId> {
+        let mut out = vec![partition.clone()];
+        let mut idx = 0;
+        while idx < out.len() {
+            let p = out[idx].clone();
+            if let Some(children) = self.through_children.get(&p) {
+                for ch in children {
+                    if !out.contains(ch) {
+                        out.push(ch.clone());
+                    }
+                }
+            }
+            idx += 1;
+        }
+        out
     }
 }
 

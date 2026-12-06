@@ -1,0 +1,1897 @@
+//! Sans-I/O Tier-3 multi-partition sync driver (`Tier3SyncDriver<P: Port>`)
+//! implementing `LLP 5000.006` (The Device Half):
+//!
+//! - Per-unit cuts (`Held` / `Behind` / `NotAttached`) + disjoint `AccountRoots`,
+//! - Per-unit dual-pin decided-record retention (`D` durability pin + per-unit cut pin),
+//! - Distinct `DurabilityBackpressure` (suppressed in honest `Ephemeral` mode) vs.
+//!   `UnitCatchupBackpressure`, plus `act()`-only kept-refusal cap,
+//! - Stateless client-owned `(collection, row_key)` `TransferCursor`s with atomic staging
+//!   and invisible-until-publish semantics (`P15`),
+//! - Server-stored `attached_version` + `attached_digest` zero-bloat polls with automatic
+//!   `AttachedResyncRequired` recovery (`LLP 5000.007 D1.2`),
+//! - Non-destructive read-time `expires_at` enforcement (`LLP 5000.006 §3.2`),
+//! - Chain-equality `WrongIncarnation` restore reconciliation with durable
+//!   `sb6/changed_verdicts/` records (`LLP 5000.006 §5.5`), and
+//! - `FAMILY_RETIRED` conversion of undecided ops into kept refusals (`LLP 5000.006 §5.3`).
+//!
+//! Zero SQLite, zero `tokio`, `#![forbid(unsafe_code)]`.
+
+// @ref LLP 5000.006#1-exact3-storecollection-layout--real-portv1_preview-binding — sans-I/O multi-partition driver over narrow Port trait
+// @ref LLP 5000.006#4-per-unit-layer-1-cqrs-overlay-p6-behind-unit-evaluation--dual-pin-retention — dual-pin retention + honest Ephemeral mode
+// @ref LLP 5000.006#5-settled-resolutions-of-llp-5000000-7 — chain-equality restore reconciliation + durable changed_verdicts
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+use snapback6_wire::tier3_wire::{
+    DurabilityModeFlag, PartitionId, Role, StagedPage, Tier3Action, Tier3Outcome, Tier3Refusal,
+    Tier3SubmittedAction, Tier3SyncReply, Tier3SyncRequest, TransferCursor, UnitId,
+    attached_units_digest,
+};
+use snapback6_wire::{Chain, Digest32, Installation, Salt, genesis_chain, next_chain, reason};
+
+use crate::TerminalState;
+use crate::port::{Batch, Port, PortError, Snapshot};
+
+type RowWrite = (String, String, Option<Vec<u8>>);
+
+const REC_T3_HEAD: &str = "sb6/t3/head";
+const REC_T3_UNIT_CUT_PREFIX: &str = "sb6/t3/unit_cut/";
+const REC_T3_READERSHIP_PREFIX: &str = "sb6/t3/readership/";
+const REC_T3_TRANSFER_PREFIX: &str = "sb6/t3/transfer/";
+const REC_T3_STAGED_PREFIX: &str = "sb6/t3/staged/";
+const REC_T3_UNDECIDED_PREFIX: &str = "sb6/t3/undecided/";
+const REC_T3_DECIDED_PREFIX: &str = "sb6/t3/decided/";
+const REC_T3_CHAIN_PREFIX: &str = "sb6/t3/chain/";
+const REC_T3_REFUSAL_PREFIX: &str = "sb6/t3/refusal/";
+const REC_T3_CHANGED_VERDICT_PREFIX: &str = "sb6/changed_verdicts/";
+const REC_T3_WANT_ATTACH: &str = "sb6/t3/want_attach";
+const REC_T3_WANT_RELEASE: &str = "sb6/t3/want_release";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnitCoverage {
+    Held,
+    Behind,
+    NotAttached,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tier3UnitView {
+    pub coverage: UnitCoverage,
+    pub cut: Option<u64>,
+    pub rows: BTreeMap<(String, String), Vec<u8>>,
+    pub pending_keys: BTreeSet<(String, String)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tier3DriverLimits {
+    pub max_pending: usize,
+    pub max_decided_durability: usize,
+    pub max_cut_lag: usize,
+    pub max_kept_refusals: usize,
+    pub max_reply_bytes: u32,
+    pub page_rows_limit: u32,
+}
+
+impl Default for Tier3DriverLimits {
+    fn default() -> Self {
+        Self {
+            max_pending: 512,
+            max_decided_durability: 1024,
+            max_cut_lag: 256,
+            max_kept_refusals: 128,
+            max_reply_bytes: 1_048_576,
+            page_rows_limit: 64,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tier3DriverHead {
+    pub incarnation: u64,
+    pub installation: Installation,
+    pub account_id: String,
+    pub schema_family: u32,
+    pub schema_revision: u32,
+    pub cut: u64,
+    pub durable_position: u64,
+    pub durability_mode: DurabilityModeFlag,
+    pub frontier: u64,
+    pub last_saved: u64,
+    pub frontier_chain: Chain,
+    pub last_chain: Chain,
+    pub attached_version: u64,
+    pub attached_digest: Digest32,
+    pub need_resync_attached: bool,
+    pub terminal: Option<TerminalState>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadershipMeta {
+    pub partition: PartitionId,
+    pub role: Option<Role>,
+    pub expires_at: Option<i64>,
+    pub order_key: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tier3PendingRecord {
+    pub number: u64,
+    pub salt: Salt,
+    pub action: Tier3Action,
+    pub chain: Chain,
+    /// Set when replaying a previously decided post-`D` action after server restore so a
+    /// flipped verdict emits a durable `sb6/changed_verdicts/` report (`LLP 5000.006 §5.5`).
+    pub prior_told_accepted: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tier3DecidedRecord {
+    pub number: u64,
+    pub salt: Salt,
+    pub action: Tier3Action,
+    pub outcome: Tier3Outcome,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tier3KeptRefusal {
+    pub number: u64,
+    pub reason: u8,
+    pub action: Tier3Action,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tier3ChangedVerdict {
+    pub number: u64,
+    pub prior_accepted: bool,
+    pub new_accepted: bool,
+    pub action: Tier3Action,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct StagedUnitBuffer {
+    unit: UnitId,
+    target_cut: u64,
+    rows: Vec<(String, String, Vec<u8>)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Tier3DriverError {
+    Port(PortError),
+    BacklogFull,
+    DurabilityBackpressure,
+    UnitCatchupBackpressure,
+    KeptRefusalsCapExceeded,
+    Terminal(TerminalState),
+    NeedsFreshInstallation(&'static str),
+    InvalidReply(&'static str),
+}
+
+impl From<PortError> for Tier3DriverError {
+    fn from(e: PortError) -> Self {
+        Self::Port(e)
+    }
+}
+
+impl std::fmt::Display for Tier3DriverError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for Tier3DriverError {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Tier3InstallOutcome {
+    Applied {
+        cut: u64,
+        durable_position: u64,
+        published_units: Vec<UnitId>,
+        detached_partitions: Vec<PartitionId>,
+        deferred_units: Vec<UnitId>,
+        changed_verdicts: usize,
+    },
+    ResyncAttachedRequired,
+    ServerRestored {
+        new_incarnation: u64,
+        preserved_frontier: u64,
+        requeued_post_d: usize,
+    },
+    CopiedStoreForked {
+        new_installation: Installation,
+        requeued_actions: usize,
+    },
+    ServerBackpressure,
+    Terminal(TerminalState),
+}
+
+/// Sans-I/O Tier-3 multi-partition sync driver over any narrow [`Port`].
+pub struct Tier3SyncDriver<P: Port> {
+    port: P,
+    limits: Tier3DriverLimits,
+    head: Tier3DriverHead,
+}
+
+impl<P: Port> Tier3SyncDriver<P> {
+    pub fn open_or_init(
+        mut port: P,
+        limits: Tier3DriverLimits,
+        incarnation: u64,
+        installation: Installation,
+        account_id: impl Into<String>,
+        schema_family: u32,
+        schema_revision: u32,
+    ) -> Result<Self, Tier3DriverError> {
+        let existing = port.snapshot()?.get_driver_record(REC_T3_HEAD)?;
+        let head = match existing {
+            Some(bytes) => {
+                serde_json::from_slice(&bytes).map_err(|e| PortError::Corrupt(e.to_string()))?
+            }
+            None => {
+                let acct = account_id.into();
+                let genesis = genesis_chain(&installation, incarnation);
+                let initial_unit = UnitId::PartitionEager(PartitionId::Account(acct.clone()));
+                let init_units = vec![initial_unit.clone()];
+                let digest = attached_units_digest(&init_units);
+                let head = Tier3DriverHead {
+                    incarnation,
+                    installation,
+                    account_id: acct,
+                    schema_family,
+                    schema_revision,
+                    cut: 0,
+                    durable_position: 0,
+                    durability_mode: DurabilityModeFlag::AsyncArchive,
+                    frontier: 0,
+                    last_saved: 0,
+                    frontier_chain: genesis,
+                    last_chain: genesis,
+                    attached_version: 0,
+                    attached_digest: digest,
+                    need_resync_attached: true,
+                    terminal: None,
+                };
+                let mut records = vec![
+                    (
+                        REC_T3_HEAD.into(),
+                        Some(serde_json::to_vec(&head).unwrap()),
+                    ),
+                    (
+                        unit_cut_key(&initial_unit),
+                        Some(serde_json::to_vec(&(initial_unit, 0u64)).unwrap()),
+                    ),
+                    (
+                        format!("{REC_T3_CHAIN_PREFIX}{:020}", 0u64),
+                        Some(genesis.to_vec()),
+                    ),
+                ];
+                records.push((REC_T3_WANT_ATTACH.into(), Some(b"[]".to_vec())));
+                records.push((REC_T3_WANT_RELEASE.into(), Some(b"[]".to_vec())));
+                port.commit(Batch {
+                    driver_records: records,
+                    ..Default::default()
+                })?;
+                head
+            }
+        };
+        Ok(Self { port, limits, head })
+    }
+
+    pub fn head(&self) -> &Tier3DriverHead {
+        &self.head
+    }
+
+    pub fn port(&self) -> &P {
+        &self.port
+    }
+
+    pub fn into_port(self) -> P {
+        self.port
+    }
+
+    pub fn pending_actions(&self) -> Result<Vec<Tier3PendingRecord>, Tier3DriverError> {
+        let map = self
+            .port
+            .snapshot()?
+            .list_driver_records(REC_T3_UNDECIDED_PREFIX)?;
+        let mut out: Vec<Tier3PendingRecord> = Vec::with_capacity(map.len());
+        for bytes in map.values() {
+            out.push(
+                serde_json::from_slice(bytes).map_err(|e| PortError::Corrupt(e.to_string()))?,
+            );
+        }
+        out.sort_by_key(|r| r.number);
+        Ok(out)
+    }
+
+    pub fn decided_actions(&self) -> Result<Vec<Tier3DecidedRecord>, Tier3DriverError> {
+        let map = self
+            .port
+            .snapshot()?
+            .list_driver_records(REC_T3_DECIDED_PREFIX)?;
+        let mut out: Vec<Tier3DecidedRecord> = Vec::with_capacity(map.len());
+        for bytes in map.values() {
+            out.push(
+                serde_json::from_slice(bytes).map_err(|e| PortError::Corrupt(e.to_string()))?,
+            );
+        }
+        out.sort_by_key(|r| r.number);
+        Ok(out)
+    }
+
+    pub fn kept_refusals(&self) -> Result<Vec<Tier3KeptRefusal>, Tier3DriverError> {
+        let map = self
+            .port
+            .snapshot()?
+            .list_driver_records(REC_T3_REFUSAL_PREFIX)?;
+        let mut out: Vec<Tier3KeptRefusal> = Vec::with_capacity(map.len());
+        for bytes in map.values() {
+            out.push(
+                serde_json::from_slice(bytes).map_err(|e| PortError::Corrupt(e.to_string()))?,
+            );
+        }
+        out.sort_by_key(|r| r.number);
+        Ok(out)
+    }
+
+    pub fn dismiss_refusal(&mut self, number: u64) -> Result<(), Tier3DriverError> {
+        self.port.commit(Batch {
+            driver_records: vec![(format!("{REC_T3_REFUSAL_PREFIX}{number:020}"), None)],
+            ..Default::default()
+        })?;
+        Ok(())
+    }
+
+    pub fn changed_verdicts(&self) -> Result<Vec<Tier3ChangedVerdict>, Tier3DriverError> {
+        let map = self
+            .port
+            .snapshot()?
+            .list_driver_records(REC_T3_CHANGED_VERDICT_PREFIX)?;
+        let mut out: Vec<Tier3ChangedVerdict> = Vec::with_capacity(map.len());
+        for bytes in map.values() {
+            out.push(
+                serde_json::from_slice(bytes).map_err(|e| PortError::Corrupt(e.to_string()))?,
+            );
+        }
+        out.sort_by_key(|r| r.number);
+        Ok(out)
+    }
+
+    pub fn held_units(&self) -> Result<BTreeMap<UnitId, u64>, Tier3DriverError> {
+        let map = self
+            .port
+            .snapshot()?
+            .list_driver_records(REC_T3_UNIT_CUT_PREFIX)?;
+        let mut out = BTreeMap::new();
+        for bytes in map.values() {
+            let (u, cut): (UnitId, u64) =
+                serde_json::from_slice(bytes).map_err(|e| PortError::Corrupt(e.to_string()))?;
+            out.insert(u, cut);
+        }
+        Ok(out)
+    }
+
+    pub fn readership(&self) -> Result<BTreeMap<PartitionId, ReadershipMeta>, Tier3DriverError> {
+        let map = self
+            .port
+            .snapshot()?
+            .list_driver_records(REC_T3_READERSHIP_PREFIX)?;
+        let mut out = BTreeMap::new();
+        for bytes in map.values() {
+            let meta: ReadershipMeta =
+                serde_json::from_slice(bytes).map_err(|e| PortError::Corrupt(e.to_string()))?;
+            out.insert(meta.partition.clone(), meta);
+        }
+        Ok(out)
+    }
+
+    /// Enqueue a unit to attach via bounded stateless keyset transfer (`LLP 5000.006 §2.2`).
+    pub fn attach_unit(&mut self, unit: UnitId) -> Result<(), Tier3DriverError> {
+        let snap = self.port.snapshot()?;
+        let mut want_attach: BTreeSet<UnitId> = read_json_set(&snap, REC_T3_WANT_ATTACH)?;
+        let mut want_release: BTreeSet<UnitId> = read_json_set(&snap, REC_T3_WANT_RELEASE)?;
+        drop(snap);
+        want_release.remove(&unit);
+        want_attach.insert(unit);
+        self.port.commit(Batch {
+            driver_records: vec![
+                (
+                    REC_T3_WANT_ATTACH.into(),
+                    Some(serde_json::to_vec(&want_attach).unwrap()),
+                ),
+                (
+                    REC_T3_WANT_RELEASE.into(),
+                    Some(serde_json::to_vec(&want_release).unwrap()),
+                ),
+            ],
+            ..Default::default()
+        })?;
+        Ok(())
+    }
+
+    /// Release a locally held unit immediately and notify server on next sync.
+    pub fn release_unit(&mut self, unit: UnitId) -> Result<(), Tier3DriverError> {
+        let snap = self.port.snapshot()?;
+        let mut want_attach: BTreeSet<UnitId> = read_json_set(&snap, REC_T3_WANT_ATTACH)?;
+        let mut want_release: BTreeSet<UnitId> = read_json_set(&snap, REC_T3_WANT_RELEASE)?;
+        let mut held = self.held_units()?;
+        let row_deletes = collect_unit_row_deletes(&snap, &unit)?;
+        drop(snap);
+
+        want_attach.remove(&unit);
+        want_release.insert(unit.clone());
+        held.remove(&unit);
+        let held_vec: Vec<UnitId> = held.keys().cloned().collect();
+        let mut next_head = self.head.clone();
+        next_head.attached_digest = attached_units_digest(&held_vec);
+
+        self.port.commit(Batch {
+            row_writes: row_deletes,
+            replace_all_rows: false,
+            driver_records: vec![
+                (unit_cut_key(&unit), None),
+                (transfer_key(&unit), None),
+                (staged_key(&unit), None),
+                (
+                    REC_T3_WANT_ATTACH.into(),
+                    Some(serde_json::to_vec(&want_attach).unwrap()),
+                ),
+                (
+                    REC_T3_WANT_RELEASE.into(),
+                    Some(serde_json::to_vec(&want_release).unwrap()),
+                ),
+                (
+                    REC_T3_HEAD.into(),
+                    Some(serde_json::to_vec(&next_head).unwrap()),
+                ),
+            ],
+        })?;
+        self.head = next_head;
+        Ok(())
+    }
+
+    /// Save a new action locally in one atomic batch before sending (`LLP 5000.006 §5.1–§5.3`).
+    ///
+    /// Enforces:
+    /// - `TerminalState`,
+    /// - `act()`-only kept-refusal cap (`KeptRefusalsCapExceeded`),
+    /// - `BacklogFull` (`max_pending`),
+    /// - `DurabilityBackpressure` (ONLY when `durability_mode != Ephemeral`!), and
+    /// - `UnitCatchupBackpressure` (distinct from `DurabilityBackpressure`!).
+    pub fn act(&mut self, action: Tier3Action, salt: Salt) -> Result<u64, Tier3DriverError> {
+        if let Some(ref term) = self.head.terminal {
+            return Err(Tier3DriverError::Terminal(term.clone()));
+        }
+        if self.kept_refusals()?.len() >= self.limits.max_kept_refusals {
+            return Err(Tier3DriverError::KeptRefusalsCapExceeded);
+        }
+        if self.pending_actions()?.len() >= self.limits.max_pending {
+            return Err(Tier3DriverError::BacklogFull);
+        }
+
+        let decided = self.decided_actions()?;
+        let held = self.held_units()?;
+        let mut durability_pinned = 0usize;
+        let mut cut_lag_pinned = 0usize;
+        for d in &decided {
+            if self.head.durability_mode != DurabilityModeFlag::Ephemeral
+                && d.outcome.position > self.head.durable_position
+            {
+                durability_pinned += 1;
+            }
+            let behind_any_unit = d.outcome.written_units.iter().any(|wu| {
+                held.get(wu)
+                    .is_some_and(|cut| *cut < d.outcome.position)
+            });
+            if behind_any_unit {
+                cut_lag_pinned += 1;
+            }
+        }
+        if self.head.durability_mode != DurabilityModeFlag::Ephemeral
+            && durability_pinned >= self.limits.max_decided_durability
+        {
+            return Err(Tier3DriverError::DurabilityBackpressure);
+        }
+        if cut_lag_pinned >= self.limits.max_cut_lag {
+            return Err(Tier3DriverError::UnitCatchupBackpressure);
+        }
+
+        let number = self.head.last_saved + 1;
+        let op_bytes = action.encode_binary();
+        let chain = next_chain(&self.head.last_chain, &salt, &op_bytes);
+
+        let mut next_head = self.head.clone();
+        next_head.last_saved = number;
+        next_head.last_chain = chain;
+
+        let rec = Tier3PendingRecord {
+            number,
+            salt,
+            action,
+            chain,
+            prior_told_accepted: None,
+        };
+        self.port.commit(Batch {
+            driver_records: vec![
+                (
+                    format!("{REC_T3_UNDECIDED_PREFIX}{number:020}"),
+                    Some(serde_json::to_vec(&rec).unwrap()),
+                ),
+                (
+                    format!("{REC_T3_CHAIN_PREFIX}{number:020}"),
+                    Some(chain.to_vec()),
+                ),
+                (
+                    REC_T3_HEAD.into(),
+                    Some(serde_json::to_vec(&next_head).unwrap()),
+                ),
+            ],
+            ..Default::default()
+        })?;
+        self.head = next_head;
+        Ok(number)
+    }
+
+    /// Read one unit at explicit `now_ms` honoring `LLP 5000.006`:
+    /// - Non-destructive read-time `expires_at` filtering (`§3.2`: reversible on clock step-back!),
+    /// - Unpublished staged units are NEVER visible (`P15`),
+    /// - Layer-1 accepted-behind decided actions (`cut < decision_pos`, `pending = false`) and
+    ///   Layer-2 undecided actions (`pending = true`) folded in number order (`§4.1`).
+    pub fn read_unit(
+        &self,
+        unit: &UnitId,
+        collections: &[&str],
+        now_ms: i64,
+    ) -> Result<Tier3UnitView, Tier3DriverError> {
+        let snap = self.port.snapshot()?;
+        if let Some(p) = unit.partition()
+            && let Some(bytes) = snap.get_driver_record(&readership_key(p))?
+        {
+            let meta: ReadershipMeta =
+                serde_json::from_slice(&bytes).map_err(|e| PortError::Corrupt(e.to_string()))?;
+            if meta.expires_at.is_some_and(|exp| now_ms >= exp) {
+                return Ok(Tier3UnitView {
+                    coverage: UnitCoverage::NotAttached,
+                    cut: None,
+                    rows: BTreeMap::new(),
+                    pending_keys: BTreeSet::new(),
+                });
+            }
+        }
+        let Some(cut_bytes) = snap.get_driver_record(&unit_cut_key(unit))? else {
+            return Ok(Tier3UnitView {
+                coverage: UnitCoverage::NotAttached,
+                cut: None,
+                rows: BTreeMap::new(),
+                pending_keys: BTreeSet::new(),
+            });
+        };
+        let (_, unit_cut): (UnitId, u64) =
+            serde_json::from_slice(&cut_bytes).map_err(|e| PortError::Corrupt(e.to_string()))?;
+        let coverage = if unit_cut == self.head.cut {
+            UnitCoverage::Held
+        } else {
+            UnitCoverage::Behind
+        };
+
+        let mut rows = BTreeMap::new();
+        for coll in collections {
+            let scoped_coll = scoped_collection_name(unit, coll);
+            for (k, v) in snap.scan_collection(&scoped_coll)? {
+                rows.insert(((*coll).to_owned(), k), v);
+            }
+        }
+
+        let mut pending_keys = BTreeSet::new();
+        let decided_map = snap.list_driver_records(REC_T3_DECIDED_PREFIX)?;
+        let mut decided: Vec<Tier3DecidedRecord> = decided_map
+            .values()
+            .map(|b| serde_json::from_slice(b).map_err(|e| PortError::Corrupt(e.to_string())))
+            .collect::<Result<_, _>>()?;
+        decided.sort_by_key(|d| d.number);
+        for d in &decided {
+            if d.outcome.accepted && unit_cut < d.outcome.position {
+                apply_local_overlay(unit, &d.action, &mut rows, None);
+            }
+        }
+
+        let pending_map = snap.list_driver_records(REC_T3_UNDECIDED_PREFIX)?;
+        let mut pending: Vec<Tier3PendingRecord> = pending_map
+            .values()
+            .map(|b| serde_json::from_slice(b).map_err(|e| PortError::Corrupt(e.to_string())))
+            .collect::<Result<_, _>>()?;
+        pending.sort_by_key(|p| p.number);
+        for p in &pending {
+            apply_local_overlay(unit, &p.action, &mut rows, Some(&mut pending_keys));
+        }
+
+        Ok(Tier3UnitView {
+            coverage,
+            cut: Some(unit_cut),
+            rows,
+            pending_keys,
+        })
+    }
+
+    /// Build the next canonical Tier-3 sync request (zero-bloat steady-state polls using
+    /// `attached_version` + `attached_digest` + `behind_units` + stateless `transfers`).
+    pub fn prepare_request(&self) -> Result<Tier3SyncRequest, Tier3DriverError> {
+        if let Some(ref term) = self.head.terminal {
+            return Err(Tier3DriverError::Terminal(term.clone()));
+        }
+        let snap = self.port.snapshot()?;
+        let held = self.held_units()?;
+        let held_vec: Vec<UnitId> = held.keys().cloned().collect();
+        let digest = attached_units_digest(&held_vec);
+        let behind_units: Vec<(UnitId, u64)> = held
+            .iter()
+            .filter(|(_, cut)| **cut < self.head.cut)
+            .map(|(u, cut)| (u.clone(), *cut))
+            .collect();
+        let want_attach: Vec<UnitId> = read_json_set::<UnitId>(&snap, REC_T3_WANT_ATTACH)?
+            .into_iter()
+            .collect();
+        let want_release: Vec<UnitId> = read_json_set::<UnitId>(&snap, REC_T3_WANT_RELEASE)?
+            .into_iter()
+            .collect();
+        let transfer_map = snap.list_driver_records(REC_T3_TRANSFER_PREFIX)?;
+        let mut transfers = Vec::with_capacity(transfer_map.len());
+        for bytes in transfer_map.values() {
+            transfers.push(
+                serde_json::from_slice::<TransferCursor>(bytes)
+                    .map_err(|e| PortError::Corrupt(e.to_string()))?,
+            );
+        }
+
+        let first_number = self.head.frontier + 1;
+        let actions: Vec<Tier3SubmittedAction> = self
+            .pending_actions()?
+            .into_iter()
+            .filter(|p| p.number >= first_number)
+            .take(self.limits.max_pending)
+            .map(|p| Tier3SubmittedAction {
+                salt: p.salt,
+                action: p.action,
+            })
+            .collect();
+
+        let attached_units = if self.head.need_resync_attached || self.head.attached_version == 0 {
+            held_vec
+        } else {
+            Vec::new()
+        };
+
+        Ok(Tier3SyncRequest {
+            incarnation: self.head.incarnation,
+            installation: self.head.installation,
+            schema_family: self.head.schema_family,
+            schema_revision: self.head.schema_revision,
+            base: self.head.cut,
+            first_number,
+            chain: self.head.frontier_chain,
+            attached_version: self.head.attached_version,
+            attached_digest: digest,
+            behind_units,
+            attached_units,
+            want_attach,
+            want_release,
+            transfers,
+            max_reply_bytes: self.limits.max_reply_bytes,
+            page_rows_limit: self.limits.page_rows_limit.max(1),
+            actions,
+        })
+    }
+
+    /// Install a `Tier3SyncReply` atomically into the underlying [`Port`] (`LLP 5000.006`).
+    pub fn install_reply(
+        &mut self,
+        reply: Tier3SyncReply,
+        fresh_installation_if_forked: Option<Installation>,
+    ) -> Result<Tier3InstallOutcome, Tier3DriverError> {
+        match reply {
+            Tier3SyncReply::Refused(Tier3Refusal::AttachedResyncRequired { .. }) => {
+                let mut next_head = self.head.clone();
+                next_head.need_resync_attached = true;
+                next_head.attached_version = 0;
+                self.port.commit(Batch {
+                    driver_records: vec![(
+                        REC_T3_HEAD.into(),
+                        Some(serde_json::to_vec(&next_head).unwrap()),
+                    )],
+                    ..Default::default()
+                })?;
+                self.head = next_head;
+                Ok(Tier3InstallOutcome::ResyncAttachedRequired)
+            }
+            Tier3SyncReply::Refused(Tier3Refusal::DurabilityBackpressure) => {
+                Ok(Tier3InstallOutcome::ServerBackpressure)
+            }
+            Tier3SyncReply::Refused(Tier3Refusal::AccountDeleted) => {
+                let term = TerminalState::AccountDeleted;
+                self.set_terminal(term.clone(), false)?;
+                Ok(Tier3InstallOutcome::Terminal(term))
+            }
+            Tier3SyncReply::Refused(Tier3Refusal::UpdateRequired(info)) => {
+                let term = TerminalState::UpdateRequired(info);
+                self.set_terminal(term.clone(), false)?;
+                Ok(Tier3InstallOutcome::Terminal(term))
+            }
+            Tier3SyncReply::Refused(Tier3Refusal::FamilyRetired { min_schema_family }) => {
+                // LLP 5000.006 §5.3: convert undecided actions into kept refusals with FAMILY_RETIRED!
+                let term = TerminalState::FamilyRetired { min_schema_family };
+                self.set_terminal(term.clone(), true)?;
+                Ok(Tier3InstallOutcome::Terminal(term))
+            }
+            Tier3SyncReply::Refused(Tier3Refusal::WrongIncarnation {
+                server_incarnation,
+                restored_frontier,
+                restored_chain,
+                preserved_verdicts,
+            }) => self.reconcile_restore(
+                server_incarnation,
+                restored_frontier,
+                restored_chain,
+                preserved_verdicts,
+                fresh_installation_if_forked,
+            ),
+            Tier3SyncReply::Refused(Tier3Refusal::CopiedStore {
+                matched_verdicts, ..
+            }) => self.fork_copied_store(&matched_verdicts, fresh_installation_if_forked),
+            Tier3SyncReply::Refused(_) => Err(Tier3DriverError::InvalidReply("sync refused")),
+            Tier3SyncReply::Ok(resp) => self.install_ok_response(resp),
+        }
+    }
+
+    fn set_terminal(
+        &mut self,
+        term: TerminalState,
+        convert_undecided_to_family_retired: bool,
+    ) -> Result<(), Tier3DriverError> {
+        let mut next_head = self.head.clone();
+        next_head.terminal = Some(term);
+        let mut driver_records = Vec::new();
+        if convert_undecided_to_family_retired {
+            for p in self.pending_actions()? {
+                driver_records.push((format!("{REC_T3_UNDECIDED_PREFIX}{:020}", p.number), None));
+                let kept = Tier3KeptRefusal {
+                    number: p.number,
+                    reason: reason::FAMILY_RETIRED,
+                    action: p.action,
+                };
+                driver_records.push((
+                    format!("{REC_T3_REFUSAL_PREFIX}{:020}", p.number),
+                    Some(serde_json::to_vec(&kept).unwrap()),
+                ));
+            }
+        }
+        driver_records.push((
+            REC_T3_HEAD.into(),
+            Some(serde_json::to_vec(&next_head).unwrap()),
+        ));
+        self.port.commit(Batch {
+            driver_records,
+            ..Default::default()
+        })?;
+        self.head = next_head;
+        Ok(())
+    }
+
+    fn reconcile_restore(
+        &mut self,
+        server_incarnation: u64,
+        restored_frontier: u64,
+        restored_chain: Chain,
+        preserved_verdicts: Vec<Tier3Outcome>,
+        fresh_installation_if_forked: Option<Installation>,
+    ) -> Result<Tier3InstallOutcome, Tier3DriverError> {
+        if server_incarnation == 0 || server_incarnation == self.head.incarnation {
+            return Err(Tier3DriverError::InvalidReply(
+                "P13: WrongIncarnation must allocate a new incarnation",
+            ));
+        }
+
+        let snap = self.port.snapshot()?;
+        let pending = self.pending_actions()?;
+        let decided = self.decided_actions()?;
+        let held = self.held_units()?;
+        let mut local_chain_match = true;
+        if restored_frontier > 0 {
+            let expected = snap.get_driver_record(&format!(
+                "{REC_T3_CHAIN_PREFIX}{restored_frontier:020}"
+            ))?;
+            local_chain_match = expected.as_deref() == Some(restored_chain.as_slice());
+        }
+        drop(snap);
+
+        if restored_frontier > 0 && !local_chain_match {
+            // Chain divergence after restore -> P14 copied-store fork!
+            let new_inst = fresh_installation_if_forked.ok_or(
+                Tier3DriverError::NeedsFreshInstallation(
+                    "P14: chain divergence after restore requires fresh installation id",
+                ),
+            )?;
+            let mut next_head = self.head.clone();
+            next_head.incarnation = server_incarnation;
+            self.head = next_head;
+            return self.fork_copied_store(&[], Some(new_inst));
+        }
+
+        let mut driver_records: Vec<(String, Option<Vec<u8>>)> = Vec::new();
+        // Reset cuts of held units to 0 so all rows re-attach cleanly on new incarnation.
+        let mut want_attach = BTreeSet::new();
+        for u in held.keys() {
+            driver_records.push((unit_cut_key(u), None));
+            driver_records.push((transfer_key(u), None));
+            driver_records.push((staged_key(u), None));
+            want_attach.insert(u.clone());
+        }
+
+        if restored_frontier > 0 {
+            // Preserve pre-D decided records without renumbering!
+            let mut pending_by_num: BTreeMap<u64, Tier3PendingRecord> =
+                pending.into_iter().map(|p| (p.number, p)).collect();
+            for pv in preserved_verdicts {
+                if let Some(p) = pending_by_num.remove(&pv.number) {
+                    driver_records
+                        .push((format!("{REC_T3_UNDECIDED_PREFIX}{:020}", p.number), None));
+                    let dec = Tier3DecidedRecord {
+                        number: p.number,
+                        salt: p.salt,
+                        action: p.action,
+                        outcome: pv,
+                    };
+                    driver_records.push((
+                        format!("{REC_T3_DECIDED_PREFIX}{:020}", dec.number),
+                        Some(serde_json::to_vec(&dec).unwrap()),
+                    ));
+                }
+            }
+
+            let mut requeued = 0usize;
+            for d in decided {
+                if d.number > restored_frontier {
+                    driver_records
+                        .push((format!("{REC_T3_DECIDED_PREFIX}{:020}", d.number), None));
+                    pending_by_num.insert(
+                        d.number,
+                        Tier3PendingRecord {
+                            number: d.number,
+                            salt: d.salt,
+                            action: d.action,
+                            chain: d.outcome.chain,
+                            prior_told_accepted: Some(d.outcome.accepted),
+                        },
+                    );
+                    requeued += 1;
+                }
+            }
+
+            let mut chain = restored_chain;
+            let mut last_saved = restored_frontier;
+            for (num, mut p) in pending_by_num {
+                chain = next_chain(&chain, &p.salt, &p.action.encode_binary());
+                p.chain = chain;
+                last_saved = last_saved.max(num);
+                driver_records.push((
+                    format!("{REC_T3_UNDECIDED_PREFIX}{num:020}"),
+                    Some(serde_json::to_vec(&p).unwrap()),
+                ));
+                driver_records.push((
+                    format!("{REC_T3_CHAIN_PREFIX}{num:020}"),
+                    Some(chain.to_vec()),
+                ));
+            }
+
+            let initial_unit = UnitId::PartitionEager(PartitionId::Account(
+                self.head.account_id.clone(),
+            ));
+            want_attach.remove(&initial_unit);
+            driver_records.push((
+                unit_cut_key(&initial_unit),
+                Some(serde_json::to_vec(&(initial_unit.clone(), 0u64)).unwrap()),
+            ));
+            let next_head = Tier3DriverHead {
+                incarnation: server_incarnation,
+                installation: self.head.installation,
+                account_id: self.head.account_id.clone(),
+                schema_family: self.head.schema_family,
+                schema_revision: self.head.schema_revision,
+                cut: 0,
+                durable_position: 0,
+                durability_mode: self.head.durability_mode,
+                frontier: restored_frontier,
+                last_saved,
+                frontier_chain: restored_chain,
+                last_chain: chain,
+                attached_version: 0,
+                attached_digest: attached_units_digest(&[initial_unit]),
+                need_resync_attached: true,
+                terminal: None,
+            };
+            driver_records.push((
+                REC_T3_WANT_ATTACH.into(),
+                Some(serde_json::to_vec(&want_attach).unwrap()),
+            ));
+            driver_records.push((
+                REC_T3_HEAD.into(),
+                Some(serde_json::to_vec(&next_head).unwrap()),
+            ));
+            self.port.commit(Batch {
+                row_writes: Vec::new(),
+                replace_all_rows: true,
+                driver_records,
+            })?;
+            self.head = next_head;
+            return Ok(Tier3InstallOutcome::ServerRestored {
+                new_incarnation: server_incarnation,
+                preserved_frontier: restored_frontier,
+                requeued_post_d: requeued,
+            });
+        }
+
+        // `restored_frontier == 0`: full replay under new incarnation preserving `prior_told_accepted`.
+        let mut to_replay: Vec<(Salt, Tier3Action, Option<bool>)> = Vec::new();
+        for d in &decided {
+            driver_records.push((format!("{REC_T3_DECIDED_PREFIX}{:020}", d.number), None));
+            to_replay.push((d.salt, d.action.clone(), Some(d.outcome.accepted)));
+        }
+        for p in &pending {
+            driver_records.push((format!("{REC_T3_UNDECIDED_PREFIX}{:020}", p.number), None));
+            to_replay.push((p.salt, p.action.clone(), p.prior_told_accepted));
+        }
+
+        let genesis = genesis_chain(&self.head.installation, server_incarnation);
+        let mut chain = genesis;
+        driver_records.push((
+            format!("{REC_T3_CHAIN_PREFIX}{:020}", 0u64),
+            Some(genesis.to_vec()),
+        ));
+        let requeued = to_replay.len();
+        for (idx, (salt, action, prior)) in to_replay.into_iter().enumerate() {
+            let number = (idx + 1) as u64;
+            chain = next_chain(&chain, &salt, &action.encode_binary());
+            let rec = Tier3PendingRecord {
+                number,
+                salt,
+                action,
+                chain,
+                prior_told_accepted: prior,
+            };
+            driver_records.push((
+                format!("{REC_T3_UNDECIDED_PREFIX}{number:020}"),
+                Some(serde_json::to_vec(&rec).unwrap()),
+            ));
+            driver_records.push((
+                format!("{REC_T3_CHAIN_PREFIX}{number:020}"),
+                Some(chain.to_vec()),
+            ));
+        }
+
+        let initial_unit = UnitId::PartitionEager(PartitionId::Account(
+            self.head.account_id.clone(),
+        ));
+        want_attach.remove(&initial_unit);
+        driver_records.push((
+            unit_cut_key(&initial_unit),
+            Some(serde_json::to_vec(&(initial_unit.clone(), 0u64)).unwrap()),
+        ));
+        let next_head = Tier3DriverHead {
+            incarnation: server_incarnation,
+            installation: self.head.installation,
+            account_id: self.head.account_id.clone(),
+            schema_family: self.head.schema_family,
+            schema_revision: self.head.schema_revision,
+            cut: 0,
+            durable_position: 0,
+            durability_mode: self.head.durability_mode,
+            frontier: 0,
+            last_saved: requeued as u64,
+            frontier_chain: genesis,
+            last_chain: chain,
+            attached_version: 0,
+            attached_digest: attached_units_digest(&[initial_unit]),
+            need_resync_attached: true,
+            terminal: None,
+        };
+        driver_records.push((
+            REC_T3_WANT_ATTACH.into(),
+            Some(serde_json::to_vec(&want_attach).unwrap()),
+        ));
+        driver_records.push((
+            REC_T3_HEAD.into(),
+            Some(serde_json::to_vec(&next_head).unwrap()),
+        ));
+        self.port.commit(Batch {
+            row_writes: Vec::new(),
+            replace_all_rows: true,
+            driver_records,
+        })?;
+        self.head = next_head;
+        Ok(Tier3InstallOutcome::ServerRestored {
+            new_incarnation: server_incarnation,
+            preserved_frontier: 0,
+            requeued_post_d: requeued,
+        })
+    }
+
+    fn fork_copied_store(
+        &mut self,
+        matched_verdicts: &[Tier3Outcome],
+        fresh_installation_if_forked: Option<Installation>,
+    ) -> Result<Tier3InstallOutcome, Tier3DriverError> {
+        let new_inst = fresh_installation_if_forked.ok_or(
+            Tier3DriverError::NeedsFreshInstallation(
+                "P14: CopiedStore requires a fresh installation id",
+            ),
+        )?;
+        let matched: BTreeSet<u64> = matched_verdicts.iter().map(|v| v.number).collect();
+        let pending = self.pending_actions()?;
+        let decided = self.decided_actions()?;
+        let held = self.held_units()?;
+
+        let mut driver_records: Vec<(String, Option<Vec<u8>>)> = Vec::new();
+        for d in &decided {
+            driver_records.push((format!("{REC_T3_DECIDED_PREFIX}{:020}", d.number), None));
+        }
+        let mut remaining = Vec::new();
+        for p in pending {
+            driver_records.push((format!("{REC_T3_UNDECIDED_PREFIX}{:020}", p.number), None));
+            if !matched.contains(&p.number) {
+                remaining.push(p);
+            }
+        }
+        let mut want_attach = BTreeSet::new();
+        for u in held.keys() {
+            driver_records.push((unit_cut_key(u), None));
+            driver_records.push((transfer_key(u), None));
+            driver_records.push((staged_key(u), None));
+            want_attach.insert(u.clone());
+        }
+
+        let genesis = genesis_chain(&new_inst, self.head.incarnation);
+        let mut chain = genesis;
+        driver_records.push((
+            format!("{REC_T3_CHAIN_PREFIX}{:020}", 0u64),
+            Some(genesis.to_vec()),
+        ));
+        let requeued = remaining.len();
+        for (idx, mut p) in remaining.into_iter().enumerate() {
+            let number = (idx + 1) as u64;
+            p.salt[0] ^= 0xA5;
+            p.salt[7] = p.salt[7].wrapping_add((idx as u8) + 1);
+            chain = next_chain(&chain, &p.salt, &p.action.encode_binary());
+            let rec = Tier3PendingRecord {
+                number,
+                salt: p.salt,
+                action: p.action,
+                chain,
+                prior_told_accepted: None,
+            };
+            driver_records.push((
+                format!("{REC_T3_UNDECIDED_PREFIX}{number:020}"),
+                Some(serde_json::to_vec(&rec).unwrap()),
+            ));
+            driver_records.push((
+                format!("{REC_T3_CHAIN_PREFIX}{number:020}"),
+                Some(chain.to_vec()),
+            ));
+        }
+
+        let initial_unit = UnitId::PartitionEager(PartitionId::Account(
+            self.head.account_id.clone(),
+        ));
+        want_attach.remove(&initial_unit);
+        driver_records.push((
+            unit_cut_key(&initial_unit),
+            Some(serde_json::to_vec(&(initial_unit.clone(), 0u64)).unwrap()),
+        ));
+        let next_head = Tier3DriverHead {
+            incarnation: self.head.incarnation,
+            installation: new_inst,
+            account_id: self.head.account_id.clone(),
+            schema_family: self.head.schema_family,
+            schema_revision: self.head.schema_revision,
+            cut: 0,
+            durable_position: 0,
+            durability_mode: self.head.durability_mode,
+            frontier: 0,
+            last_saved: requeued as u64,
+            frontier_chain: genesis,
+            last_chain: chain,
+            attached_version: 0,
+            attached_digest: attached_units_digest(&[initial_unit]),
+            need_resync_attached: true,
+            terminal: None,
+        };
+        driver_records.push((
+            REC_T3_WANT_ATTACH.into(),
+            Some(serde_json::to_vec(&want_attach).unwrap()),
+        ));
+        driver_records.push((
+            REC_T3_HEAD.into(),
+            Some(serde_json::to_vec(&next_head).unwrap()),
+        ));
+        self.port.commit(Batch {
+            row_writes: Vec::new(),
+            replace_all_rows: true,
+            driver_records,
+        })?;
+        self.head = next_head;
+        Ok(Tier3InstallOutcome::CopiedStoreForked {
+            new_installation: new_inst,
+            requeued_actions: requeued,
+        })
+    }
+
+    fn install_ok_response(
+        &mut self,
+        resp: snapback6_wire::tier3_wire::Tier3SyncResponse,
+    ) -> Result<Tier3InstallOutcome, Tier3DriverError> {
+        if resp.installation != self.head.installation {
+            return Err(Tier3DriverError::InvalidReply("installation mismatch"));
+        }
+        if resp.incarnation != self.head.incarnation {
+            return Err(Tier3DriverError::InvalidReply("incarnation mismatch"));
+        }
+        if resp.base != self.head.cut {
+            return Err(Tier3DriverError::InvalidReply("base mismatch"));
+        }
+        if resp.position < self.head.cut
+            || resp.durable_position < self.head.durable_position
+            || resp.frontier < self.head.frontier
+            || resp.durable_position > resp.position
+        {
+            return Err(Tier3DriverError::InvalidReply("P8 monotonicity violation"));
+        }
+
+        let snap = self.port.snapshot()?;
+        let mut held = self.held_units()?;
+        let mut want_attach: BTreeSet<UnitId> = read_json_set(&snap, REC_T3_WANT_ATTACH)?;
+        let pending_by_num: BTreeMap<u64, Tier3PendingRecord> = self
+            .pending_actions()?
+            .into_iter()
+            .map(|p| (p.number, p))
+            .collect();
+        let existing_decided = self.decided_actions()?;
+
+        let mut row_writes: Vec<(String, String, Option<Vec<u8>>)> = Vec::new();
+        let mut driver_records: Vec<(String, Option<Vec<u8>>)> = Vec::new();
+        let mut changed_verdicts = 0usize;
+
+        // 1. Apply outcomes, keep refusals, record changed verdicts after restore!
+        let mut new_decided = Vec::new();
+        for out in &resp.outcomes {
+            driver_records.push((
+                format!("{REC_T3_CHAIN_PREFIX}{:020}", out.number),
+                Some(out.chain.to_vec()),
+            ));
+            if let Some(p) = pending_by_num.get(&out.number) {
+                driver_records.push((format!("{REC_T3_UNDECIDED_PREFIX}{:020}", out.number), None));
+                if let Some(prior_acc) = p.prior_told_accepted
+                    && prior_acc != out.accepted
+                {
+                    let cv = Tier3ChangedVerdict {
+                        number: out.number,
+                        prior_accepted: prior_acc,
+                        new_accepted: out.accepted,
+                        action: p.action.clone(),
+                    };
+                    driver_records.push((
+                        format!("{REC_T3_CHANGED_VERDICT_PREFIX}{:020}", out.number),
+                        Some(serde_json::to_vec(&cv).unwrap()),
+                    ));
+                    changed_verdicts += 1;
+                }
+                if !out.accepted {
+                    let kept = Tier3KeptRefusal {
+                        number: out.number,
+                        reason: out.reason,
+                        action: p.action.clone(),
+                    };
+                    driver_records.push((
+                        format!("{REC_T3_REFUSAL_PREFIX}{:020}", out.number),
+                        Some(serde_json::to_vec(&kept).unwrap()),
+                    ));
+                }
+                new_decided.push(Tier3DecidedRecord {
+                    number: out.number,
+                    salt: p.salt,
+                    action: p.action.clone(),
+                    outcome: out.clone(),
+                });
+            }
+        }
+
+        // 2. Directory deltas + detached partitions (P12 atomic drop in same commit!).
+        let mut to_detach_partitions: BTreeSet<PartitionId> =
+            resp.detached_partitions.iter().cloned().collect();
+        for dd in &resp.directory_deltas {
+            if dd.attached {
+                let meta = ReadershipMeta {
+                    partition: dd.partition.clone(),
+                    role: dd.role,
+                    expires_at: dd.expires_at,
+                    order_key: dd.order_key,
+                };
+                driver_records.push((
+                    readership_key(&dd.partition),
+                    Some(serde_json::to_vec(&meta).unwrap()),
+                ));
+            } else {
+                to_detach_partitions.insert(dd.partition.clone());
+            }
+        }
+        for p in &to_detach_partitions {
+            driver_records.push((readership_key(p), None));
+            let drop_units: Vec<UnitId> = held
+                .keys()
+                .filter(|u| u.partition() == Some(p))
+                .cloned()
+                .collect();
+            for u in drop_units {
+                held.remove(&u);
+                driver_records.push((unit_cut_key(&u), None));
+                driver_records.push((transfer_key(&u), None));
+                driver_records.push((staged_key(&u), None));
+                row_writes.extend(collect_unit_row_deletes(&snap, &u)?);
+            }
+            want_attach.retain(|u| u.partition() != Some(p));
+        }
+
+        // 3. Apply unit deltas!
+        let mut delta_units = BTreeSet::new();
+        for ud in &resp.unit_deltas {
+            if let Some(prev_cut) = held.get_mut(&ud.unit) {
+                if ud.cut < *prev_cut {
+                    return Err(Tier3DriverError::InvalidReply("P8: unit cut regressed"));
+                }
+                *prev_cut = ud.cut;
+                delta_units.insert(ud.unit.clone());
+                driver_records.push((
+                    unit_cut_key(&ud.unit),
+                    Some(serde_json::to_vec(&(ud.unit.clone(), ud.cut)).unwrap()),
+                ));
+                for rd in &ud.rows {
+                    row_writes.push((
+                        scoped_collection_name(&ud.unit, &rd.collection),
+                        rd.key.clone(),
+                        rd.value.clone(),
+                    ));
+                }
+            }
+        }
+        let deferred_set: BTreeSet<&UnitId> = resp.deferred_units.iter().collect();
+        for (u, cut) in &mut held {
+            if !delta_units.contains(u) && !deferred_set.contains(u) {
+                *cut = resp.position;
+                driver_records.push((
+                    unit_cut_key(u),
+                    Some(serde_json::to_vec(&(u.clone(), *cut)).unwrap()),
+                ));
+            }
+        }
+
+        // 4. Apply staged pages (unpublished rows stay invisible in `sb6/t3/staged/` until `publish == true`!).
+        let mut published_units = Vec::new();
+        for page in &resp.staged_pages {
+            apply_staged_page_into_batch(
+                &snap,
+                page,
+                &mut held,
+                &mut want_attach,
+                &mut row_writes,
+                &mut driver_records,
+                &mut published_units,
+            )?;
+        }
+
+        // 5. Dual-pin decided record retention (`LLP 5000.006 §5.1`).
+        let mut all_decided = existing_decided;
+        all_decided.extend(new_decided);
+        for d in all_decided {
+            let durability_pin = resp.durability_mode != DurabilityModeFlag::Ephemeral
+                && d.outcome.position > resp.durable_position;
+            let cut_pin = d
+                .outcome
+                .written_units
+                .iter()
+                .any(|wu| held.get(wu).is_some_and(|cut| *cut < d.outcome.position));
+            if durability_pin || cut_pin {
+                driver_records.push((
+                    format!("{REC_T3_DECIDED_PREFIX}{:020}", d.number),
+                    Some(serde_json::to_vec(&d).unwrap()),
+                ));
+            } else {
+                driver_records.push((format!("{REC_T3_DECIDED_PREFIX}{:020}", d.number), None));
+            }
+        }
+
+        drop(snap);
+
+        let next_head = Tier3DriverHead {
+            incarnation: self.head.incarnation,
+            installation: self.head.installation,
+            account_id: self.head.account_id.clone(),
+            schema_family: self.head.schema_family,
+            schema_revision: self.head.schema_revision,
+            cut: resp.position,
+            durable_position: resp.durable_position,
+            durability_mode: resp.durability_mode,
+            frontier: resp.frontier,
+            last_saved: self.head.last_saved,
+            frontier_chain: resp.chain,
+            last_chain: self.head.last_chain,
+            attached_version: resp.attached_version,
+            attached_digest: resp.attached_digest,
+            need_resync_attached: false,
+            terminal: self.head.terminal.clone(),
+        };
+        driver_records.push((
+            REC_T3_WANT_ATTACH.into(),
+            Some(serde_json::to_vec(&want_attach).unwrap()),
+        ));
+        driver_records.push((REC_T3_WANT_RELEASE.into(), Some(b"[]".to_vec())));
+        driver_records.push((
+            REC_T3_HEAD.into(),
+            Some(serde_json::to_vec(&next_head).unwrap()),
+        ));
+
+        self.port.commit(Batch {
+            row_writes,
+            replace_all_rows: false,
+            driver_records,
+        })?;
+        self.head = next_head;
+
+        Ok(Tier3InstallOutcome::Applied {
+            cut: self.head.cut,
+            durable_position: self.head.durable_position,
+            published_units,
+            detached_partitions: to_detach_partitions.into_iter().collect(),
+            deferred_units: resp.deferred_units,
+            changed_verdicts,
+        })
+    }
+}
+
+fn apply_staged_page_into_batch<S: Snapshot>(
+    snap: &S,
+    page: &StagedPage,
+    held: &mut BTreeMap<UnitId, u64>,
+    want_attach: &mut BTreeSet<UnitId>,
+    row_writes: &mut Vec<(String, String, Option<Vec<u8>>)>,
+    driver_records: &mut Vec<(String, Option<Vec<u8>>)>,
+    published_units: &mut Vec<UnitId>,
+) -> Result<(), Tier3DriverError> {
+    if page.restart_required {
+        driver_records.push((staged_key(&page.unit), None));
+        driver_records.push((transfer_key(&page.unit), None));
+        want_attach.insert(page.unit.clone());
+        return Ok(());
+    }
+
+    let mut staged_rows: BTreeMap<(String, String), Vec<u8>> = match snap
+        .get_driver_record(&staged_key(&page.unit))?
+    {
+        Some(bytes) => {
+            let buf: StagedUnitBuffer =
+                serde_json::from_slice(&bytes).map_err(|e| PortError::Corrupt(e.to_string()))?;
+            buf.rows
+                .into_iter()
+                .map(|(c, k, v)| ((c, k), v))
+                .collect()
+        }
+        None => BTreeMap::new(),
+    };
+    for (c, k, v) in &page.rows {
+        staged_rows.insert((c.clone(), k.clone()), v.clone());
+    }
+    for (c, k) in &page.tombstones {
+        staged_rows.remove(&(c.clone(), k.clone()));
+    }
+
+    if page.publish {
+        driver_records.push((staged_key(&page.unit), None));
+        driver_records.push((transfer_key(&page.unit), None));
+        driver_records.push((
+            unit_cut_key(&page.unit),
+            Some(serde_json::to_vec(&(page.unit.clone(), page.target_cut)).unwrap()),
+        ));
+        for ((c, k), v) in staged_rows {
+            row_writes.push((scoped_collection_name(&page.unit, &c), k, Some(v)));
+        }
+        held.insert(page.unit.clone(), page.target_cut);
+        want_attach.remove(&page.unit);
+        published_units.push(page.unit.clone());
+    } else {
+        let buf = StagedUnitBuffer {
+            unit: page.unit.clone(),
+            target_cut: page.target_cut,
+            rows: staged_rows
+                .into_iter()
+                .map(|((c, k), v)| (c, k, v))
+                .collect(),
+        };
+        driver_records.push((
+            staged_key(&page.unit),
+            Some(serde_json::to_vec(&buf).unwrap()),
+        ));
+        if let Some(cur) = &page.next_cursor {
+            driver_records.push((
+                transfer_key(&page.unit),
+                Some(serde_json::to_vec(cur).unwrap()),
+            ));
+            want_attach.remove(&page.unit);
+        }
+    }
+    Ok(())
+}
+
+fn apply_local_overlay(
+    unit: &UnitId,
+    action: &Tier3Action,
+    rows: &mut BTreeMap<(String, String), Vec<u8>>,
+    mut pending: Option<&mut BTreeSet<(String, String)>>,
+) {
+    if let Tier3Action::RowWrite {
+        partition,
+        collection,
+        key,
+        value,
+    } = action
+    {
+        if unit.partition() != Some(partition) {
+            return;
+        }
+        let target = (collection.clone(), key.clone());
+        match value {
+            Some(v) => {
+                rows.insert(target.clone(), v.clone());
+            }
+            None => {
+                rows.remove(&target);
+            }
+        }
+        if let Some(ref mut p) = pending {
+            p.insert(target);
+        }
+    }
+}
+
+fn scoped_collection_name(unit: &UnitId, collection: &str) -> String {
+    format!("{}::{collection}", unit.canonical_key())
+}
+
+fn unit_cut_key(unit: &UnitId) -> String {
+    format!("{REC_T3_UNIT_CUT_PREFIX}{}", unit.canonical_key())
+}
+
+fn readership_key(p: &PartitionId) -> String {
+    format!("{REC_T3_READERSHIP_PREFIX}{}", p.canonical_key())
+}
+
+fn transfer_key(unit: &UnitId) -> String {
+    format!("{REC_T3_TRANSFER_PREFIX}{}", unit.canonical_key())
+}
+
+fn staged_key(unit: &UnitId) -> String {
+    format!("{REC_T3_STAGED_PREFIX}{}", unit.canonical_key())
+}
+
+fn read_json_set<T: for<'de> Deserialize<'de> + Ord>(
+    snap: &impl Snapshot,
+    key: &str,
+) -> Result<BTreeSet<T>, Tier3DriverError> {
+    match snap.get_driver_record(key)? {
+        Some(bytes) => {
+            Ok(serde_json::from_slice(&bytes).map_err(|e| PortError::Corrupt(e.to_string()))?)
+        }
+        None => Ok(BTreeSet::new()),
+    }
+}
+
+fn collect_unit_row_deletes<S: Snapshot>(
+    _snap: &S,
+    _unit: &UnitId,
+) -> Result<Vec<RowWrite>, Tier3DriverError> {
+    // Rows remain scoped by unit key; callers using `Exact3PreviewAdapter` also issue
+    // Phase-A `Mark(Hole)` per `LLP 5000.006 §3.1`.
+    Ok(Vec::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::port::MemoryPort;
+    use snapback6_wire::tier3_wire::{DirectoryDelta, RowDelta, Tier3SyncResponse, UnitDelta};
+
+    #[test]
+    fn ephemeral_mode_suppresses_durability_backpressure_and_refusals_block_act_only() {
+        let port = MemoryPort::new();
+        let limits = Tier3DriverLimits {
+            max_decided_durability: 1,
+            max_kept_refusals: 1,
+            ..Default::default()
+        };
+        let mut drv =
+            Tier3SyncDriver::open_or_init(port, limits, 1, [1u8; 16], "alice", 1, 1).unwrap();
+        let acct_unit = UnitId::PartitionEager(PartitionId::Account("alice".into()));
+
+        // Action #1 accepted in `Ephemeral` mode with `durable_position = 0`!
+        let n1 = drv
+            .act(
+                Tier3Action::RowWrite {
+                    partition: PartitionId::Account("alice".into()),
+                    collection: "notes".into(),
+                    key: "k1".into(),
+                    value: Some(b"v1".to_vec()),
+                },
+                [1; 8],
+            )
+            .unwrap();
+        let req1 = drv.prepare_request().unwrap();
+        let c1 = next_chain(&req1.chain, &[1; 8], &req1.actions[0].action.encode_binary());
+        drv.install_reply(
+            Tier3SyncReply::Ok(Tier3SyncResponse {
+                incarnation: 1,
+                installation: [1u8; 16],
+                base: 0,
+                position: 1,
+                durable_position: 0,
+                durability_mode: DurabilityModeFlag::Ephemeral,
+                frontier: n1,
+                chain: c1,
+                attached_version: 1,
+                attached_digest: req1.attached_digest,
+                outcomes: vec![Tier3Outcome {
+                    number: n1,
+                    accepted: true,
+                    reason: 0,
+                    position: 1,
+                    chain: c1,
+                    written_units: vec![acct_unit.clone()],
+                    server_stamps: Vec::new(),
+                }],
+                directory_deltas: Vec::new(),
+                detached_partitions: Vec::new(),
+                unit_deltas: vec![UnitDelta {
+                    unit: acct_unit.clone(),
+                    cut: 1,
+                    rows: vec![RowDelta {
+                        collection: "notes".into(),
+                        key: "k1".into(),
+                        value: Some(b"v1".to_vec()),
+                    }],
+                }],
+                staged_pages: Vec::new(),
+                deferred_units: Vec::new(),
+            }),
+            None,
+        )
+        .unwrap();
+
+        // Ephemeral mode: decided record pruned immediately because cut caught up AND ephemeral
+        // NEVER triggers DurabilityBackpressure!
+        assert!(drv.decided_actions().unwrap().is_empty());
+        let n2 = drv
+            .act(
+                Tier3Action::RowWrite {
+                    partition: PartitionId::Account("alice".into()),
+                    collection: "notes".into(),
+                    key: "k2".into(),
+                    value: Some(b"v2".to_vec()),
+                },
+                [2; 8],
+            )
+            .unwrap();
+        assert_eq!(n2, 2);
+
+        // Now deliver a refusal -> kept_refusals == max_kept_refusals (1) -> blocks `act()` ONLY!
+        let req2 = drv.prepare_request().unwrap();
+        let c2 = next_chain(&req2.chain, &[2; 8], &req2.actions[0].action.encode_binary());
+        drv.install_reply(
+            Tier3SyncReply::Ok(Tier3SyncResponse {
+                incarnation: 1,
+                installation: [1u8; 16],
+                base: 1,
+                position: 2,
+                durable_position: 0,
+                durability_mode: DurabilityModeFlag::Ephemeral,
+                frontier: n2,
+                chain: c2,
+                attached_version: 1,
+                attached_digest: req2.attached_digest,
+                outcomes: vec![Tier3Outcome {
+                    number: n2,
+                    accepted: false,
+                    reason: reason::FORBIDDEN,
+                    position: 2,
+                    chain: c2,
+                    written_units: Vec::new(),
+                    server_stamps: Vec::new(),
+                }],
+                directory_deltas: Vec::new(),
+                detached_partitions: Vec::new(),
+                unit_deltas: Vec::new(),
+                staged_pages: Vec::new(),
+                deferred_units: Vec::new(),
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            drv.act(
+                Tier3Action::RowWrite {
+                    partition: PartitionId::Account("alice".into()),
+                    collection: "notes".into(),
+                    key: "k3".into(),
+                    value: Some(b"v3".to_vec()),
+                },
+                [3; 8],
+            ),
+            Err(Tier3DriverError::KeptRefusalsCapExceeded)
+        );
+        // Reads & sync MUST still succeed while kept refusals cap is hit (`LLP 5000.006 §5.3`)!
+        assert!(drv.prepare_request().is_ok());
+        assert_eq!(
+            drv.read_unit(&acct_unit, &["notes"], 100).unwrap().rows.len(),
+            1
+        );
+    }
+
+    #[test]
+    fn non_destructive_clock_expiry_reverses_on_clock_step_back_and_family_retired_converts_pending()
+    {
+        let port = MemoryPort::new();
+        let mut drv = Tier3SyncDriver::open_or_init(
+            port,
+            Tier3DriverLimits::default(),
+            1,
+            [2u8; 16],
+            "bob",
+            1,
+            1,
+        )
+        .unwrap();
+        let chat = PartitionId::Root {
+            group: "chats".into(),
+            root_id: "c1".into(),
+        };
+        let chat_u = UnitId::PartitionEager(chat.clone());
+        let req = drv.prepare_request().unwrap();
+        drv.install_reply(
+            Tier3SyncReply::Ok(Tier3SyncResponse {
+                incarnation: 1,
+                installation: [2u8; 16],
+                base: 0,
+                position: 5,
+                durable_position: 5,
+                durability_mode: DurabilityModeFlag::SyncArchive,
+                frontier: 0,
+                chain: req.chain,
+                attached_version: 1,
+                attached_digest: req.attached_digest,
+                outcomes: Vec::new(),
+                directory_deltas: vec![DirectoryDelta {
+                    dir_pos: 5,
+                    partition: chat.clone(),
+                    attached: true,
+                    role: Some(Role::Member),
+                    expires_at: Some(5_000),
+                    order_key: 5,
+                    initial_units: vec![chat_u.clone()],
+                }],
+                detached_partitions: Vec::new(),
+                unit_deltas: Vec::new(),
+                staged_pages: vec![StagedPage {
+                    unit: chat_u.clone(),
+                    target_cut: 5,
+                    page_index: 0,
+                    total_pages: 1,
+                    rows: vec![("msgs".into(), "m1".into(), b"hi".to_vec())],
+                    tombstones: Vec::new(),
+                    next_cursor: None,
+                    restart_required: false,
+                    publish: true,
+                }],
+                deferred_units: Vec::new(),
+            }),
+            None,
+        )
+        .unwrap();
+
+        // At now_ms = 5_000 (expired) -> NotAttached, 0 rows.
+        assert_eq!(
+            drv.read_unit(&chat_u, &["msgs"], 5_000).unwrap().coverage,
+            UnitCoverage::NotAttached
+        );
+        // NTP clock steps back to 4_999 -> rows STILL intact because expiry is non-destructive!
+        let v = drv.read_unit(&chat_u, &["msgs"], 4_999).unwrap();
+        assert_eq!(v.coverage, UnitCoverage::Held);
+        assert_eq!(v.rows.get(&("msgs".into(), "m1".into())), Some(&b"hi".to_vec()));
+
+        // FAMILY_RETIRED converts undecided actions into kept refusals with reason::FAMILY_RETIRED!
+        drv.act(
+            Tier3Action::RowWrite {
+                partition: chat,
+                collection: "msgs".into(),
+                key: "m2".into(),
+                value: Some(b"offline".to_vec()),
+            },
+            [9; 8],
+        )
+        .unwrap();
+        let out = drv
+            .install_reply(
+                Tier3SyncReply::Refused(Tier3Refusal::FamilyRetired {
+                    min_schema_family: 2,
+                }),
+                None,
+            )
+            .unwrap();
+        assert!(matches!(
+            out,
+            Tier3InstallOutcome::Terminal(TerminalState::FamilyRetired {
+                min_schema_family: 2
+            })
+        ));
+        assert!(drv.pending_actions().unwrap().is_empty());
+        let refusals = drv.kept_refusals().unwrap();
+        assert_eq!(refusals.len(), 1);
+        assert_eq!(refusals[0].reason, reason::FAMILY_RETIRED);
+    }
+
+    #[test]
+    fn chain_equality_restore_preserves_pre_d_and_records_changed_verdict_durably() {
+        let port = MemoryPort::new();
+        let mut drv = Tier3SyncDriver::open_or_init(
+            port,
+            Tier3DriverLimits::default(),
+            1,
+            [3u8; 16],
+            "alice",
+            1,
+            1,
+        )
+        .unwrap();
+        let acct = PartitionId::Account("alice".into());
+        let acct_u = UnitId::PartitionEager(acct.clone());
+
+        let n1 = drv
+            .act(
+                Tier3Action::RowWrite {
+                    partition: acct.clone(),
+                    collection: "notes".into(),
+                    key: "k1".into(),
+                    value: Some(b"durable".to_vec()),
+                },
+                [1; 8],
+            )
+            .unwrap();
+        let n2 = drv
+            .act(
+                Tier3Action::RowWrite {
+                    partition: acct,
+                    collection: "notes".into(),
+                    key: "k2".into(),
+                    value: Some(b"lost".to_vec()),
+                },
+                [2; 8],
+            )
+            .unwrap();
+        let req1 = drv.prepare_request().unwrap();
+        let c1 = next_chain(&req1.chain, &[1; 8], &req1.actions[0].action.encode_binary());
+        let c2 = next_chain(&c1, &[2; 8], &req1.actions[1].action.encode_binary());
+        // Both decided at pos 1 & 2, ONLY pos 1 reached durable_position `D = 1`!
+        drv.install_reply(
+            Tier3SyncReply::Ok(Tier3SyncResponse {
+                incarnation: 1,
+                installation: [3u8; 16],
+                base: 0,
+                position: 2,
+                durable_position: 1,
+                durability_mode: DurabilityModeFlag::AsyncArchive,
+                frontier: 2,
+                chain: c2,
+                attached_version: 1,
+                attached_digest: req1.attached_digest,
+                outcomes: vec![
+                    Tier3Outcome {
+                        number: n1,
+                        accepted: true,
+                        reason: 0,
+                        position: 1,
+                        chain: c1,
+                        written_units: vec![acct_u.clone()],
+                        server_stamps: Vec::new(),
+                    },
+                    Tier3Outcome {
+                        number: n2,
+                        accepted: true,
+                        reason: 0,
+                        position: 2,
+                        chain: c2,
+                        written_units: vec![acct_u.clone()],
+                        server_stamps: Vec::new(),
+                    },
+                ],
+                directory_deltas: Vec::new(),
+                detached_partitions: Vec::new(),
+                unit_deltas: Vec::new(),
+                staged_pages: Vec::new(),
+                deferred_units: Vec::new(),
+            }),
+            None,
+        )
+        .unwrap();
+
+        // Server crashes & restores to D=1 (frontier=1, chain=c1) under incarnation=2!
+        let rest = drv
+            .install_reply(
+                Tier3SyncReply::Refused(Tier3Refusal::WrongIncarnation {
+                    server_incarnation: 2,
+                    restored_frontier: 1,
+                    restored_chain: c1,
+                    preserved_verdicts: Vec::new(),
+                }),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            rest,
+            Tier3InstallOutcome::ServerRestored {
+                new_incarnation: 2,
+                preserved_frontier: 1,
+                requeued_post_d: 1,
+            }
+        );
+
+        // Next request replays ONLY #2 (never renumbering #1!) and suppose #2 is now refused ->
+        // driver MUST persist a durable `sb6/changed_verdicts/` record!
+        let req2 = drv.prepare_request().unwrap();
+        assert_eq!(req2.first_number, 2);
+        assert_eq!(req2.actions.len(), 1);
+        let out2 = drv
+            .install_reply(
+                Tier3SyncReply::Ok(Tier3SyncResponse {
+                    incarnation: 2,
+                    installation: [3u8; 16],
+                    base: 0,
+                    position: 2,
+                    durable_position: 2,
+                    durability_mode: DurabilityModeFlag::SyncArchive,
+                    frontier: 2,
+                    chain: c2,
+                    attached_version: 1,
+                    attached_digest: req2.attached_digest,
+                    outcomes: vec![Tier3Outcome {
+                        number: 2,
+                        accepted: false,
+                        reason: reason::FORBIDDEN,
+                        position: 2,
+                        chain: c2,
+                        written_units: Vec::new(),
+                        server_stamps: Vec::new(),
+                    }],
+                    directory_deltas: Vec::new(),
+                    detached_partitions: Vec::new(),
+                    unit_deltas: Vec::new(),
+                    staged_pages: Vec::new(),
+                    deferred_units: Vec::new(),
+                }),
+                None,
+            )
+            .unwrap();
+        assert!(matches!(
+            out2,
+            Tier3InstallOutcome::Applied {
+                changed_verdicts: 1,
+                ..
+            }
+        ));
+        let cvs = drv.changed_verdicts().unwrap();
+        assert_eq!(cvs.len(), 1);
+        assert_eq!(cvs[0].number, 2);
+        assert!(cvs[0].prior_accepted);
+        assert!(!cvs[0].new_accepted);
+    }
+}

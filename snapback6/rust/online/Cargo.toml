@@ -10,3 +10,6 @@ description = "Zero-replica pure-Rust online client for Snapback 6: public cache
 snapback6-wire = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+webpki-roots.workspace = true

@@ -1,0 +1,43 @@
+{
+ "documents": [
+  "llp/5000.006-device-half-multi-partition-store-and-coverage.spec.md",
+  "llp/5000.007-unified-tier3-server-hints-releases-rules-worker.rfc.md"
+ ],
+ "revision": "draft-pass1 (2026-12-05)",
+ "pass": 1,
+ "date": "2026-12-05",
+ "brief": "llp/reviews/5000.006-007.panel.pass1.brief.md",
+ "redacted": "author lines removed in review packet; all 5 received outputs stored verbatim",
+ "seats": [
+  {
+   "seat": "neon",
+   "status": "received",
+   "how": "agy -p, gemini-4-neon-xhigh, effort xhigh, --mode plan --sandbox",
+   "output_sha256": "8457f9f21b9d8e6cf1cd89680d7ec76cc9a364d7e0c8e147700ec39fec8f651b"
+  },
+  {
+   "seat": "fable",
+   "status": "received",
+   "how": "claude -p, fable, effort xhigh, read tools only",
+   "output_sha256": "1fef53ca3ae0c75149aba690dddce03455652a0f487193647ca9678fe973a2dd"
+  },
+  {
+   "seat": "astra",
+   "status": "received",
+   "how": "codex exec, gpt-6-astra, reasoning max, read-only sandbox",
+   "output_sha256": "7e1f5b186eb50f96cdff8bd24b12c78732985fe08f8cee692fb82ce877687836"
+  },
+  {
+   "seat": "opus",
+   "status": "received",
+   "how": "claude -p, opus, effort xhigh, read tools only",
+   "output_sha256": "a08bfde440745e5113d9beb01831650006e97d6df11fd768952783a2ef1e897c"
+  },
+  {
+   "seat": "grok",
+   "status": "received",
+   "how": "grok -p, grok-4.7, effort xhigh, read-only prompt",
+   "output_sha256": "059cf51ba87079f00783b84fabf2d024a3367f72e4e41e22e436178c40c2ef9c"
+  }
+ ]
+}

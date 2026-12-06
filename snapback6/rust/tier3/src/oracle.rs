@@ -1,18 +1,22 @@
 //! Tier-3 device model, world-visible conformance oracle (`LLP 5000` §8.3–§8.5,
-//! `LLP 5000.000` P1–P15), disclosure non-interference checks (`LLP 5000` §8.4),
-//! seeded wrong-version negative controls, and `LLP 5000` §9 speed budget tests.
+//! `LLP 5000.000` P1–P15, `LLP 5000.006`, `LLP 5000.007 D1–D3`), disclosure
+//! non-interference checks (`LLP 5000` §8.4), seeded wrong-version negative controls,
+//! and `LLP 5000` §9 speed budget tests.
 //!
 //! `#![forbid(unsafe_code)]`.
 
 // @ref LLP 5000#83-the-oracle-and-what-it-may-not-read — world-visible oracle verifying P1–P15 and §8.4 disclosure
+// @ref LLP 5000.006#22-finite-stateless-keyset-transfers--append-only-sealed-segments — tests finite keyset transfer liveness under continuous writes
+// @ref LLP 5000.006#5-settled-resolutions-of-llp-5000000-7 — verifies chain-equality restore reconciliation without renumbering
 use std::collections::{BTreeMap, BTreeSet};
 
-use snapback6_wire::{Chain, Installation, Salt, genesis_chain, next_chain};
+use snapback6_wire::{Chain, Digest32, Installation, Salt, genesis_chain, next_chain};
 
 use crate::reference::ReferenceTier3Server;
 use crate::types::{
-    PartitionId, StagedPage, Tier3Action, Tier3Outcome, Tier3Refusal, Tier3SubmittedAction,
-    Tier3SyncReply, Tier3SyncRequest, UnitId,
+    DEFAULT_MAX_REPLY_BYTES, DurabilityModeFlag, PartitionId, StagedPage, Tier3Action,
+    Tier3Outcome, Tier3Refusal, Tier3SubmittedAction, Tier3SyncReply, Tier3SyncRequest,
+    TransferCursor, UnitId, attached_units_digest,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,24 +55,39 @@ pub struct ChangedOutcomeReport {
     pub action: Tier3Action,
 }
 
-/// Device-side Tier-3 driver model honoring `LLP 5000.000` P1–P15.
+/// Device-side Tier-3 driver model honoring `LLP 5000.000` P1–P15 and `LLP 5000.006`.
 #[derive(Clone, Debug)]
 pub struct Tier3DeviceClient {
     pub account_id: String,
     pub incarnation: u64,
     pub installation: Installation,
+    pub schema_family: u32,
+    pub schema_revision: u32,
     pub l: u64,
     pub f: u64,
     pub c: u64,
     pub d: u64,
+    pub durability_mode: DurabilityModeFlag,
+    /// Chain at `f` (i.e. before submitting `first_number = f + 1`).
+    pub frontier_chain: Chain,
+    /// Tip chain at `l`.
     pub chain: Chain,
+    /// Historical chains by action number for chain-equality restore reconciliation (`LLP 5000.006 §5.5`).
+    chain_by_number: BTreeMap<u64, Chain>,
+    /// Server-acknowledged attached-set version (`LLP 5000.007 D1.2`).
+    pub attached_version: u64,
+    pub attached_digest: Digest32,
+    need_resync_attached: bool,
     undecided: BTreeMap<u64, Tier3SubmittedAction>,
     decided: BTreeMap<u64, DecidedRecordEntry>,
     held: BTreeMap<UnitId, HeldUnit>,
     staged: BTreeMap<UnitId, (u64, RowMap)>,
+    transfers: BTreeMap<UnitId, TransferCursor>,
     want_attach: BTreeSet<UnitId>,
     want_release: BTreeSet<UnitId>,
+    deferred_units: BTreeSet<UnitId>,
     readership_expires_at: BTreeMap<PartitionId, Option<i64>>,
+    pub max_reply_bytes: u32,
     pub restored_reports: usize,
     pub copied_store_reports: usize,
     pub changed_outcome_reports: Vec<ChangedOutcomeReport>,
@@ -87,22 +106,36 @@ impl Tier3DeviceClient {
                 rows: BTreeMap::new(),
             },
         );
+        let genesis = genesis_chain(&installation, incarnation);
+        let held_vec: Vec<UnitId> = held.keys().cloned().collect();
+        let digest = attached_units_digest(&held_vec);
         Self {
             account_id: acct,
             incarnation,
             installation,
+            schema_family: 1,
+            schema_revision: 1,
             l: 0,
             f: 0,
             c: 0,
             d: 0,
-            chain: genesis_chain(&installation, incarnation),
+            durability_mode: DurabilityModeFlag::AsyncArchive,
+            frontier_chain: genesis,
+            chain: genesis,
+            chain_by_number: BTreeMap::from([(0, genesis)]),
+            attached_version: 0,
+            attached_digest: digest,
+            need_resync_attached: true,
             undecided: BTreeMap::new(),
             decided: BTreeMap::new(),
             held,
             staged: BTreeMap::new(),
+            transfers: BTreeMap::new(),
             want_attach: BTreeSet::new(),
             want_release: BTreeSet::new(),
+            deferred_units: BTreeSet::new(),
             readership_expires_at: BTreeMap::new(),
+            max_reply_bytes: DEFAULT_MAX_REPLY_BYTES,
             restored_reports: 0,
             copied_store_reports: 0,
             changed_outcome_reports: Vec::new(),
@@ -112,8 +145,9 @@ impl Tier3DeviceClient {
 
     pub fn act(&mut self, action: Tier3Action, salt: Salt) -> u64 {
         let num = self.l + 1;
-        let op_bytes = action.encode();
+        let op_bytes = action.encode_binary();
         self.chain = next_chain(&self.chain, &salt, &op_bytes);
+        self.chain_by_number.insert(num, self.chain);
         self.l = num;
         self.undecided
             .insert(num, Tier3SubmittedAction { salt, action });
@@ -128,8 +162,11 @@ impl Tier3DeviceClient {
     pub fn release(&mut self, unit: UnitId) {
         self.want_attach.remove(&unit);
         self.staged.remove(&unit);
+        self.transfers.remove(&unit);
         self.held.remove(&unit);
         self.want_release.insert(unit);
+        let held_vec: Vec<UnitId> = self.held.keys().cloned().collect();
+        self.attached_digest = attached_units_digest(&held_vec);
     }
 
     pub fn held_units(&self) -> Vec<UnitId> {
@@ -137,7 +174,11 @@ impl Tier3DeviceClient {
     }
 
     pub fn has_staged(&self, unit: &UnitId) -> bool {
-        self.staged.contains_key(unit)
+        self.staged.contains_key(unit) || self.transfers.contains_key(unit)
+    }
+
+    pub fn unit_cut(&self, unit: &UnitId) -> Option<u64> {
+        self.held.get(unit).map(|h| h.cut)
     }
 
     /// `LLP 5000.000` P6 + P12 + P15 read of one unit at explicit local `now_ms`.
@@ -198,16 +239,36 @@ impl Tier3DeviceClient {
             .range(first_number..)
             .map(|(_, a)| a.clone())
             .collect();
+        let held_vec: Vec<UnitId> = self.held.keys().cloned().collect();
+        let digest = attached_units_digest(&held_vec);
+        let behind_units: Vec<(UnitId, u64)> = self
+            .held
+            .iter()
+            .filter(|(_, h)| h.cut < self.c)
+            .map(|(u, h)| (u.clone(), h.cut))
+            .collect();
+        let attached_units = if self.need_resync_attached || self.attached_version == 0 {
+            held_vec
+        } else {
+            Vec::new()
+        };
         Tier3SyncRequest {
             incarnation: self.incarnation,
             installation: self.installation,
+            schema_family: self.schema_family,
+            schema_revision: self.schema_revision,
             base: self.c,
             first_number,
-            chain: self.chain,
-            attached_units: self.held.keys().cloned().collect(),
+            chain: self.frontier_chain,
+            attached_version: self.attached_version,
+            attached_digest: digest,
+            behind_units,
+            attached_units,
             want_attach: self.want_attach.iter().cloned().collect(),
             want_release: self.want_release.iter().cloned().collect(),
-            page_rows_limit: page_rows_limit.max(1),
+            transfers: self.transfers.values().cloned().collect(),
+            max_reply_bytes: self.max_reply_bytes,
+            page_rows_limit: page_rows_limit.max(1) as u32,
             actions,
         }
     }
@@ -219,12 +280,121 @@ impl Tier3DeviceClient {
         new_installation_if_copied: Option<Installation>,
     ) -> Result<(), String> {
         match reply {
-            Tier3SyncReply::Refused(Tier3Refusal::WrongIncarnation { server_incarnation }) => {
-                // P13: server restored under a strictly new incarnation!
+            Tier3SyncReply::Refused(Tier3Refusal::AttachedResyncRequired { .. }) => {
+                self.need_resync_attached = true;
+                self.attached_version = 0;
+                Ok(())
+            }
+            Tier3SyncReply::Refused(Tier3Refusal::WrongIncarnation {
+                server_incarnation,
+                restored_frontier,
+                restored_chain,
+                preserved_verdicts,
+            }) => {
+                // P13 + LLP 5000.006 §5.5: server restored under a strictly new incarnation!
                 if *server_incarnation == self.incarnation {
-                    return Err("P13 violation: WrongIncarnation carried identical incarnation".into());
+                    return Err(
+                        "P13 violation: WrongIncarnation carried identical incarnation".into(),
+                    );
                 }
                 self.restored_reports += 1;
+
+                // Chain-equality reconciliation (`LLP 5000.006 §5.5`):
+                // If the server preserved `restored_frontier > 0`, verify that OUR chain at
+                // `restored_frontier` matches `restored_chain`!
+                if *restored_frontier > 0 {
+                    let local_chain_match = self
+                        .chain_by_number
+                        .get(restored_frontier)
+                        .is_some_and(|c| c == restored_chain);
+                    if !local_chain_match {
+                        // Divergent chain after restore -> P14 copied-store fork!
+                        let new_inst = new_installation_if_copied.ok_or(
+                            "P14: restore chain divergence requires fresh installation id",
+                        )?;
+                        self.copied_store_reports += 1;
+                        let replay_undecided: Vec<Tier3SubmittedAction> =
+                            self.undecided.values().cloned().collect();
+                        self.incarnation = *server_incarnation;
+                        self.installation = new_inst;
+                        self.c = 0;
+                        self.d = 0;
+                        self.f = 0;
+                        self.l = 0;
+                        let genesis = genesis_chain(&new_inst, self.incarnation);
+                        self.frontier_chain = genesis;
+                        self.chain = genesis;
+                        self.chain_by_number = BTreeMap::from([(0, genesis)]);
+                        self.undecided.clear();
+                        self.decided.clear();
+                        self.staged.clear();
+                        self.transfers.clear();
+                        self.attached_version = 0;
+                        self.need_resync_attached = true;
+                        for h in self.held.values_mut() {
+                            h.cut = 0;
+                            h.rows.clear();
+                        }
+                        for (i, mut sub) in replay_undecided.into_iter().enumerate() {
+                            sub.salt[0] ^= 0x5A;
+                            sub.salt[7] = sub.salt[7].wrapping_add((i as u8) + 1);
+                            self.act(sub.action, sub.salt);
+                        }
+                        return Ok(());
+                    }
+
+                    // Matching chain! Preserve verdicts `<= restored_frontier` without renumbering!
+                    for pv in preserved_verdicts {
+                        if let Some(sub) = self.undecided.remove(&pv.number) {
+                            self.decided.insert(
+                                pv.number,
+                                DecidedRecordEntry {
+                                    action: sub,
+                                    outcome: pv.clone(),
+                                },
+                            );
+                        }
+                    }
+                    // Anything decided strictly above `restored_frontier` was lost in the crash:
+                    // move it back to undecided keeping the EXACT same action numbers & salts!
+                    let lost_nums: Vec<u64> = self
+                        .decided
+                        .range((restored_frontier + 1)..)
+                        .map(|(&n, _)| n)
+                        .collect();
+                    for n in lost_nums {
+                        if let Some(entry) = self.decided.remove(&n) {
+                            self.undecided.insert(n, entry.action);
+                        }
+                    }
+
+                    self.incarnation = *server_incarnation;
+                    self.f = *restored_frontier;
+                    self.frontier_chain = *restored_chain;
+                    self.c = 0;
+                    self.d = 0;
+                    self.staged.clear();
+                    self.transfers.clear();
+                    self.attached_version = 0;
+                    self.need_resync_attached = true;
+                    for h in self.held.values_mut() {
+                        h.cut = 0;
+                        h.rows.clear();
+                    }
+                    // Rebuild `chain` & `chain_by_number` from `restored_frontier` onward.
+                    self.chain = self.frontier_chain;
+                    self.chain_by_number.retain(|&n, _| n <= *restored_frontier);
+                    let tail_nums: Vec<u64> = self.undecided.keys().copied().collect();
+                    for n in tail_nums {
+                        let sub = &self.undecided[&n];
+                        self.chain = next_chain(&self.chain, &sub.salt, &sub.action.encode_binary());
+                        self.chain_by_number.insert(n, self.chain);
+                        self.l = self.l.max(n);
+                    }
+                    return Ok(());
+                }
+
+                // `restored_frontier == 0`: full clean replay under the new incarnation.
                 let replay_decided: Vec<(u64, DecidedRecordEntry)> = self
                     .decided
                     .iter()
@@ -238,10 +408,16 @@ impl Tier3DeviceClient {
                 self.d = 0;
                 self.f = 0;
                 self.l = 0;
-                self.chain = genesis_chain(&self.installation, self.incarnation);
+                let genesis = genesis_chain(&self.installation, self.incarnation);
+                self.frontier_chain = genesis;
+                self.chain = genesis;
+                self.chain_by_number = BTreeMap::from([(0, genesis)]);
                 self.undecided.clear();
                 self.decided.clear();
                 self.staged.clear();
+                self.transfers.clear();
+                self.attached_version = 0;
+                self.need_resync_attached = true;
                 for h in self.held.values_mut() {
                     h.cut = 0;
                     h.rows.clear();
@@ -275,10 +451,16 @@ impl Tier3DeviceClient {
                 self.d = 0;
                 self.f = 0;
                 self.l = 0;
-                self.chain = genesis_chain(&new_inst, self.incarnation);
+                let genesis = genesis_chain(&new_inst, self.incarnation);
+                self.frontier_chain = genesis;
+                self.chain = genesis;
+                self.chain_by_number = BTreeMap::from([(0, genesis)]);
                 self.undecided.clear();
                 self.decided.clear();
                 self.staged.clear();
+                self.transfers.clear();
+                self.attached_version = 0;
+                self.need_resync_attached = true;
                 for (i, mut sub) in remaining.into_iter().enumerate() {
                     // Fresh salt so the new installation never aliases the sibling copy!
                     sub.salt[0] ^= 0xA5;
@@ -296,7 +478,10 @@ impl Tier3DeviceClient {
                 if resp.base != self.c {
                     return Err(format!("P11: base {} != local C {}", resp.base, self.c));
                 }
-                if resp.position < self.c || resp.durable_position < self.d || resp.frontier < self.f {
+                if resp.position < self.c
+                    || resp.durable_position < self.d
+                    || resp.frontier < self.f
+                {
                     return Err("P8: monotonic cursor regressed".into());
                 }
                 if resp.durable_position > resp.position {
@@ -307,11 +492,17 @@ impl Tier3DeviceClient {
                 let mut next = self.clone();
                 next.c = resp.position;
                 next.d = resp.durable_position;
+                next.durability_mode = resp.durability_mode;
                 next.f = resp.frontier;
+                next.frontier_chain = resp.chain;
+                next.attached_version = resp.attached_version;
+                next.attached_digest = resp.attached_digest;
+                next.need_resync_attached = false;
                 next.want_release.clear();
 
-                // Record verdicts & trim decided record at or below D when held units caught up.
+                // Record verdicts & update historical chain table.
                 for out in &resp.outcomes {
+                    next.chain_by_number.insert(out.number, out.chain);
                     if let Some(sub) = next.undecided.remove(&out.number) {
                         next.decided.insert(
                             out.number,
@@ -332,6 +523,7 @@ impl Tier3DeviceClient {
                         next.readership_expires_at.remove(&dd.partition);
                         next.held.retain(|u, _| u.partition() != Some(&dd.partition));
                         next.staged.retain(|u, _| u.partition() != Some(&dd.partition));
+                        next.transfers.retain(|u, _| u.partition() != Some(&dd.partition));
                         next.want_attach.retain(|u| u.partition() != Some(&dd.partition));
                     }
                 }
@@ -341,6 +533,7 @@ impl Tier3DeviceClient {
                     next.readership_expires_at.remove(p);
                     next.held.retain(|u, _| u.partition() != Some(p));
                     next.staged.retain(|u, _| u.partition() != Some(p));
+                    next.transfers.retain(|u, _| u.partition() != Some(p));
                     next.want_attach.retain(|u| u.partition() != Some(p));
                 }
 
@@ -354,7 +547,10 @@ impl Tier3DeviceClient {
                         for rd in &ud.rows {
                             match &rd.value {
                                 Some(v) => {
-                                    h.rows.insert((rd.collection.clone(), rd.key.clone()), v.clone());
+                                    h.rows.insert(
+                                        (rd.collection.clone(), rd.key.clone()),
+                                        v.clone(),
+                                    );
                                 }
                                 None => {
                                     h.rows.remove(&(rd.collection.clone(), rd.key.clone()));
@@ -363,11 +559,13 @@ impl Tier3DeviceClient {
                         }
                     }
                 }
-                // Advance cut of unchanged still-attached units to `C`!
+                // Advance cut of unchanged (non-deferred!) still-attached units to `C`!
                 let delta_units: BTreeSet<&UnitId> =
                     resp.unit_deltas.iter().map(|u| &u.unit).collect();
+                let deferred_set: BTreeSet<&UnitId> = resp.deferred_units.iter().collect();
+                next.deferred_units = resp.deferred_units.iter().cloned().collect();
                 for (u, h) in &mut next.held {
-                    if !delta_units.contains(u) {
+                    if !delta_units.contains(u) && !deferred_set.contains(u) {
                         h.cut = resp.position;
                     }
                 }
@@ -377,10 +575,15 @@ impl Tier3DeviceClient {
                     apply_staged_page(&mut next, page);
                 }
 
-                // Trim decided record entries whose decision <= D and every held unit cut >= decision.
+                // Dual-pin pruning: keep decided records until BOTH `position <= D` (unless
+                // ephemeral) AND every held unit has caught up (`min_cut >= position`).
                 let min_cut = next.held.values().map(|h| h.cut).min().unwrap_or(next.c);
-                next.decided
-                    .retain(|_, e| e.outcome.position > next.d || e.outcome.position > min_cut);
+                next.decided.retain(|_, e| {
+                    let durability_pin = next.durability_mode != DurabilityModeFlag::Ephemeral
+                        && e.outcome.position > next.d;
+                    let cut_pin = e.outcome.position > min_cut;
+                    durability_pin || cut_pin
+                });
 
                 *self = next;
                 Ok(())
@@ -390,20 +593,33 @@ impl Tier3DeviceClient {
 }
 
 fn apply_staged_page(client: &mut Tier3DeviceClient, page: &StagedPage) {
+    if page.restart_required {
+        client.staged.remove(&page.unit);
+        client.transfers.remove(&page.unit);
+        client.want_attach.insert(page.unit.clone());
+        return;
+    }
     let entry = client
         .staged
         .entry(page.unit.clone())
         .or_insert_with(|| (page.target_cut, BTreeMap::new()));
-    if entry.0 != page.target_cut {
-        entry.0 = page.target_cut;
-        entry.1.clear();
-    }
+    entry.0 = page.target_cut;
     for (c, k, v) in &page.rows {
         entry.1.insert((c.clone(), k.clone()), v.clone());
     }
+    for (c, k) in &page.tombstones {
+        entry.1.remove(&(c.clone(), k.clone()));
+    }
     if page.publish {
         let (cut, rows) = client.staged.remove(&page.unit).unwrap();
+        client.transfers.remove(&page.unit);
+        if cut < client.c {
+            client.deferred_units.insert(page.unit.clone());
+        }
         client.held.insert(page.unit.clone(), HeldUnit { cut, rows });
+        client.want_attach.remove(&page.unit);
+    } else if let Some(cur) = &page.next_cursor {
+        client.transfers.insert(page.unit.clone(), cur.clone());
         client.want_attach.remove(&page.unit);
     }
 }
@@ -457,7 +673,9 @@ pub fn verify_world_promises(
         let view = client.read_unit(&unit, now_ms);
         if let Some(p) = unit.partition() {
             // P12: viewer must be authorized to read every partition whose rows it exposes!
-            if !server.can_read(&client.account_id, p, now_ms) && view.coverage != Coverage::NotAttached {
+            if !server.can_read(&client.account_id, p, now_ms)
+                && view.coverage != Coverage::NotAttached
+            {
                 return Err(format!(
                     "P12 violation: viewer `{}` still holds readable unit {:?} after losing readership",
                     client.account_id, unit
@@ -470,7 +688,7 @@ pub fn verify_world_promises(
             && client.l == client.f
             && view.coverage == Coverage::Held
         {
-            let expected = server.snapshot_unit_rows(&unit);
+            let expected = server.snapshot_unit_rows_for(&client.account_id, &unit, now_ms);
             if view.rows != expected {
                 return Err(format!(
                     "P6/P7 violation on {:?}: client rows {:?} != server rows {:?}",
@@ -478,8 +696,9 @@ pub fn verify_world_promises(
                 ));
             }
         }
-        // P7 single-cut check: an attached unit's cut must match `client.c` when coverage == Held.
+        // P7 single-cut check: an attached non-deferred unit's cut MUST match `client.c`!
         if let Some(h) = client.held.get(&unit)
+            && !client.deferred_units.contains(&unit)
             && h.cut != client.c
             && client.c == server.position()
         {
@@ -495,8 +714,13 @@ pub fn verify_world_promises(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sqlite::Tier3SqlServer;
-    use crate::types::{LazyCollectionConfig, Role, SeededFault, Tier3GroupSpec, Tier3Schema};
+    use crate::sqlite::{Tier3SqlServer, build_reply_from_wal_snapshot};
+    use crate::types::{
+        CanonicalTier3Wire, DEFAULT_MAX_UNIT_BYTES, LazyCollectionConfig, MaintainedRootField,
+        Role, SeededFault, Tier3GroupSpec, Tier3Schema,
+    };
+    use rusqlite::{Connection, OpenFlags};
+    use snapback6_wire::row::{FieldValue, Row};
     use std::time::Instant;
 
     fn chat_schema() -> Tier3Schema {
@@ -512,8 +736,14 @@ mod tests {
                     LazyCollectionConfig {
                         hold_newest: 1,
                         segment_capacity: 2,
+                        max_unit_bytes: DEFAULT_MAX_UNIT_BYTES,
                     },
                 )]),
+                maintained_root_fields: vec![MaintainedRootField {
+                    root_field_number: 5,
+                    source_collection: "messages".into(),
+                    source_field_number: 4,
+                }],
             },
         );
         groups.insert(
@@ -523,9 +753,33 @@ mod tests {
                 by_root: true,
                 through_parent: Some("chats".into()),
                 lazy_collections: BTreeMap::new(),
+                maintained_root_fields: Vec::new(),
             },
         );
-        Tier3Schema { groups }
+        Tier3Schema {
+            groups,
+            release: None,
+        }
+    }
+
+    fn sync_both(
+        ref_srv: &mut ReferenceTier3Server,
+        sql_srv: &mut Tier3SqlServer,
+        client: &mut Tier3DeviceClient,
+        now_ms: i64,
+        page_limit: usize,
+    ) -> Tier3SyncReply {
+        let req = client.prepare_request(page_limit);
+        let r1 = ref_srv.handle_sync(&client.account_id, now_ms, &req);
+        let r2 = sql_srv.handle_sync(&client.account_id, now_ms, &req).unwrap();
+        assert_eq!(
+            r1.encode_canonical(),
+            r2.encode_canonical(),
+            "Reference and SQLite replies MUST be byte-for-byte identical!\nref={r1:#?}\nsql={r2:#?}"
+        );
+        client.install_reply(&r1, None).unwrap();
+        verify_world_promises(ref_srv, client, now_ms).unwrap();
+        r1
     }
 
     #[test]
@@ -543,23 +797,6 @@ mod tests {
 
         let mut alice = Tier3DeviceClient::new("alice", 1, alice_inst);
         let mut bob = Tier3DeviceClient::new("bob", 1, bob_inst);
-
-        let sync_both = |ref_srv: &mut ReferenceTier3Server,
-                         sql_srv: &mut Tier3SqlServer,
-                         client: &mut Tier3DeviceClient,
-                         now_ms: i64| {
-            let req = client.prepare_request(1);
-            let r1 = ref_srv.handle_sync(&client.account_id, now_ms, &req);
-            let r2 = sql_srv.handle_sync(&client.account_id, now_ms, &req).unwrap();
-            assert_eq!(
-                r1.encode_canonical(),
-                r2.encode_canonical(),
-                "Reference and SQLite replies MUST be byte-for-byte identical!"
-            );
-            client.install_reply(&r1, None).unwrap();
-            verify_world_promises(ref_srv, client, now_ms).unwrap();
-            r1
-        };
 
         let chat_p = PartitionId::Root {
             group: "chats".into(),
@@ -606,14 +843,16 @@ mod tests {
             },
             [4; 8],
         );
-        let r = sync_both(&mut ref_srv, &mut sql_srv, &mut alice, 1_000);
+        let r = sync_both(&mut ref_srv, &mut sql_srv, &mut alice, 1_000, 1);
         if let Tier3SyncReply::Ok(resp) = r {
             assert!(resp.outcomes[0].accepted);
             assert!(resp.outcomes[1].accepted);
             assert!(resp.outcomes[2].accepted);
-            assert!(!resp.outcomes[3].accepted, "last-owner guard MUST refuse sole-owner revoke!");
+            assert!(
+                !resp.outcomes[3].accepted,
+                "last-owner guard MUST refuse sole-owner revoke!"
+            );
         }
-        // Assert SQLite statements per decided row <= 22 (`LLP 5000` §9)!
         assert!(
             sql_srv.last_decision_statements() <= 22,
             "decision statements {} exceeded 22",
@@ -621,20 +860,30 @@ mod tests {
         );
 
         // 2. Write 3 messages into lazy `messages` (segment_capacity = 2) -> splits into seg 0 (2 rows) + seg 1 (1 row)!
+        //    Also write an eager row into thread t1 (`PartitionEager` is disjoint from `AccountRoots`!).
         for i in 0..3u8 {
             alice.act(
                 Tier3Action::RowWrite {
                     partition: chat_p.clone(),
                     collection: "messages".into(),
                     key: format!("m{i}"),
-                    value: vec![i + 10].into(),
+                    value: Some(vec![i + 10]),
                 },
                 [10 + i; 8],
             );
         }
-        sync_both(&mut ref_srv, &mut sql_srv, &mut alice, 1_100);
+        alice.act(
+            Tier3Action::RowWrite {
+                partition: thread_p.clone(),
+                collection: "replies".into(),
+                key: "r1".into(),
+                value: Some(b"First reply".to_vec()),
+            },
+            [14; 8],
+        );
+        sync_both(&mut ref_srv, &mut sql_srv, &mut alice, 1_100, 1);
 
-        // 3. Bob syncs, sees `c1` directory entry, attaches seg 0 in 1-row bounded staged pages (`P15`),
+        // 3. Bob syncs, attaches AccountRoots, seg 0 in 1-row bounded staged pages (`P15`),
         //    AND can read child thread `t1` via `through` parent inheritance!
         let seg0 = UnitId::Segment {
             partition: chat_p.clone(),
@@ -642,11 +891,12 @@ mod tests {
             segment_index: 0,
         };
         let thread_eager = UnitId::PartitionEager(thread_p.clone());
+        bob.attach(UnitId::AccountRoots);
         bob.attach(seg0.clone());
         bob.attach(thread_eager.clone());
 
         // Page 0 of seg0 (1 of 2 rows): seg0 MUST still report NotAttached (staged is invisible per P15)!
-        sync_both(&mut ref_srv, &mut sql_srv, &mut bob, 1_200);
+        sync_both(&mut ref_srv, &mut sql_srv, &mut bob, 1_200, 1);
         assert!(bob.has_staged(&seg0));
         assert_eq!(bob.read_unit(&seg0, 1_200).coverage, Coverage::NotAttached);
         // Thread eager unit only had 1 row -> already published via `through` inheritance!
@@ -654,24 +904,35 @@ mod tests {
         assert_eq!(
             bob.read_unit(&thread_eager, 1_200)
                 .rows
-                .get(&("threads".into(), "t1".into())),
-            Some(&b"Thread 1".to_vec())
+                .get(&("replies".into(), "r1".into())),
+            Some(&b"First reply".to_vec())
         );
 
-        // Page 1 of seg0 (2 of 2 rows): publishes atomically!
-        sync_both(&mut ref_srv, &mut sql_srv, &mut bob, 1_300);
+        // Page 1 of seg0 & AccountRoots: publishes atomically!
+        sync_both(&mut ref_srv, &mut sql_srv, &mut bob, 1_300, 1);
         assert!(!bob.has_staged(&seg0));
         let seg0_view = bob.read_unit(&seg0, 1_300);
         assert_eq!(seg0_view.coverage, Coverage::Held);
         assert_eq!(seg0_view.rows.len(), 2);
 
+        // Disjoint AccountRoots check: roots live in `AccountRoots`, NOT in `PartitionEager`!
+        let roots_view = bob.read_unit(&UnitId::AccountRoots, 1_300);
+        assert_eq!(roots_view.coverage, Coverage::Held);
+        assert_eq!(
+            roots_view.rows.get(&("chats".into(), "c1".into())),
+            Some(&b"Room 1".to_vec())
+        );
+        assert_eq!(
+            roots_view.rows.get(&("threads".into(), "t1".into())),
+            Some(&b"Thread 1".to_vec())
+        );
+
         // 4. P12 local readership expiry suppression with ZERO network call!
-        //    Bob's membership expires at 5_000 -> reading at now_ms = 5_000 returns NotAttached / 0 rows!
         let expired_view = bob.read_unit(&seg0, 5_000);
         assert_eq!(expired_view.coverage, Coverage::NotAttached);
         assert!(expired_view.rows.is_empty());
 
-        // 5. Alice explicitly revokes Bob -> Bob's next sync detaches `c1` atomically (`P12`)!
+        // 5. Alice explicitly revokes Bob -> Bob's next sync detaches `c1` and `t1` atomically (`P12`)!
         alice.act(
             Tier3Action::RevokeMember {
                 partition: chat_p.clone(),
@@ -679,10 +940,280 @@ mod tests {
             },
             [30; 8],
         );
-        sync_both(&mut ref_srv, &mut sql_srv, &mut alice, 2_000);
-        sync_both(&mut ref_srv, &mut sql_srv, &mut bob, 2_100);
+        sync_both(&mut ref_srv, &mut sql_srv, &mut alice, 2_000, 4);
+        sync_both(&mut ref_srv, &mut sql_srv, &mut bob, 2_100, 4);
         assert_eq!(bob.read_unit(&seg0, 2_100).coverage, Coverage::NotAttached);
-        assert_eq!(bob.read_unit(&thread_eager, 2_100).coverage, Coverage::NotAttached);
+        assert_eq!(
+            bob.read_unit(&thread_eager, 2_100).coverage,
+            Coverage::NotAttached
+        );
+    }
+
+    #[test]
+    fn finite_keyset_transfer_liveness_under_continuous_same_unit_writes_and_deletes() {
+        // Proves `LLP 5000.006 §2.2`: even with `page_rows_limit = 1` and Alice writing & deleting
+        // rows on the EXACT unit Bob is attaching between EVERY page, the frozen `catchup_end_pos`
+        // terminates finitely and publishes at `catchup_end_pos`, then `behind_units` catches Bob
+        // up to `C` with Reference == SQLite byte-for-byte!
+        let schema = chat_schema();
+        let mut ref_srv = ReferenceTier3Server::new(schema.clone(), 1, true);
+        let mut sql_srv = Tier3SqlServer::open_in_memory(schema, 1, true).unwrap();
+
+        let alice_inst = [11u8; 16];
+        let bob_inst = [12u8; 16];
+        ref_srv.register_installation("alice", alice_inst);
+        sql_srv.register_installation("alice", alice_inst).unwrap();
+        ref_srv.register_installation("bob", bob_inst);
+        sql_srv.register_installation("bob", bob_inst).unwrap();
+
+        let mut alice = Tier3DeviceClient::new("alice", 1, alice_inst);
+        let mut bob = Tier3DeviceClient::new("bob", 1, bob_inst);
+        let chat_p = PartitionId::Root {
+            group: "chats".into(),
+            root_id: "busy".into(),
+        };
+        let eager = UnitId::PartitionEager(chat_p.clone());
+
+        alice.act(
+            Tier3Action::CreateRoot {
+                group: "chats".into(),
+                root_id: "busy".into(),
+                parent_partition: None,
+                root_value: b"Busy".to_vec(),
+            },
+            [1; 8],
+        );
+        alice.act(
+            Tier3Action::GrantMember {
+                partition: chat_p.clone(),
+                target_account: "bob".into(),
+                role: Role::Member,
+                expires_at: None,
+            },
+            [2; 8],
+        );
+        for i in 0..3u8 {
+            alice.act(
+                Tier3Action::RowWrite {
+                    partition: chat_p.clone(),
+                    collection: "pins".into(),
+                    key: format!("k{i}"),
+                    value: Some(format!("v{i}").into_bytes()),
+                },
+                [20 + i; 8],
+            );
+        }
+        sync_both(&mut ref_srv, &mut sql_srv, &mut alice, 100, 4);
+
+        bob.attach(eager.clone());
+        let mut published = false;
+        for step in 0..12u8 {
+            // Between EVERY page of Bob's transfer, Alice mutates the exact unit Bob is attaching!
+            if step == 1 {
+                // Delete an already-scanned row `k0` AND add a brand new row `k_new`!
+                alice.act(
+                    Tier3Action::RowWrite {
+                        partition: chat_p.clone(),
+                        collection: "pins".into(),
+                        key: "k0".into(),
+                        value: None,
+                    },
+                    [50 + step; 8],
+                );
+            } else {
+                alice.act(
+                    Tier3Action::RowWrite {
+                        partition: chat_p.clone(),
+                        collection: "pins".into(),
+                        key: format!("live_{step:02}"),
+                        value: Some(vec![step]),
+                    },
+                    [50 + step; 8],
+                );
+            }
+            sync_both(&mut ref_srv, &mut sql_srv, &mut alice, 200 + i64::from(step), 4);
+            sync_both(&mut ref_srv, &mut sql_srv, &mut bob, 200 + i64::from(step), 1);
+
+            if !bob.has_staged(&eager) && bob.held.contains_key(&eager) {
+                published = true;
+                break;
+            }
+        }
+        assert!(
+            published,
+            "finite keyset transfer MUST publish in bounded rounds despite continuous same-unit writes!"
+        );
+
+        // One final quiet sync catches Bob's `behind_units` up to `C` with exact row equality!
+        sync_both(&mut ref_srv, &mut sql_srv, &mut bob, 500, 4);
+        assert_eq!(bob.read_unit(&eager, 500).coverage, Coverage::Held);
+        assert!(
+            !bob.read_unit(&eager, 500)
+                .rows
+                .contains_key(&("pins".into(), "k0".into())),
+            "deleted row k0 MUST have been tombstoned during Catchup!"
+        );
+        verify_world_promises(&ref_srv, &bob, 500).unwrap();
+    }
+
+    #[test]
+    fn maintained_root_latest_and_conditional_backfill_are_monotonic_and_byte_identical() {
+        let schema = chat_schema();
+        let mut ref_srv = ReferenceTier3Server::new(schema.clone(), 1, true);
+        let mut sql_srv = Tier3SqlServer::open_in_memory(schema, 1, true).unwrap();
+
+        let alice_inst = [41u8; 16];
+        ref_srv.register_installation("alice", alice_inst);
+        sql_srv.register_installation("alice", alice_inst).unwrap();
+        let mut alice = Tier3DeviceClient::new("alice", 1, alice_inst);
+        alice.attach(UnitId::AccountRoots);
+
+        let chat_p = PartitionId::Root {
+            group: "chats".into(),
+            root_id: "c_lat".into(),
+        };
+        let mut root_row = Row::new();
+        root_row.set(1, FieldValue::Text("General".into()));
+        alice.act(
+            Tier3Action::CreateRoot {
+                group: "chats".into(),
+                root_id: "c_lat".into(),
+                parent_partition: None,
+                root_value: root_row.encode(),
+            },
+            [1; 8],
+        );
+
+        // Write a message row carrying field #4 (made_at = 2_000) -> server maintains root field #5 (`latest`)!
+        let mut msg_row = Row::new();
+        msg_row.set(1, FieldValue::Text("hello".into()));
+        msg_row.set(4, FieldValue::Int(2_000));
+        alice.act(
+            Tier3Action::RowWrite {
+                partition: chat_p.clone(),
+                collection: "messages".into(),
+                key: "m1".into(),
+                value: Some(msg_row.encode()),
+            },
+            [2; 8],
+        );
+        // Now submit a STALE Tier-3 ConditionalBackfill with 1_500 -> MUST NOT regress `latest` (2_000)!
+        alice.act(
+            Tier3Action::ConditionalBackfill {
+                partition: chat_p.clone(),
+                collection: "chats".into(),
+                key: "c_lat".into(),
+                field_number: 5,
+                monotonic_i64: 1_500,
+            },
+            [3; 8],
+        );
+        // Submit a NEWER ConditionalBackfill with 2_500 -> MUST advance `latest` to 2_500!
+        alice.act(
+            Tier3Action::ConditionalBackfill {
+                partition: chat_p.clone(),
+                collection: "chats".into(),
+                key: "c_lat".into(),
+                field_number: 5,
+                monotonic_i64: 2_500,
+            },
+            [4; 8],
+        );
+        sync_both(&mut ref_srv, &mut sql_srv, &mut alice, 100, 8);
+        sync_both(&mut ref_srv, &mut sql_srv, &mut alice, 101, 8);
+
+        let roots_view = alice.read_unit(&UnitId::AccountRoots, 101);
+        let raw_root = roots_view
+            .rows
+            .get(&("chats".into(), "c_lat".into()))
+            .expect("root row present in AccountRoots");
+        let decoded = Row::decode(raw_root).expect("valid numbered-field root row");
+        assert_eq!(decoded.get(5), Some(&FieldValue::Int(2_500)));
+
+        // O(1) DeleteRoot removes root from AccountRoots cleanly!
+        alice.act(
+            Tier3Action::DeleteRoot {
+                partition: chat_p.clone(),
+            },
+            [5; 8],
+        );
+        sync_both(&mut ref_srv, &mut sql_srv, &mut alice, 102, 8);
+        assert!(
+            !alice
+                .read_unit(&UnitId::AccountRoots, 102)
+                .rows
+                .contains_key(&("chats".into(), "c_lat".into()))
+        );
+    }
+
+    #[test]
+    fn attached_version_zero_bloat_and_max_reply_bytes_deferral_match_reference() {
+        let schema = chat_schema();
+        let mut ref_srv = ReferenceTier3Server::new(schema.clone(), 1, true);
+        let mut sql_srv = Tier3SqlServer::open_in_memory(schema, 1, true).unwrap();
+
+        let alice_inst = [51u8; 16];
+        ref_srv.register_installation("alice", alice_inst);
+        sql_srv.register_installation("alice", alice_inst).unwrap();
+        let mut alice = Tier3DeviceClient::new("alice", 1, alice_inst);
+
+        // First sync registers `attached_version = 1`.
+        sync_both(&mut ref_srv, &mut sql_srv, &mut alice, 100, 8);
+        assert!(alice.attached_version >= 1);
+
+        // Next sync MUST send `attached_units: []` (zero wire bloat!) and succeed!
+        let poll_req = alice.prepare_request(8);
+        assert!(
+            poll_req.attached_units.is_empty(),
+            "steady-state poll MUST omit attached_units when attached_version is set!"
+        );
+        sync_both(&mut ref_srv, &mut sql_srv, &mut alice, 101, 8);
+
+        // Create two chats and attach both, then squeeze `max_reply_bytes` so second unit is deferred!
+        for id in ["d1", "d2"] {
+            let p = PartitionId::Root {
+                group: "chats".into(),
+                root_id: id.into(),
+            };
+            alice.act(
+                Tier3Action::CreateRoot {
+                    group: "chats".into(),
+                    root_id: id.into(),
+                    parent_partition: None,
+                    root_value: b"root".to_vec(),
+                },
+                [id.as_bytes()[1]; 8],
+            );
+            alice.attach(UnitId::PartitionEager(p));
+        }
+        sync_both(&mut ref_srv, &mut sql_srv, &mut alice, 102, 8);
+        // Write 2 KiB payload to BOTH eager units!
+        for (i, id) in ["d1", "d2"].into_iter().enumerate() {
+            let p = PartitionId::Root {
+                group: "chats".into(),
+                root_id: id.into(),
+            };
+            alice.act(
+                Tier3Action::RowWrite {
+                    partition: p,
+                    collection: "big".into(),
+                    key: "blob".into(),
+                    value: Some(vec![0xAB; 2048]),
+                },
+                [80 + i as u8; 8],
+            );
+        }
+        alice.max_reply_bytes = 2500;
+        let r_def = sync_both(&mut ref_srv, &mut sql_srv, &mut alice, 103, 8);
+        if let Tier3SyncReply::Ok(resp) = r_def {
+            assert_eq!(resp.unit_deltas.len(), 1);
+            assert_eq!(resp.deferred_units.len(), 1);
+        }
+        // Deferred unit is now `Behind` and reported in `behind_units`; next sync drains it!
+        let next_req = alice.prepare_request(8);
+        assert_eq!(next_req.behind_units.len(), 1);
+        sync_both(&mut ref_srv, &mut sql_srv, &mut alice, 104, 8);
+        assert!(alice.prepare_request(8).behind_units.is_empty());
     }
 
     #[test]
@@ -730,7 +1261,10 @@ mod tests {
 
             let breq = bob.prepare_request(8);
             let br_ref = ref_srv.handle_sync("bob", 200, &breq).encode_canonical();
-            let br_sql = sql_srv.handle_sync("bob", 200, &breq).unwrap().encode_canonical();
+            let br_sql = sql_srv
+                .handle_sync("bob", 200, &breq)
+                .unwrap()
+                .encode_canonical();
             assert_eq!(br_ref, br_sql);
             (br_ref, br_sql)
         };
@@ -742,14 +1276,14 @@ mod tests {
     }
 
     #[test]
-    fn restore_p13_copied_store_p14_and_seeded_faults_are_caught() {
+    fn restore_p13_chain_reconciliation_copied_store_p14_and_seeded_faults_are_caught() {
         let schema = chat_schema();
         let mut srv = ReferenceTier3Server::new(schema.clone(), 1, false);
         let inst = [9u8; 16];
         srv.register_installation("alice", inst);
         let mut dev = Tier3DeviceClient::new("alice", 1, inst);
 
-        // Save & sync action 1 (durable_pos stays 0 because sync_durable=false).
+        // Save & sync action #1 (`pos = 1`, archive durable through `D = 1`), then action #2 (`pos = 2`, NOT archived!).
         dev.act(
             Tier3Action::RowWrite {
                 partition: PartitionId::Account("alice".into()),
@@ -761,6 +1295,7 @@ mod tests {
         );
         let r1 = srv.handle_sync("alice", 10, &dev.prepare_request(4));
         dev.install_reply(&r1, None).unwrap();
+        srv.advance_durable(1);
         assert_eq!(dev.f, 1);
 
         // P14 Copied store: clone device store before saving divergent actions on each copy!
@@ -786,9 +1321,14 @@ mod tests {
         );
         let ra = srv.handle_sync("alice", 20, &copy_a.prepare_request(4));
         copy_a.install_reply(&ra, None).unwrap();
+        assert_eq!(copy_a.f, 2);
+
         // Copy B hits server -> server MUST detect CopiedStore (`P14`)!
         let rb = srv.handle_sync("alice", 25, &copy_b.prepare_request(4));
-        assert!(matches!(rb, Tier3SyncReply::Refused(Tier3Refusal::CopiedStore { .. })));
+        assert!(matches!(
+            rb,
+            Tier3SyncReply::Refused(Tier3Refusal::CopiedStore { .. })
+        ));
         let fresh_inst = [10u8; 16];
         srv.register_installation("alice", fresh_inst);
         copy_b.install_reply(&rb, Some(fresh_inst)).unwrap();
@@ -797,18 +1337,31 @@ mod tests {
         copy_b.install_reply(&rb2, None).unwrap();
         verify_world_promises(&srv, &copy_b, 30).unwrap();
 
-        // P13 Restore: restore server back to pos 0 with new incarnation 2 -> device replays decided actions!
-        srv.restore(0, 2).unwrap();
-        srv.register_installation("alice", inst);
+        // P13 + LLP 5000.006 §5.5: restore server to `pos = 1` (D = 1) with new incarnation 2!
+        // Action #1 is preserved at frontier=1; action #2 was post-D and MUST replay WITHOUT
+        // renumbering action #1!
+        srv.restore_to_position(1, 2).unwrap();
         let r_stale = srv.handle_sync("alice", 40, &copy_a.prepare_request(4));
         assert!(matches!(
             r_stale,
-            Tier3SyncReply::Refused(Tier3Refusal::WrongIncarnation { server_incarnation: 2 })
+            Tier3SyncReply::Refused(Tier3Refusal::WrongIncarnation {
+                server_incarnation: 2,
+                restored_frontier: 1,
+                ..
+            })
         ));
         copy_a.install_reply(&r_stale, None).unwrap();
         assert_eq!(copy_a.restored_reports, 1);
-        let r_replayed = srv.handle_sync("alice", 45, &copy_a.prepare_request(4));
+        assert_eq!(
+            copy_a.f, 1,
+            "chain-equality restore MUST preserve pre-D frontier=1 without renumbering!"
+        );
+        let req_after = copy_a.prepare_request(4);
+        assert_eq!(req_after.first_number, 2);
+        assert_eq!(req_after.actions.len(), 1);
+        let r_replayed = srv.handle_sync("alice", 45, &req_after);
         copy_a.install_reply(&r_replayed, None).unwrap();
+        assert_eq!(copy_a.f, 2);
         verify_world_promises(&srv, &copy_a, 45).unwrap();
 
         // Seeded wrong versions MUST each be caught by the oracle (`LLP 5000.000` §8)!
@@ -843,11 +1396,17 @@ mod tests {
                     reason: 0,
                     position: 1,
                     chain: [0; 32],
+                    written_units: Vec::new(),
+                    server_stamps: Vec::new(),
                 },
             },
         );
         bad_p6.seed_p6_double_lay = true;
-        assert!(verify_world_promises(&srv, &bad_p6, 50).unwrap_err().contains("P6/P7"));
+        assert!(
+            verify_world_promises(&srv, &bad_p6, 50)
+                .unwrap_err()
+                .contains("P6/P7")
+        );
 
         // 2. Seeded P7 two-cuts tear:
         let mut bad_p7_srv = ReferenceTier3Server::new(schema.clone(), 1, true);
@@ -865,7 +1424,11 @@ mod tests {
         );
         let r7 = bad_p7_srv.handle_sync("alice", 10, &dev7.prepare_request(4));
         dev7.install_reply(&r7, None).unwrap();
-        assert!(verify_world_promises(&bad_p7_srv, &dev7, 10).unwrap_err().contains("P7"));
+        assert!(
+            verify_world_promises(&bad_p7_srv, &dev7, 10)
+                .unwrap_err()
+                .contains("P7")
+        );
 
         // 3. Seeded P12 delayed detach:
         let mut bad_p12_srv = ReferenceTier3Server::new(schema.clone(), 1, true);
@@ -873,26 +1436,128 @@ mod tests {
         bad_p12_srv.register_installation("bob", [32u8; 16]);
         let mut a12 = Tier3DeviceClient::new("alice", 1, [31u8; 16]);
         let mut b12 = Tier3DeviceClient::new("bob", 1, [32u8; 16]);
-        let cp = PartitionId::Root { group: "chats".into(), root_id: "r12".into() };
-        a12.act(Tier3Action::CreateRoot { group: "chats".into(), root_id: "r12".into(), parent_partition: None, root_value: b"x".to_vec() }, [1; 8]);
-        a12.act(Tier3Action::GrantMember { partition: cp.clone(), target_account: "bob".into(), role: Role::Member, expires_at: None }, [2; 8]);
-        let _ = bad_p12_srv.handle_sync("alice", 10, &a12.prepare_request(4));
+        let cp = PartitionId::Root {
+            group: "chats".into(),
+            root_id: "r12".into(),
+        };
+        a12.act(
+            Tier3Action::CreateRoot {
+                group: "chats".into(),
+                root_id: "r12".into(),
+                parent_partition: None,
+                root_value: b"x".to_vec(),
+            },
+            [1; 8],
+        );
+        a12.act(
+            Tier3Action::GrantMember {
+                partition: cp.clone(),
+                target_account: "bob".into(),
+                role: Role::Member,
+                expires_at: None,
+            },
+            [2; 8],
+        );
+        let ra12 = bad_p12_srv.handle_sync("alice", 10, &a12.prepare_request(4));
+        a12.install_reply(&ra12, None).unwrap();
         b12.attach(UnitId::PartitionEager(cp.clone()));
         let rb12 = bad_p12_srv.handle_sync("bob", 11, &b12.prepare_request(4));
         b12.install_reply(&rb12, None).unwrap();
-        // Now enable P12DelayDetach fault before revoking Bob!
         bad_p12_srv.seeded_fault = SeededFault::P12DelayDetach;
-        a12.act(Tier3Action::RevokeMember { partition: cp.clone(), target_account: "bob".into() }, [3; 8]);
-        let _ = bad_p12_srv.handle_sync("alice", 12, &a12.prepare_request(4));
+        a12.act(
+            Tier3Action::RevokeMember {
+                partition: cp.clone(),
+                target_account: "bob".into(),
+            },
+            [3; 8],
+        );
+        let ra12_2 = bad_p12_srv.handle_sync("alice", 12, &a12.prepare_request(4));
+        a12.install_reply(&ra12_2, None).unwrap();
         let rb12_bad = bad_p12_srv.handle_sync("bob", 13, &b12.prepare_request(4));
         b12.install_reply(&rb12_bad, None).unwrap();
-        assert!(verify_world_promises(&bad_p12_srv, &b12, 13).unwrap_err().contains("P12"));
+        assert!(
+            verify_world_promises(&bad_p12_srv, &b12, 13)
+                .unwrap_err()
+                .contains("P12")
+        );
 
         // 4. Seeded P13 reuse-incarnation fault:
         let mut bad_p13_srv = ReferenceTier3Server::new(schema, 7, true);
         bad_p13_srv.seeded_fault = SeededFault::P13ReuseIncarnation;
-        bad_p13_srv.restore(0, 8).unwrap();
+        bad_p13_srv.restore_to_position(0, 8).unwrap();
         assert_eq!(bad_p13_srv.incarnation(), 7, "seeded P13 reused incarnation");
+    }
+
+    #[test]
+    fn commit_group_log_pruning_and_off_writer_wal_snapshot_parity() {
+        let dir = std::env::temp_dir().join(format!(
+            "sb6-t3-wal-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db_path = dir.join("tier3.sqlite");
+        let schema = chat_schema();
+        let mut srv =
+            Tier3SqlServer::open_with_mode(&db_path, schema, 1, DurabilityModeFlag::AsyncArchive)
+                .unwrap();
+        let inst = [77u8; 16];
+        srv.register_installation("alice", inst).unwrap();
+        let mut alice = Tier3DeviceClient::new("alice", 1, inst);
+
+        // Group-commit 3 actions in ONE `PRAGMA synchronous = FULL` transaction!
+        for i in 0..3u8 {
+            alice.act(
+                Tier3Action::RowWrite {
+                    partition: PartitionId::Account("alice".into()),
+                    collection: "notes".into(),
+                    key: format!("n{i}"),
+                    value: Some(vec![i + 1]),
+                },
+                [i; 8],
+            );
+        }
+        let r1 = srv.handle_sync("alice", 100, &alice.prepare_request(8)).unwrap();
+        alice.install_reply(&r1, None).unwrap();
+        assert_eq!(srv.position(), 3);
+        assert_eq!(srv.durable_position(), 0);
+
+        // One durable commit-group span `[1, 3]` queued for the archive shipper!
+        let batches = srv.read_unshipped_commit_batches(0, 16).unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].batch_start, 1);
+        assert_eq!(batches[0].batch_end, 3);
+        assert_eq!(batches[0].records.len(), 3);
+
+        // Advance `D = 3` -> prunes `t3_logical_log` and `t3_commit_batches` cleanly!
+        assert_eq!(srv.advance_durable(3).unwrap(), 3);
+        assert!(srv.read_unshipped_commit_batches(0, 16).unwrap().is_empty());
+
+        // Off-writer `SQLITE_OPEN_READ_ONLY` WAL snapshot reply MUST match writer `handle_sync`!
+        let ro_conn = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        let poll_req = alice.prepare_request(8);
+        let (snap_pos, wal_reply) = build_reply_from_wal_snapshot(
+            &ro_conn,
+            &|pos| srv.snapshot_at(pos),
+            "alice",
+            101,
+            &poll_req,
+        )
+        .unwrap();
+        assert_eq!(snap_pos, 3);
+        let writer_reply = srv.handle_sync("alice", 101, &poll_req).unwrap();
+        assert_eq!(
+            wal_reply.encode_canonical(),
+            writer_reply.encode_canonical(),
+            "Off-writer WAL snapshot reply MUST match writer handle_sync byte-for-byte!"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -916,17 +1581,25 @@ mod tests {
                 root_value: b"ok".to_vec(),
             };
             let salt = [(i & 0xff) as u8, ((i >> 8) & 0xff) as u8, 0, 0, 0, 0, 0, 1];
-            alice_chain = next_chain(&alice_chain, &salt, &act.encode());
+            let prev_chain = alice_chain;
+            alice_chain = next_chain(&alice_chain, &salt, &act.encode_binary());
             num += 1;
             let req = Tier3SyncRequest {
                 incarnation: 1,
                 installation: alice_inst,
+                schema_family: 1,
+                schema_revision: 1,
                 base: srv.position(),
                 first_number: num,
-                chain: alice_chain,
+                chain: prev_chain,
+                attached_version: 0,
+                attached_digest: attached_units_digest(&[]),
+                behind_units: vec![],
                 attached_units: vec![],
                 want_attach: vec![],
                 want_release: vec![],
+                transfers: vec![],
+                max_reply_bytes: DEFAULT_MAX_REPLY_BYTES,
                 page_rows_limit: 16,
                 actions: vec![Tier3SubmittedAction { salt, action: act }],
             };
@@ -937,6 +1610,38 @@ mod tests {
             }));
         }
 
+        // Register Alice's 801-unit attached set ONCE -> steady-state polls carry `attached_version`!
+        let att_digest = attached_units_digest(&attached);
+        let init_att_reply = srv
+            .handle_sync(
+                "alice",
+                150,
+                &Tier3SyncRequest {
+                    incarnation: 1,
+                    installation: alice_inst,
+                    schema_family: 1,
+                    schema_revision: 1,
+                    base: srv.position(),
+                    first_number: num + 1,
+                    chain: alice_chain,
+                    attached_version: 0,
+                    attached_digest: att_digest,
+                    behind_units: vec![],
+                    attached_units: attached.clone(),
+                    want_attach: vec![],
+                    want_release: vec![],
+                    transfers: vec![],
+                    max_reply_bytes: DEFAULT_MAX_REPLY_BYTES,
+                    page_rows_limit: 16,
+                    actions: vec![],
+                },
+            )
+            .unwrap();
+        let att_version = match init_att_reply {
+            Tier3SyncReply::Ok(r) => r.attached_version,
+            other => panic!("expected Ok registering attached set, got {other:?}"),
+        };
+
         // Unrelated commit by `other` advances global position by 1!
         let other_act = Tier3Action::RowWrite {
             partition: PartitionId::Account("other".into()),
@@ -945,7 +1650,6 @@ mod tests {
             value: Some(b"unrelated".to_vec()),
         };
         let other_salt = [9u8; 8];
-        let other_chain = next_chain(&genesis_chain(&other_inst, 1), &other_salt, &other_act.encode());
         let base_before_unrelated = srv.position();
         let _ = srv
             .handle_sync(
@@ -954,12 +1658,19 @@ mod tests {
                 &Tier3SyncRequest {
                     incarnation: 1,
                     installation: other_inst,
+                    schema_family: 1,
+                    schema_revision: 1,
                     base: base_before_unrelated,
                     first_number: 1,
-                    chain: other_chain,
+                    chain: genesis_chain(&other_inst, 1),
+                    attached_version: 0,
+                    attached_digest: attached_units_digest(&[]),
+                    behind_units: vec![],
                     attached_units: vec![],
                     want_attach: vec![],
                     want_release: vec![],
+                    transfers: vec![],
+                    max_reply_bytes: DEFAULT_MAX_REPLY_BYTES,
                     page_rows_limit: 16,
                     actions: vec![Tier3SubmittedAction {
                         salt: other_salt,
@@ -974,16 +1685,23 @@ mod tests {
             srv.last_decision_statements()
         );
 
-        // Measure idle reply for Alice with 801 attached partitions after unrelated commit!
+        // Measure zero-bloat idle reply for Alice with 801 attached partitions after unrelated commit!
         let idle_req = Tier3SyncRequest {
             incarnation: 1,
             installation: alice_inst,
+            schema_family: 1,
+            schema_revision: 1,
             base: base_before_unrelated,
             first_number: num + 1,
             chain: alice_chain,
-            attached_units: attached.clone(),
+            attached_version: att_version,
+            attached_digest: att_digest,
+            behind_units: vec![],
+            attached_units: vec![],
             want_attach: vec![],
             want_release: vec![],
+            transfers: vec![],
+            max_reply_bytes: DEFAULT_MAX_REPLY_BYTES,
             page_rows_limit: 16,
             actions: vec![],
         };
@@ -992,7 +1710,11 @@ mod tests {
             let t0 = Instant::now();
             let reply = srv.handle_sync("alice", 201, &idle_req).unwrap();
             let elapsed_us = t0.elapsed().as_micros();
-            assert_eq!(srv.last_reply_sql_queries(), 0, "idle reply MUST execute 0 SQLite queries!");
+            assert_eq!(
+                srv.last_reply_sql_queries(),
+                0,
+                "idle reply MUST execute 0 SQLite queries!"
+            );
             if let Tier3SyncReply::Ok(resp) = reply {
                 assert!(resp.unit_deltas.is_empty());
             } else {
@@ -1002,8 +1724,6 @@ mod tests {
         }
         samples_us.sort_unstable();
         let median_idle_us = samples_us[samples_us.len() / 2];
-        // Note: in debug builds we allow generous headroom while still checking fast O(801) in-memory;
-        // in release builds this runs in ~15-40 us (well under 100 us = 0.1 ms!).
         let budget_us: u128 = if cfg!(debug_assertions) { 2_000 } else { 100 };
         assert!(
             median_idle_us <= budget_us,
@@ -1023,7 +1743,8 @@ mod tests {
                 value: Some(b"updated".to_vec()),
             };
             let salt = [77, idx as u8, 0, 0, 0, 0, 0, 2];
-            alice_chain = next_chain(&alice_chain, &salt, &act.encode());
+            let prev_chain = alice_chain;
+            alice_chain = next_chain(&alice_chain, &salt, &act.encode_binary());
             num += 1;
             let _ = srv
                 .handle_sync(
@@ -1032,12 +1753,19 @@ mod tests {
                     &Tier3SyncRequest {
                         incarnation: 1,
                         installation: alice_inst,
+                        schema_family: 1,
+                        schema_revision: 1,
                         base: srv.position(),
                         first_number: num,
-                        chain: alice_chain,
+                        chain: prev_chain,
+                        attached_version: att_version,
+                        attached_digest: att_digest,
+                        behind_units: vec![],
                         attached_units: vec![],
                         want_attach: vec![],
                         want_release: vec![],
+                        transfers: vec![],
+                        max_reply_bytes: DEFAULT_MAX_REPLY_BYTES,
                         page_rows_limit: 16,
                         actions: vec![Tier3SubmittedAction { salt, action: act }],
                     },
@@ -1047,12 +1775,19 @@ mod tests {
         let changed_req = Tier3SyncRequest {
             incarnation: 1,
             installation: alice_inst,
+            schema_family: 1,
+            schema_revision: 1,
             base: base_before_3,
             first_number: num + 1,
             chain: alice_chain,
-            attached_units: attached,
+            attached_version: att_version,
+            attached_digest: att_digest,
+            behind_units: vec![],
+            attached_units: vec![],
             want_attach: vec![],
             want_release: vec![],
+            transfers: vec![],
+            max_reply_bytes: DEFAULT_MAX_REPLY_BYTES,
             page_rows_limit: 16,
             actions: vec![],
         };

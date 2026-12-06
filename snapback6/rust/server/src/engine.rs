@@ -259,7 +259,10 @@ impl ServerEngine {
                  account_id TEXT NOT NULL,
                  provider TEXT NOT NULL,
                  sealed_token TEXT NOT NULL,
-                 delivered INTEGER NOT NULL DEFAULT 0
+                 delivered INTEGER NOT NULL DEFAULT 0,
+                 decision_pos INTEGER NOT NULL DEFAULT 0,
+                 lease_until INTEGER NOT NULL DEFAULT 0,
+                 attempts INTEGER NOT NULL DEFAULT 0
              );
              CREATE TABLE IF NOT EXISTS sb6_deletion_tombstones (
                  installation_digest TEXT PRIMARY KEY,
@@ -388,6 +391,17 @@ impl ServerEngine {
             });
         }
         Ok(())
+    }
+
+    pub fn effective_gate_pos(&self) -> u64 {
+        match self.durability {
+            DurabilityMode::Ephemeral => self.position(),
+            DurabilityMode::AsyncArchive | DurabilityMode::SyncArchive => self.durable_position(),
+        }
+    }
+
+    pub fn durability_mode(&self) -> DurabilityMode {
+        self.durability
     }
 
     /// Flush every pending logical write-set record contiguously to the off-machine
@@ -1086,9 +1100,10 @@ impl ServerEngine {
         for (provider, sealed_token) in rev_tokens {
             let effect_id = format!("rev:{account_id}:{provider}:{next_pos}");
             tx.execute(
-                "INSERT INTO sb6_revocation_effects (effect_id, account_id, provider, sealed_token, delivered)
-                 VALUES (?1, ?2, ?3, ?4, 0)",
-                params![effect_id, account_id, provider, sealed_token],
+                "INSERT INTO sb6_revocation_effects
+                 (effect_id, account_id, provider, sealed_token, delivered, decision_pos, lease_until, attempts)
+                 VALUES (?1, ?2, ?3, ?4, 0, ?5, 0, 0)",
+                params![effect_id, account_id, provider, sealed_token, next_pos as i64],
             )
             .map_err(|e| ServerError::Internal(e.to_string()))?;
             changes.push(LogicalChange::RevocationEffectQueued {
@@ -1142,28 +1157,36 @@ impl ServerEngine {
         Ok(())
     }
 
-    /// Drain pending revocation effects (e.g. Apple `/auth/revoke` with signed client secret)
-    /// and scrub sealed tokens once acknowledged.
-    pub fn drain_revocation_effects(&mut self) -> Result<Vec<RevocationEffect>, ServerError> {
+    /// Phase 1 of two-phase durable revocation delivery (`LLP 5000.007 D5.2`):
+    /// leases pending revocation effects strictly where `decision_pos <= effective_gate_pos`
+    /// and `lease_until <= now_ms`, keeping `sealed_token` intact until `ack_revocation_effect`!
+    pub fn lease_revocation_effects(
+        &mut self,
+        now_ms: i64,
+        lease_ms: i64,
+    ) -> Result<Vec<RevocationEffect>, ServerError> {
+        let gate = self.effective_gate_pos() as i64;
         let mut stmt = self
             .conn
             .prepare(
                 "SELECT effect_id, account_id, provider, sealed_token
-                 FROM sb6_revocation_effects WHERE delivered = 0 ORDER BY effect_id",
+                 FROM sb6_revocation_effects
+                 WHERE delivered = 0 AND decision_pos <= ?1 AND lease_until <= ?2
+                 ORDER BY effect_id",
             )
             .map_err(|e| ServerError::Internal(e.to_string()))?;
         let rows: Vec<(String, String, String, String)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .query_map(params![gate, now_ms], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
             .map_err(|e| ServerError::Internal(e.to_string()))?
             .collect::<Result<_, _>>()
             .map_err(|e| ServerError::Internal(e.to_string()))?;
         drop(stmt);
 
         let mut effects = Vec::new();
-        let now_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
+        let now_secs = (now_ms / 1_000).max(0);
+        let new_lease = now_ms.saturating_add(lease_ms.max(1));
         for (effect_id, account_id, provider, sealed_token) in rows {
             let refresh_token = self.unseal_token(&account_id, &provider, &sealed_token)?;
             let apple_jwt = if provider == "apple" {
@@ -1173,8 +1196,10 @@ impl ServerEngine {
             };
             self.conn
                 .execute(
-                    "UPDATE sb6_revocation_effects SET delivered = 1, sealed_token = '' WHERE effect_id = ?1",
-                    params![effect_id],
+                    "UPDATE sb6_revocation_effects
+                     SET lease_until = ?1, attempts = attempts + 1
+                     WHERE effect_id = ?2",
+                    params![new_lease, effect_id],
                 )
                 .map_err(|e| ServerError::Internal(e.to_string()))?;
             effects.push(RevocationEffect {
@@ -1184,6 +1209,32 @@ impl ServerEngine {
                 refresh_token,
                 apple_client_secret_jwt: apple_jwt,
             });
+        }
+        Ok(effects)
+    }
+
+    /// Phase 2 of two-phase durable revocation delivery (`LLP 5000.007 D5.2`):
+    /// marks `delivered = 1` and scrubs `sealed_token = ''` strictly AFTER external delivery succeeds!
+    pub fn ack_revocation_effect(&mut self, effect_id: &str) -> Result<(), ServerError> {
+        self.conn
+            .execute(
+                "UPDATE sb6_revocation_effects SET delivered = 1, sealed_token = '' WHERE effect_id = ?1",
+                params![effect_id],
+            )
+            .map_err(|e| ServerError::Internal(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Convenience single-step drain for tests/callers that handle delivery synchronously
+    /// immediately; production workers MUST use `lease_revocation_effects` + `ack_revocation_effect`.
+    pub fn drain_revocation_effects(&mut self) -> Result<Vec<RevocationEffect>, ServerError> {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        let effects = self.lease_revocation_effects(now_ms, 60_000)?;
+        for eff in &effects {
+            self.ack_revocation_effect(&eff.effect_id)?;
         }
         Ok(effects)
     }

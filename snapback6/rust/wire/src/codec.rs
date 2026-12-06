@@ -55,6 +55,12 @@ impl Writer {
         self.buf.extend_from_slice(bytes);
     }
 
+    pub fn bytes32(&mut self, bytes: &[u8]) {
+        assert!(bytes.len() <= u32::MAX as usize);
+        self.u32(bytes.len() as u32);
+        self.buf.extend_from_slice(bytes);
+    }
+
     pub fn text16(&mut self, s: &str) {
         self.bytes16(s.as_bytes());
     }
@@ -128,6 +134,14 @@ impl<'a> Reader<'a> {
 
     pub fn bytes16(&mut self, max: usize) -> Result<Vec<u8>, CodecError> {
         let len = self.u16()? as usize;
+        if len > max {
+            return Err(CodecError);
+        }
+        Ok(self.take(len)?.to_vec())
+    }
+
+    pub fn bytes32(&mut self, max: usize) -> Result<Vec<u8>, CodecError> {
+        let len = self.u32()? as usize;
         if len > max {
             return Err(CodecError);
         }

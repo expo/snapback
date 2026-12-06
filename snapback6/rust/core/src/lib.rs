@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod port;
+pub mod tier3_driver;
 
 use std::collections::BTreeMap;
 

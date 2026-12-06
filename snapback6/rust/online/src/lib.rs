@@ -10,9 +10,12 @@
 // @ref LLP 5000.002#d1-peer-adapter-crate-stack-and-separate-online-client — lightweight zero-replica online client
 #![forbid(unsafe_code)]
 
+pub mod http_client;
+
+pub use http_client::{EndpointTransport, HintEvent, PresenceEntry, Tier3HttpClient};
+
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -55,21 +58,28 @@ impl std::fmt::Display for OnlineError {
 
 impl std::error::Error for OnlineError {}
 
-/// Synchronous minimal HTTP/1.1 client over `TcpStream` (no async runtime lock-in).
+/// Synchronous minimal HTTP/1.1 & HTTPS (`rustls`) client (no async runtime lock-in).
 #[derive(Clone, Debug)]
 pub struct HttpTransport {
-    addr: SocketAddr,
-    host: String,
-    timeout: Duration,
+    inner: EndpointTransport,
 }
 
 impl HttpTransport {
     pub fn new(addr: SocketAddr) -> Self {
         Self {
-            addr,
-            host: addr.to_string(),
-            timeout: Duration::from_secs(10),
+            inner: EndpointTransport::from_addr(addr),
         }
+    }
+
+    pub fn from_url(url: &str) -> Result<Self, OnlineError> {
+        Ok(Self {
+            inner: EndpointTransport::from_url(url)?,
+        })
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.inner = self.inner.with_timeout(timeout);
+        self
     }
 
     pub fn request(
@@ -79,46 +89,11 @@ impl HttpTransport {
         extra_headers: &[(&str, &str)],
         body: &[u8],
     ) -> Result<HttpResponse, OnlineError> {
-        let mut stream = TcpStream::connect_timeout(&self.addr, self.timeout)
-            .map_err(|e| OnlineError::Io(e.to_string()))?;
-        stream
-            .set_read_timeout(Some(self.timeout))
-            .map_err(|e| OnlineError::Io(e.to_string()))?;
-        stream
-            .set_write_timeout(Some(self.timeout))
-            .map_err(|e| OnlineError::Io(e.to_string()))?;
-
-        let mut head = format!(
-            "{method} {target} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Length: {}\r\n",
-            self.host,
-            body.len()
-        );
-        for (k, v) in extra_headers {
-            head.push_str(k);
-            head.push_str(": ");
-            head.push_str(v);
-            head.push_str("\r\n");
-        }
-        head.push_str("\r\n");
-        stream
-            .write_all(head.as_bytes())
-            .map_err(|e| OnlineError::Io(e.to_string()))?;
-        if !body.is_empty() {
-            stream
-                .write_all(body)
-                .map_err(|e| OnlineError::Io(e.to_string()))?;
-        }
-        stream.flush().map_err(|e| OnlineError::Io(e.to_string()))?;
-
-        let mut raw = Vec::new();
-        stream
-            .read_to_end(&mut raw)
-            .map_err(|e| OnlineError::Io(e.to_string()))?;
-        parse_http_response(&raw)
+        self.inner.request(method, target, extra_headers, body)
     }
 }
 
-fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, OnlineError> {
+pub(crate) fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, OnlineError> {
     let sep = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -148,7 +123,7 @@ fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, OnlineError> {
     })
 }
 
-fn parse_error_status(resp: &HttpResponse) -> OnlineError {
+pub(crate) fn parse_error_status(resp: &HttpResponse) -> OnlineError {
     let text = String::from_utf8_lossy(&resp.body).into_owned();
     if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
         let code = json
@@ -542,6 +517,27 @@ impl ServiceClient {
         let val: serde_json::Value = serde_json::from_slice(&resp.body)
             .map_err(|e| OnlineError::Codec(e.to_string()))?;
         Ok(val["position"].as_u64().unwrap_or(0))
+    }
+
+    /// Activate a validated release manifest via `POST /service/release` (`LLP 5000.007 D4`).
+    pub fn activate_release(
+        &self,
+        release_json: &serde_json::Value,
+    ) -> Result<serde_json::Value, OnlineError> {
+        let auth = format!("Bearer {}", self.service_token);
+        let resp = self.transport.request(
+            "POST",
+            "/service/release",
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", &auth),
+            ],
+            &serde_json::to_vec(release_json).unwrap(),
+        )?;
+        if resp.status != 200 {
+            return Err(parse_error_status(&resp));
+        }
+        serde_json::from_slice(&resp.body).map_err(|e| OnlineError::Codec(e.to_string()))
     }
 
     /// Trigger a live non-blocking `VACUUM INTO` online backup while the server serves traffic.

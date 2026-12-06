@@ -1,37 +1,40 @@
-//! SQLite Tier-3 multi-partition server (`LLP 5000` §9 & §11 Step 2).
+//! SQLite Tier-3 multi-partition server (`LLP 5000` §9, `LLP 5000.006`, `LLP 5000.007 D1–D3`).
 //!
-//! Held byte-for-byte to [`crate::reference::ReferenceTier3Server`] through the exact
-//! same `Tier3SyncRequest` / `Tier3SyncReply` door, while using in-memory partition/unit
-//! change stamps (`unit_stamp`, `account_dir_stamp`) so idle replies over 801 attached
-//! partitions execute in well under `0.1 ms` (`LLP 5000` §9) with zero SQLite row scans
-//! and each decided row executes in well under `22` SQLite statements!
+//! Held byte-for-byte to [`crate::reference::ReferenceTier3Server`] over canonical binary
+//! encoding (`snapback6_wire::tier3_wire::encode_tier3_reply`), while delivering:
+//! - `PRAGMA synchronous = FULL` + group-commit `IMMEDIATE` transactions (`t3_commit_batches`
+//!   + transactional `t3_logical_log` pruned strictly at `position <= D`).
+//! - Immutable position-tagged `Arc<StampsSnapshot>` published after every commit so
+//!   read-only `/v1/sync` replies and `/v1/hint` brokers run off the writer thread with zero
+//!   `P7` tear and `<= 0.1 ms` idle latency over 801 partitions (`<= 22` statements/decision).
+//! - Stateless `(collection, row_key)` keyset transfers with frozen finite `catchup_end_pos`
+//!   reconstructed identically from `t3_change_history`.
+//! - Disjoint `AccountRoots`, maintained root fields, `O(1)` `DeleteRoot`, `RowOp`,
+//!   `ConditionalBackfill`, and `attached_version` server-stored attached sets.
 //!
 //! `#![forbid(unsafe_code)]`.
 
 // @ref LLP 5000#9-speed — in-memory partition/unit stamps for <=0.1ms idle reply over 801 partitions and <=22 statements/decision
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+// @ref LLP 5000.007#d2-writer-actor-group-commit-crash-idempotent-commit-group-archive--restore-reconciliation — transactional logical log + commit-group spans under synchronous=FULL
+// @ref LLP 5000.007#d3-atomic-single-wal-snapshot-replies-off-writer-through-aware--4-kib-hints-presence--http-client — immutable position-tagged StampsSnapshot + off-writer WAL snapshot replies
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::Path;
+use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use snapback6_schema::releases::enforce_declared_bounds;
+use snapback6_wire::row::{FieldValue, Operation, Row};
 use snapback6_wire::{Chain, Installation, genesis_chain, hex_encode, next_chain, reason};
 
 use crate::types::{
-    DirectoryDelta, PartitionId, Role, RowDelta, StagedPage, Tier3Action, Tier3Outcome,
-    Tier3Refusal, Tier3Schema, Tier3SyncReply, Tier3SyncRequest, Tier3SyncResponse, UnitDelta,
-    UnitId,
+    DirectoryDelta, DurabilityModeFlag, PartitionId, Role, RowDelta, SnapshotMembership,
+    SnapshotPartitionMeta, StagedPage, StampsSnapshot, Tier3Action, Tier3Outcome, Tier3Refusal,
+    Tier3Schema, Tier3SyncReply, Tier3SyncRequest, Tier3SyncResponse, TransferCursor,
+    TransferPhase, UnitDelta, UnitId, attached_units_digest,
 };
 
-#[derive(Clone, Debug)]
-struct CachedPartitionMeta {
-    parent: Option<PartitionId>,
-    deleted_at_pos: Option<u64>,
-}
-
-#[derive(Clone, Debug)]
-struct CachedMembership {
-    role: Role,
-    expires_at: Option<i64>,
-}
+type WriteOutcomeMeta = (Vec<UnitId>, Vec<(u32, i64)>);
+type LatestChangeMap = BTreeMap<(String, String), (u64, Option<Vec<u8>>)>;
 
 #[derive(Clone, Debug)]
 struct CachedInstallation {
@@ -39,7 +42,20 @@ struct CachedInstallation {
     frontier: u64,
     chain: Chain,
     verdicts: BTreeMap<u64, Tier3Outcome>,
-    staging_progress: BTreeMap<UnitId, (u64, u32)>,
+    attached_version: u64,
+    attached_set: BTreeSet<UnitId>,
+    attached_digest: snapback6_wire::Digest32,
+    prev_attached_version: Option<u64>,
+    prev_attached_set: BTreeSet<UnitId>,
+}
+
+/// One durable commit-group batch queued for the off-writer archive shipper
+/// (`LLP 5000.007 D2.1–D2.2`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitGroupLogBatch {
+    pub batch_start: u64,
+    pub batch_end: u64,
+    pub records: Vec<(u64, bool, Vec<u8>)>,
 }
 
 pub struct Tier3SqlServer {
@@ -48,22 +64,24 @@ pub struct Tier3SqlServer {
     incarnation: u64,
     position: u64,
     durable_position: u64,
-    sync_durable: bool,
-    /// In-memory change stamps (`LLP 5000` §9): unit -> highest committed position modifying it.
+    durability_mode: DurabilityModeFlag,
+    /// Mutable live mirrors (snapshotted into `Arc<StampsSnapshot>` after every commit).
     unit_stamp: HashMap<UnitId, u64>,
-    /// Account -> highest committed position adding a directory entry for that account.
     account_dir_stamp: HashMap<String, u64>,
-    /// Partition -> highest committed position modifying membership/deletion on that partition.
     partition_auth_stamp: HashMap<PartitionId, u64>,
-    /// In-memory authorization mirror kept in lockstep with SQLite commits for O(1) idle auth checks.
-    partitions: HashMap<PartitionId, CachedPartitionMeta>,
-    /// Keyed by `account_id -> partition -> membership` for zero-allocation O(1) idle checks!
-    memberships_by_account: HashMap<String, HashMap<PartitionId, CachedMembership>>,
-    /// Reverse membership lookup (`partition -> members`) for O(members) owner count & root delete.
-    members_by_partition: HashMap<PartitionId, BTreeMap<String, CachedMembership>>,
+    root_stamp: HashMap<PartitionId, u64>,
+    partitions: HashMap<PartitionId, SnapshotPartitionMeta>,
+    through_children: HashMap<PartitionId, BTreeSet<PartitionId>>,
+    memberships_by_account: HashMap<String, HashMap<PartitionId, SnapshotMembership>>,
+    members_by_partition: HashMap<PartitionId, BTreeMap<String, SnapshotMembership>>,
     active_segments: HashMap<(PartitionId, String), u32>,
-    segment_counts: HashMap<(PartitionId, String, u32), usize>,
+    segment_stats: HashMap<(PartitionId, String, u32), (usize, usize)>,
     installations: HashMap<Installation, CachedInstallation>,
+    /// Published immutable snapshot ring (last 64 commits) for off-writer WAL readers (`D3.1`).
+    published_snapshot: Arc<StampsSnapshot>,
+    snapshot_ring: VecDeque<Arc<StampsSnapshot>>,
+    /// Touched partitions on the most recent commit (for off-writer hint broker wakeups).
+    last_touched_partitions: Vec<PartitionId>,
     /// Instrumentation counters for `LLP 5000` §9 verification.
     last_decision_statements: usize,
     last_reply_sql_queries: usize,
@@ -76,11 +94,25 @@ impl Tier3SqlServer {
         incarnation: u64,
         sync_durable: bool,
     ) -> Result<Self, String> {
+        let mode = if sync_durable {
+            DurabilityModeFlag::SyncArchive
+        } else {
+            DurabilityModeFlag::AsyncArchive
+        };
+        Self::open_with_mode(sqlite_path, schema, incarnation, mode)
+    }
+
+    pub fn open_with_mode(
+        sqlite_path: &Path,
+        schema: Tier3Schema,
+        incarnation: u64,
+        durability_mode: DurabilityModeFlag,
+    ) -> Result<Self, String> {
         if let Some(parent) = sqlite_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let conn = Connection::open(sqlite_path).map_err(|e| e.to_string())?;
-        Self::init_conn(conn, schema, incarnation, sync_durable)
+        Self::init_conn(conn, schema, incarnation, durability_mode)
     }
 
     pub fn open_in_memory(
@@ -88,19 +120,24 @@ impl Tier3SqlServer {
         incarnation: u64,
         sync_durable: bool,
     ) -> Result<Self, String> {
+        let mode = if sync_durable {
+            DurabilityModeFlag::SyncArchive
+        } else {
+            DurabilityModeFlag::AsyncArchive
+        };
         let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
-        Self::init_conn(conn, schema, incarnation, sync_durable)
+        Self::init_conn(conn, schema, incarnation, mode)
     }
 
     fn init_conn(
         conn: Connection,
         schema: Tier3Schema,
         incarnation: u64,
-        sync_durable: bool,
+        durability_mode: DurabilityModeFlag,
     ) -> Result<Self, String> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
+             PRAGMA synchronous = FULL;
              CREATE TABLE IF NOT EXISTS t3_meta (
                  id INTEGER PRIMARY KEY CHECK (id = 1),
                  incarnation INTEGER NOT NULL,
@@ -111,7 +148,8 @@ impl Tier3SqlServer {
                  partition_key TEXT PRIMARY KEY,
                  group_name TEXT,
                  parent_key TEXT,
-                 deleted_at_pos INTEGER
+                 deleted_at_pos INTEGER,
+                 order_key INTEGER NOT NULL DEFAULT 0
              );
              CREATE TABLE IF NOT EXISTS t3_memberships (
                  partition_key TEXT NOT NULL,
@@ -136,48 +174,81 @@ impl Tier3SqlServer {
                  value BLOB NOT NULL,
                  updated_pos INTEGER NOT NULL,
                  segment_index INTEGER NOT NULL DEFAULT -1,
+                 is_root INTEGER NOT NULL DEFAULT 0,
                  PRIMARY KEY (partition_key, collection, row_key)
              );
              CREATE INDEX IF NOT EXISTS idx_t3_rows_unit_pos
-                 ON t3_rows (partition_key, segment_index, updated_pos);
+                 ON t3_rows (partition_key, is_root, segment_index, updated_pos);
              CREATE TABLE IF NOT EXISTS t3_gone (
                  partition_key TEXT NOT NULL,
                  collection TEXT NOT NULL,
                  row_key TEXT NOT NULL,
                  gone_pos INTEGER NOT NULL,
                  segment_index INTEGER NOT NULL DEFAULT -1,
+                 is_root INTEGER NOT NULL DEFAULT 0,
                  PRIMARY KEY (partition_key, collection, row_key)
              );
              CREATE INDEX IF NOT EXISTS idx_t3_gone_unit_pos
-                 ON t3_gone (partition_key, segment_index, gone_pos);
+                 ON t3_gone (partition_key, is_root, segment_index, gone_pos);
+             CREATE TABLE IF NOT EXISTS t3_change_history (
+                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                 pos INTEGER NOT NULL,
+                 partition_key TEXT NOT NULL,
+                 collection TEXT NOT NULL,
+                 row_key TEXT NOT NULL,
+                 segment_index INTEGER NOT NULL DEFAULT -1,
+                 is_root INTEGER NOT NULL DEFAULT 0,
+                 value BLOB
+             );
+             CREATE INDEX IF NOT EXISTS idx_t3_hist_unit_pos
+                 ON t3_change_history (partition_key, is_root, segment_index, pos);
              CREATE TABLE IF NOT EXISTS t3_installations (
                  installation_hex TEXT PRIMARY KEY,
                  account_id TEXT NOT NULL,
                  frontier INTEGER NOT NULL,
-                 chain BLOB NOT NULL
+                 chain BLOB NOT NULL,
+                 attached_version INTEGER NOT NULL DEFAULT 0,
+                 attached_set_json TEXT NOT NULL DEFAULT '[]'
              );
              CREATE TABLE IF NOT EXISTS t3_verdicts (
                  installation_hex TEXT NOT NULL,
-                 action_number INTEGER NOT NULL,
+                 number INTEGER NOT NULL,
                  accepted INTEGER NOT NULL,
                  reason INTEGER NOT NULL,
                  position INTEGER NOT NULL,
                  chain BLOB NOT NULL,
-                 PRIMARY KEY (installation_hex, action_number)
+                 meta_json TEXT NOT NULL DEFAULT '[[],[]]',
+                 PRIMARY KEY (installation_hex, number)
+             );
+             CREATE TABLE IF NOT EXISTS t3_logical_log (
+                 position INTEGER PRIMARY KEY,
+                 is_erasure INTEGER NOT NULL,
+                 payload BLOB NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS t3_commit_batches (
+                 batch_start INTEGER PRIMARY KEY,
+                 batch_end INTEGER NOT NULL
              );",
         )
         .map_err(|e| e.to_string())?;
 
-        let meta: Option<(i64, i64, i64)> = conn
+        let existing: Option<(u64, u64, u64)> = conn
             .query_row(
                 "SELECT incarnation, position, durable_position FROM t3_meta WHERE id = 1",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)? as u64,
+                        r.get::<_, i64>(1)? as u64,
+                        r.get::<_, i64>(2)? as u64,
+                    ))
+                },
             )
             .optional()
             .map_err(|e| e.to_string())?;
-        let (inc, pos, dpos) = match meta {
-            Some((i, p, d)) => (i as u64, p as u64, d as u64),
+
+        let (inc, pos, dur) = match existing {
+            Some(row) => row,
             None => {
                 conn.execute(
                     "INSERT INTO t3_meta (id, incarnation, position, durable_position) VALUES (1, ?1, 0, 0)",
@@ -185,8 +256,8 @@ impl Tier3SqlServer {
                 )
                 .map_err(|e| e.to_string())?;
                 conn.execute(
-                    "INSERT OR IGNORE INTO t3_partitions (partition_key, group_name, parent_key, deleted_at_pos)
-                     VALUES ('everyone', NULL, NULL, NULL)",
+                    "INSERT OR IGNORE INTO t3_partitions (partition_key, group_name, parent_key, deleted_at_pos, order_key)
+                     VALUES ('everyone', NULL, NULL, NULL, 0)",
                     [],
                 )
                 .map_err(|e| e.to_string())?;
@@ -194,34 +265,40 @@ impl Tier3SqlServer {
             }
         };
 
-        let mut server = Self {
+        let mut srv = Self {
             conn,
             schema,
             incarnation: inc,
             position: pos,
-            durable_position: dpos,
-            sync_durable,
+            durable_position: dur,
+            durability_mode,
             unit_stamp: HashMap::new(),
             account_dir_stamp: HashMap::new(),
             partition_auth_stamp: HashMap::new(),
+            root_stamp: HashMap::new(),
             partitions: HashMap::new(),
+            through_children: HashMap::new(),
             memberships_by_account: HashMap::new(),
             members_by_partition: HashMap::new(),
             active_segments: HashMap::new(),
-            segment_counts: HashMap::new(),
+            segment_stats: HashMap::new(),
             installations: HashMap::new(),
+            published_snapshot: Arc::new(StampsSnapshot::default()),
+            snapshot_ring: VecDeque::new(),
+            last_touched_partitions: Vec::new(),
             last_decision_statements: 0,
             last_reply_sql_queries: 0,
         };
-        server.hydrate_stamps()?;
-        Ok(server)
+        srv.rebuild_in_memory_caches()?;
+        srv.publish_snapshot();
+        Ok(srv)
     }
 
-    fn hydrate_stamps(&mut self) -> Result<(), String> {
+    fn rebuild_in_memory_caches(&mut self) -> Result<(), String> {
         {
             let mut stmt = self
                 .conn
-                .prepare("SELECT partition_key, parent_key, deleted_at_pos FROM t3_partitions")
+                .prepare("SELECT partition_key, parent_key, deleted_at_pos, order_key FROM t3_partitions")
                 .map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map([], |r| {
@@ -229,21 +306,34 @@ impl Tier3SqlServer {
                         r.get::<_, String>(0)?,
                         r.get::<_, Option<String>>(1)?,
                         r.get::<_, Option<i64>>(2)?,
+                        r.get::<_, i64>(3)?,
                     ))
                 })
                 .map_err(|e| e.to_string())?;
-            for row in rows {
-                let (pk, parent_k, del) = row.map_err(|e| e.to_string())?;
+            for r in rows {
+                let (pk, parent_k, del, order_key) = r.map_err(|e| e.to_string())?;
                 let pid = PartitionId::parse_canonical(&pk)?;
                 let parent = parent_k
                     .as_deref()
                     .map(PartitionId::parse_canonical)
                     .transpose()?;
+                if let Some(ref pp) = parent {
+                    self.through_children
+                        .entry(pp.clone())
+                        .or_default()
+                        .insert(pid.clone());
+                }
+                if let Some(dp) = del {
+                    let dp = dp as u64;
+                    self.partition_auth_stamp.insert(pid.clone(), dp);
+                    self.root_stamp.insert(pid.clone(), dp);
+                }
                 self.partitions.insert(
                     pid,
-                    CachedPartitionMeta {
+                    SnapshotPartitionMeta {
                         parent,
                         deleted_at_pos: del.map(|v| v as u64),
+                        order_key,
                     },
                 );
             }
@@ -251,7 +341,7 @@ impl Tier3SqlServer {
         {
             let mut stmt = self
                 .conn
-                .prepare("SELECT partition_key, account_id, role, expires_at FROM t3_memberships")
+                .prepare("SELECT partition_key, account_id, role, expires_at, granted_pos FROM t3_memberships")
                 .map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map([], |r| {
@@ -260,22 +350,28 @@ impl Tier3SqlServer {
                         r.get::<_, String>(1)?,
                         r.get::<_, i64>(2)?,
                         r.get::<_, Option<i64>>(3)?,
+                        r.get::<_, i64>(4)? as u64,
                     ))
                 })
                 .map_err(|e| e.to_string())?;
-            for row in rows {
-                let (pk, acct, role_i, exp) = row.map_err(|e| e.to_string())?;
+            for r in rows {
+                let (pk, acct, role_i, exp, gpos) = r.map_err(|e| e.to_string())?;
                 let pid = PartitionId::parse_canonical(&pk)?;
-                let role = if role_i == 1 { Role::Owner } else { Role::Member };
-                let cm = CachedMembership { role, expires_at: exp };
+                let role = if role_i == 0 { Role::Owner } else { Role::Member };
+                let cm = SnapshotMembership {
+                    role,
+                    expires_at: exp,
+                };
                 self.memberships_by_account
                     .entry(acct.clone())
                     .or_default()
-                    .insert(pid.clone(), cm.clone());
+                    .insert(pid.clone(), cm);
                 self.members_by_partition
-                    .entry(pid)
+                    .entry(pid.clone())
                     .or_default()
                     .insert(acct, cm);
+                let e = self.partition_auth_stamp.entry(pid).or_insert(0);
+                *e = (*e).max(gpos);
             }
         }
         {
@@ -284,19 +380,20 @@ impl Tier3SqlServer {
                 .prepare("SELECT account_id, MAX(dir_pos) FROM t3_dir_log GROUP BY account_id")
                 .map_err(|e| e.to_string())?;
             let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)))
                 .map_err(|e| e.to_string())?;
-            for row in rows {
-                let (acct, p) = row.map_err(|e| e.to_string())?;
-                self.account_dir_stamp.insert(acct, p as u64);
+            for r in rows {
+                let (acct, max_pos) = r.map_err(|e| e.to_string())?;
+                self.account_dir_stamp.insert(acct, max_pos);
             }
         }
         {
             let mut stmt = self
                 .conn
                 .prepare(
-                    "SELECT partition_key, collection, segment_index, MAX(updated_pos), COUNT(*)
-                     FROM t3_rows GROUP BY partition_key, collection, segment_index",
+                    "SELECT partition_key, collection, segment_index, is_root, COUNT(*), COALESCE(SUM(LENGTH(value) + LENGTH(row_key) + LENGTH(collection) + 32), 0), MAX(updated_pos)
+                     FROM t3_rows
+                     GROUP BY partition_key, collection, segment_index, is_root",
                 )
                 .map_err(|e| e.to_string())?;
             let rows = stmt
@@ -305,46 +402,208 @@ impl Tier3SqlServer {
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, i64>(2)?,
-                        r.get::<_, i64>(3)?,
-                        r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(3)? != 0,
+                        r.get::<_, i64>(4)? as usize,
+                        r.get::<_, i64>(5)? as usize,
+                        r.get::<_, i64>(6)? as u64,
                     ))
                 })
                 .map_err(|e| e.to_string())?;
-            for row in rows {
-                let (pk, coll, seg, max_pos, cnt) = row.map_err(|e| e.to_string())?;
+            for r in rows {
+                let (pk, coll, seg, is_root, cnt, bytes, max_pos) = r.map_err(|e| e.to_string())?;
                 let pid = PartitionId::parse_canonical(&pk)?;
-                let unit = if seg < 0 {
-                    UnitId::PartitionEager(pid.clone())
+                let unit = if is_root {
+                    let rs = self.root_stamp.entry(pid).or_insert(0);
+                    *rs = (*rs).max(max_pos);
+                    UnitId::AccountRoots
+                } else if seg < 0 {
+                    UnitId::PartitionEager(pid)
                 } else {
-                    let sidx = seg as u32;
-                    let entry = self
+                    let s = seg as u32;
+                    let tail = self
                         .active_segments
                         .entry((pid.clone(), coll.clone()))
                         .or_insert(0);
-                    if sidx > *entry {
-                        *entry = sidx;
-                    }
-                    self.segment_counts
-                        .insert((pid.clone(), coll.clone(), sidx), cnt as usize);
+                    *tail = (*tail).max(s);
+                    self.segment_stats
+                        .insert((pid.clone(), coll.clone(), s), (cnt, bytes));
                     UnitId::Segment {
-                        partition: pid.clone(),
+                        partition: pid,
                         collection: coll,
-                        segment_index: sidx,
+                        segment_index: s,
                     }
                 };
-                let e = self.unit_stamp.entry(unit).or_insert(0);
-                *e = (*e).max(max_pos as u64);
+                let entry = self.unit_stamp.entry(unit).or_insert(0);
+                *entry = (*entry).max(max_pos);
+            }
+        }
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT partition_key, collection, segment_index, is_root, MAX(gone_pos)
+                     FROM t3_gone
+                     GROUP BY partition_key, collection, segment_index, is_root",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)? != 0,
+                        r.get::<_, i64>(4)? as u64,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for r in rows {
+                let (pk, coll, seg, is_root, max_pos) = r.map_err(|e| e.to_string())?;
+                let pid = PartitionId::parse_canonical(&pk)?;
+                let unit = if is_root {
+                    UnitId::AccountRoots
+                } else if seg < 0 {
+                    UnitId::PartitionEager(pid)
+                } else {
+                    UnitId::Segment {
+                        partition: pid,
+                        collection: coll,
+                        segment_index: seg as u32,
+                    }
+                };
+                let entry = self.unit_stamp.entry(unit).or_insert(0);
+                *entry = (*entry).max(max_pos);
+            }
+        }
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT installation_hex, account_id, frontier, chain, attached_version, attached_set_json FROM t3_installations")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)? as u64,
+                        r.get::<_, Vec<u8>>(3)?,
+                        r.get::<_, i64>(4)? as u64,
+                        r.get::<_, String>(5)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for r in rows {
+                let (ihex, acct, frontier, chain_b, attached_version, attached_json) =
+                    r.map_err(|e| e.to_string())?;
+                let inst_b = snapback6_wire::hex_decode(&ihex)
+                    .ok_or_else(|| "invalid installation hex".to_string())?;
+                let inst: Installation = inst_b
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| "bad installation len")?;
+                let chain: Chain = chain_b
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| "bad chain len")?;
+                let attached_vec: Vec<UnitId> =
+                    serde_json::from_str(&attached_json).unwrap_or_default();
+                let attached_digest = attached_units_digest(&attached_vec);
+                let attached_set: BTreeSet<UnitId> = attached_vec.into_iter().collect();
+                let mut verdicts = BTreeMap::new();
+                let mut vstmt = self
+                    .conn
+                    .prepare(
+                        "SELECT number, accepted, reason, position, chain, meta_json FROM t3_verdicts
+                         WHERE installation_hex = ?1 ORDER BY number ASC",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let vrows = vstmt
+                    .query_map(params![ihex], |vr| {
+                        Ok((
+                            vr.get::<_, i64>(0)? as u64,
+                            vr.get::<_, i64>(1)? != 0,
+                            vr.get::<_, i64>(2)? as u8,
+                            vr.get::<_, i64>(3)? as u64,
+                            vr.get::<_, Vec<u8>>(4)?,
+                            vr.get::<_, String>(5)?,
+                        ))
+                    })
+                    .map_err(|e| e.to_string())?;
+                for vr in vrows {
+                    let (number, accepted, reason_code, position, cb, meta_json) =
+                        vr.map_err(|e| e.to_string())?;
+                    let c: Chain = cb.as_slice().try_into().map_err(|_| "bad verdict chain")?;
+                    let (written_units, server_stamps): (Vec<UnitId>, Vec<(u32, i64)>) =
+                        serde_json::from_str(&meta_json).unwrap_or_default();
+                    verdicts.insert(
+                        number,
+                        Tier3Outcome {
+                            number,
+                            accepted,
+                            reason: reason_code,
+                            position,
+                            chain: c,
+                            written_units,
+                            server_stamps,
+                        },
+                    );
+                }
+                self.installations.insert(
+                    inst,
+                    CachedInstallation {
+                        account_id: acct,
+                        frontier,
+                        chain,
+                        verdicts,
+                        attached_version,
+                        attached_set,
+                        attached_digest,
+                        prev_attached_version: None,
+                        prev_attached_set: BTreeSet::new(),
+                    },
+                );
             }
         }
         Ok(())
     }
 
-    pub fn last_decision_statements(&self) -> usize {
-        self.last_decision_statements
+    fn publish_snapshot(&mut self) {
+        let snap = Arc::new(StampsSnapshot {
+            incarnation: self.incarnation,
+            position: self.position,
+            durable_position: self.durable_position(),
+            durability_mode: self.durability_mode,
+            unit_stamp: self.unit_stamp.clone(),
+            account_dir_stamp: self.account_dir_stamp.clone(),
+            partition_auth_stamp: self.partition_auth_stamp.clone(),
+            root_stamp: self.root_stamp.clone(),
+            partitions: self.partitions.clone(),
+            through_children: self.through_children.clone(),
+            memberships_by_account: self.memberships_by_account.clone(),
+            members_by_partition: self.members_by_partition.clone(),
+            active_segments: self.active_segments.clone(),
+        });
+        self.published_snapshot = Arc::clone(&snap);
+        self.snapshot_ring.push_back(snap);
+        while self.snapshot_ring.len() > 64 {
+            self.snapshot_ring.pop_front();
+        }
     }
 
-    pub fn last_reply_sql_queries(&self) -> usize {
-        self.last_reply_sql_queries
+    pub fn stamps_snapshot(&self) -> Arc<StampsSnapshot> {
+        Arc::clone(&self.published_snapshot)
+    }
+
+    pub fn snapshot_at(&self, position: u64) -> Option<Arc<StampsSnapshot>> {
+        self.snapshot_ring
+            .iter()
+            .rev()
+            .find(|s| s.position == position)
+            .cloned()
+    }
+
+    pub fn last_touched_partitions(&self) -> &[PartitionId] {
+        &self.last_touched_partitions
     }
 
     pub fn incarnation(&self) -> u64 {
@@ -355,105 +614,196 @@ impl Tier3SqlServer {
         self.position
     }
 
+    pub fn durable_position(&self) -> u64 {
+        if self.durability_mode == DurabilityModeFlag::Ephemeral {
+            0
+        } else {
+            self.durable_position
+        }
+    }
+
+    pub fn durability_mode(&self) -> DurabilityModeFlag {
+        self.durability_mode
+    }
+
+    pub fn effective_gate_pos(&self) -> u64 {
+        match self.durability_mode {
+            DurabilityModeFlag::Ephemeral => self.position,
+            DurabilityModeFlag::AsyncArchive | DurabilityModeFlag::SyncArchive => {
+                self.durable_position
+            }
+        }
+    }
+
+    /// Returns durable unshipped commit-group batches (`batch_end > after_d`) directly from
+    /// SQLite so the off-writer archive shipper recovers crash-idempotently after any kill!
+    pub fn read_unshipped_commit_batches(
+        &self,
+        after_d: u64,
+        limit: usize,
+    ) -> Result<Vec<CommitGroupLogBatch>, String> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT batch_start, batch_end FROM t3_commit_batches
+                 WHERE batch_end > ?1 ORDER BY batch_start ASC LIMIT ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        let batches: Vec<(u64, u64)> = stmt
+            .query_map(params![after_d as i64, limit as i64], |r| {
+                Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+
+        let mut out = Vec::with_capacity(batches.len());
+        let mut lstmt = self
+            .conn
+            .prepare_cached(
+                "SELECT position, is_erasure, payload FROM t3_logical_log
+                 WHERE position >= ?1 AND position <= ?2 ORDER BY position ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        for (start, end) in batches {
+            let recs = lstmt
+                .query_map(params![start as i64, end as i64], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)? as u64,
+                        r.get::<_, i64>(1)? != 0,
+                        r.get::<_, Vec<u8>>(2)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            out.push(CommitGroupLogBatch {
+                batch_start: start,
+                batch_end: end,
+                records: recs,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Advances durable position `D` through the writer actor and prunes local `t3_logical_log`
+    /// and `t3_commit_batches` strictly where `<= new_d` (`LLP 5000.007 D2.2`).
+    pub fn advance_durable(&mut self, new_d: u64) -> Result<u64, String> {
+        if self.durability_mode == DurabilityModeFlag::Ephemeral {
+            return Ok(0);
+        }
+        let target = self.durable_position.max(new_d.min(self.position));
+        if target > self.durable_position {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| e.to_string())?;
+            tx.execute(
+                "UPDATE t3_meta SET durable_position = ?1 WHERE id = 1",
+                params![target as i64],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute(
+                "DELETE FROM t3_logical_log WHERE position <= ?1",
+                params![target as i64],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute(
+                "DELETE FROM t3_commit_batches WHERE batch_end <= ?1",
+                params![target as i64],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+            self.durable_position = target;
+            self.publish_snapshot();
+        }
+        Ok(self.durable_position)
+    }
+
+    pub fn last_decision_statements(&self) -> usize {
+        self.last_decision_statements
+    }
+
+    pub fn last_reply_sql_queries(&self) -> usize {
+        self.last_reply_sql_queries
+    }
+
+    pub fn set_schema_release(&mut self, manifest: snapback6_schema::releases::ReleaseManifest) {
+        self.schema.release = Some(manifest);
+    }
+
     pub fn register_installation(
         &mut self,
         account_id: &str,
         installation: Installation,
-    ) -> Result<u64, String> {
-        let acct_part = PartitionId::Account(account_id.to_owned());
-        let pk = acct_part.canonical_key();
-        self.conn
-            .execute(
-                "INSERT OR IGNORE INTO t3_partitions (partition_key, group_name, parent_key, deleted_at_pos)
-                 VALUES (?1, NULL, NULL, NULL)",
-                params![pk],
-            )
-            .map_err(|e| e.to_string())?;
-        self.conn
-            .execute(
-                "INSERT OR IGNORE INTO t3_memberships (partition_key, account_id, role, expires_at, granted_pos)
-                 VALUES (?1, ?2, 1, NULL, 0)",
-                params![pk, account_id],
-            )
-            .map_err(|e| e.to_string())?;
-        self.partitions.entry(acct_part.clone()).or_insert(CachedPartitionMeta {
-            parent: None,
-            deleted_at_pos: None,
-        });
-        let owner_mem = CachedMembership {
-            role: Role::Owner,
-            expires_at: None,
-        };
-        self.memberships_by_account
-            .entry(account_id.to_owned())
-            .or_default()
-            .entry(acct_part.clone())
-            .or_insert_with(|| owner_mem.clone());
-        self.members_by_partition
-            .entry(acct_part)
-            .or_default()
-            .entry(account_id.to_owned())
-            .or_insert(owner_mem);
-        let genesis = genesis_chain(&installation, self.incarnation);
+    ) -> Result<(), String> {
+        if self.installations.contains_key(&installation) {
+            return Ok(());
+        }
         let ihex = hex_encode(&installation);
+        let genesis = genesis_chain(&installation, self.incarnation);
         self.conn
             .execute(
-                "INSERT OR IGNORE INTO t3_installations (installation_hex, account_id, frontier, chain)
-                 VALUES (?1, ?2, 0, ?3)",
+                "INSERT OR IGNORE INTO t3_installations
+                 (installation_hex, account_id, frontier, chain, attached_version, attached_set_json)
+                 VALUES (?1, ?2, 0, ?3, 0, '[]')",
                 params![ihex, account_id, genesis.as_slice()],
             )
             .map_err(|e| e.to_string())?;
-        self.installations
-            .entry(installation)
-            .or_insert_with(|| CachedInstallation {
+        let empty_digest = attached_units_digest(&[]);
+        self.installations.insert(
+            installation,
+            CachedInstallation {
                 account_id: account_id.to_owned(),
                 frontier: 0,
                 chain: genesis,
                 verdicts: BTreeMap::new(),
-                staging_progress: BTreeMap::new(),
-            });
-        Ok(self.incarnation)
+                attached_version: 0,
+                attached_set: BTreeSet::new(),
+                attached_digest: empty_digest,
+                prev_attached_version: None,
+                prev_attached_set: BTreeSet::new(),
+            },
+        );
+        Ok(())
     }
 
-    #[inline]
-    fn can_read_with_map(
-        partitions: &HashMap<PartitionId, CachedPartitionMeta>,
-        acct_mems: Option<&HashMap<PartitionId, CachedMembership>>,
-        account_id: &str,
-        partition: &PartitionId,
-        now_ms: i64,
-    ) -> bool {
+    pub fn schema(&self) -> &Tier3Schema {
+        &self.schema
+    }
+
+    pub fn can_read(&self, account_id: &str, partition: &PartitionId, now_ms: i64) -> bool {
         match partition {
             PartitionId::Everyone => true,
             PartitionId::Account(owner) => owner == account_id,
             PartitionId::Root { .. } => {
-                let Some(meta) = partitions.get(partition) else {
-                    return false;
-                };
-                if meta.deleted_at_pos.is_some() {
-                    return false;
-                }
-                if let Some(m) = acct_mems.and_then(|mm| mm.get(partition))
-                    && m.expires_at.is_none_or(|exp| now_ms < exp)
-                {
-                    return true;
-                }
-                if let Some(ref parent) = meta.parent {
-                    return Self::can_read_with_map(partitions, acct_mems, account_id, parent, now_ms);
+                let mut cur = Some(partition);
+                while let Some(p) = cur {
+                    let Some(meta) = self.partitions.get(p) else {
+                        return false;
+                    };
+                    if meta.deleted_at_pos.is_some() {
+                        return false;
+                    }
+                    if let Some(m) = self
+                        .memberships_by_account
+                        .get(account_id)
+                        .and_then(|map| map.get(p))
+                        && m.expires_at.is_none_or(|exp| now_ms < exp)
+                    {
+                        return true;
+                    }
+                    cur = meta.parent.as_ref();
                 }
                 false
             }
         }
     }
 
-    fn can_read(&self, account_id: &str, partition: &PartitionId, now_ms: i64) -> bool {
-        let acct_mems = self.memberships_by_account.get(account_id);
-        Self::can_read_with_map(&self.partitions, acct_mems, account_id, partition, now_ms)
-    }
-
     fn is_owner(&self, account_id: &str, partition: &PartitionId, now_ms: i64) -> bool {
         match partition {
             PartitionId::Account(owner) => owner == account_id,
+            PartitionId::Everyone => false,
             PartitionId::Root { .. } => {
                 let Some(meta) = self.partitions.get(partition) else {
                     return false;
@@ -464,59 +814,64 @@ impl Tier3SqlServer {
                 if let Some(m) = self
                     .memberships_by_account
                     .get(account_id)
-                    .and_then(|mm| mm.get(partition))
+                    .and_then(|map| map.get(partition))
                     && m.role == Role::Owner
                     && m.expires_at.is_none_or(|exp| now_ms < exp)
                 {
                     return true;
                 }
-                if let Some(ref parent) = meta.parent {
+                if let Some(parent) = &meta.parent {
                     return self.is_owner(account_id, parent, now_ms);
                 }
                 false
             }
-            PartitionId::Everyone => false,
         }
     }
 
     fn owner_count(&self, partition: &PartitionId, now_ms: i64) -> usize {
         self.members_by_partition
             .get(partition)
-            .map(|mm| {
-                mm.values()
-                    .filter(|m| m.role == Role::Owner && m.expires_at.is_none_or(|exp| now_ms < exp))
+            .map(|m| {
+                m.values()
+                    .filter(|cm| cm.role == Role::Owner && cm.expires_at.is_none_or(|e| now_ms < e))
                     .count()
             })
             .unwrap_or(0)
     }
 
-    fn lazy_config(&self, partition: &PartitionId, collection: &str) -> Option<(u32, usize)> {
-        let PartitionId::Root { group, .. } = partition else {
-            return None;
-        };
-        let g = self.schema.groups.get(group)?;
-        let cfg = g.lazy_collections.get(collection)?;
-        Some((cfg.hold_newest, cfg.segment_capacity.max(1)))
+    fn group_spec(&self, partition: &PartitionId) -> Option<&crate::types::Tier3GroupSpec> {
+        match partition {
+            PartitionId::Root { group, .. } => self.schema.groups.get(group),
+            PartitionId::Account(_) => self.schema.groups.get("account"),
+            PartitionId::Everyone => self.schema.groups.get("everyone"),
+        }
     }
 
-    fn initial_units_for_partition(&self, partition: &PartitionId) -> Vec<UnitId> {
+    fn lazy_config(
+        &self,
+        partition: &PartitionId,
+        collection: &str,
+    ) -> Option<&crate::types::LazyCollectionConfig> {
+        self.group_spec(partition)
+            .and_then(|g| g.lazy_collections.get(collection))
+    }
+
+    fn initial_units_for(&self, partition: &PartitionId) -> Vec<UnitId> {
         let mut units = vec![UnitId::PartitionEager(partition.clone())];
-        if let PartitionId::Root { group, .. } = partition
-            && let Some(g) = self.schema.groups.get(group)
-        {
-            for (coll, cfg) in &g.lazy_collections {
-                let active = self
+        if let Some(gs) = self.group_spec(partition) {
+            for (coll, cfg) in &gs.lazy_collections {
+                let tail = self
                     .active_segments
                     .get(&(partition.clone(), coll.clone()))
                     .copied()
                     .unwrap_or(0);
                 let hold = cfg.hold_newest.max(1);
-                let first = active.saturating_sub(hold - 1);
-                for idx in first..=active {
+                let start = tail.saturating_sub(hold - 1);
+                for seg in start..=tail {
                     units.push(UnitId::Segment {
                         partition: partition.clone(),
                         collection: coll.clone(),
-                        segment_index: idx,
+                        segment_index: seg,
                     });
                 }
             }
@@ -525,7 +880,9 @@ impl Tier3SqlServer {
     }
 
     /// Handle a Tier-3 sync request using in-memory partition/unit stamps so idle replies
-    /// over 801 attached partitions execute ZERO SQLite row scans (`LLP 5000` §9)!
+    /// over 801 attached partitions execute in well under `0.1 ms` (`LLP 5000` §9) with
+    /// zero SQLite queries when unchanged, and group-commits all actions in `req.actions`
+    /// in ONE `PRAGMA synchronous = FULL` `IMMEDIATE` transaction!
     pub fn handle_sync(
         &mut self,
         account_id: &str,
@@ -533,215 +890,330 @@ impl Tier3SqlServer {
         req: &Tier3SyncRequest,
     ) -> Result<Tier3SyncReply, String> {
         self.last_reply_sql_queries = 0;
+        self.last_touched_partitions.clear();
 
         if req.incarnation != self.incarnation {
+            let (restored_frontier, restored_chain, preserved_verdicts) =
+                if let Some(inst) = self.installations.get(&req.installation) {
+                    if inst.account_id == account_id {
+                        let list: Vec<Tier3Outcome> = inst
+                            .verdicts
+                            .range(req.first_number..)
+                            .map(|(_, o)| o.clone())
+                            .collect();
+                        (inst.frontier, inst.chain, list)
+                    } else {
+                        (0, genesis_chain(&req.installation, self.incarnation), Vec::new())
+                    }
+                } else {
+                    (0, genesis_chain(&req.installation, self.incarnation), Vec::new())
+                };
             return Ok(Tier3SyncReply::Refused(Tier3Refusal::WrongIncarnation {
                 server_incarnation: self.incarnation,
+                restored_frontier,
+                restored_chain,
+                preserved_verdicts,
             }));
-        }
-        let Some(inst_ref) = self.installations.get(&req.installation) else {
-            return Ok(Tier3SyncReply::Refused(Tier3Refusal::Unauthorized));
-        };
-        if inst_ref.account_id != account_id {
-            return Ok(Tier3SyncReply::Refused(Tier3Refusal::Unauthorized));
         }
         if req.base > self.position {
             return Ok(Tier3SyncReply::Refused(Tier3Refusal::WrongBase));
         }
 
-        // Ultra-fast zero-clone, zero-SQLite path for read-only/poll exchanges (`LLP 5000` §9):
-        // when no actions/attach/release are pending and chain matches `inst_ref.chain`,
-        // check `account_dir_stamp` and every attached unit's in-memory `unit_stamp` with
-        // ZERO heap allocations and ZERO SQLite queries when idle!
-        if req.actions.is_empty() && req.want_attach.is_empty() && req.want_release.is_empty() {
-            if req.first_number == inst_ref.frontier + 1 && req.chain != inst_ref.chain {
+        if let Some(rel) = &self.schema.release
+            && req.schema_family != 0
+            && req.schema_family < rel.schema.family
+        {
+            return Ok(Tier3SyncReply::Refused(Tier3Refusal::FamilyRetired {
+                min_schema_family: rel.schema.family,
+            }));
+        }
+
+        // Fast O(1) idle short-circuit for pure read polls with zero actions, zero attaches/releases,
+        // and unchanged directory/attached units (`LLP 5000 §9`: <= 0.1ms over 801 partitions!).
+        if req.actions.is_empty()
+            && req.want_attach.is_empty()
+            && req.want_release.is_empty()
+            && req.transfers.is_empty()
+            && req.behind_units.is_empty()
+            && let Some(inst) = self.installations.get(&req.installation)
+        {
+            if inst.account_id != account_id {
+                return Ok(Tier3SyncReply::Refused(Tier3Refusal::Unauthorized));
+            }
+            let expected_chain = if req.first_number == 1 {
+                genesis_chain(&req.installation, self.incarnation)
+            } else if let Some(prev) = inst.verdicts.get(&(req.first_number - 1)) {
+                prev.chain
+            } else {
                 return Ok(Tier3SyncReply::Refused(Tier3Refusal::CopiedStore {
-                    server_frontier: inst_ref.frontier,
-                    server_chain: inst_ref.chain,
+                    server_frontier: inst.frontier,
+                    server_chain: inst.chain,
+                    matched_verdicts: Vec::new(),
+                }));
+            };
+            if req.chain != expected_chain {
+                return Ok(Tier3SyncReply::Refused(Tier3Refusal::CopiedStore {
+                    server_frontier: inst.frontier,
+                    server_chain: inst.chain,
                     matched_verdicts: Vec::new(),
                 }));
             }
-            if req.first_number > inst_ref.frontier + 1 {
-                return Ok(Tier3SyncReply::Refused(Tier3Refusal::WrongBase));
-            }
-            let inst_frontier = inst_ref.frontier;
-            let inst_chain = inst_ref.chain;
             let dir_changed = self
                 .account_dir_stamp
                 .get(account_id)
                 .copied()
                 .unwrap_or(0)
                 > req.base;
-            let acct_mems = self.memberships_by_account.get(account_id);
-            let mut detached_partitions: Vec<PartitionId> = Vec::new();
-            let mut changed_units: Vec<UnitId> = Vec::new();
-            for unit in &req.attached_units {
-                if let Some(p) = unit.partition()
-                    && !Self::can_read_with_map(&self.partitions, acct_mems, account_id, p, now_ms)
-                {
-                    if !detached_partitions.contains(p) {
-                        detached_partitions.push(p.clone());
+            let empty_digest = attached_units_digest(&[]);
+            let version_ok = if req.attached_units.is_empty() {
+                (req.attached_version == 0 && inst.attached_set.is_empty())
+                    || (req.attached_version == inst.attached_version
+                        && req.attached_digest == inst.attached_digest)
+            } else {
+                req.attached_units.len() == inst.attached_set.len()
+                    && req.attached_units.iter().all(|u| inst.attached_set.contains(u))
+            };
+            if !dir_changed && version_ok {
+                let mut any_auth_changed = false;
+                let mut fast_changed: Vec<UnitId> = Vec::new();
+                for u in &inst.attached_set {
+                    if let Some(p) = u.partition()
+                        && (self.partition_auth_stamp.get(p).copied().unwrap_or(0) > req.base
+                            || !self.can_read(account_id, p, now_ms))
+                    {
+                        any_auth_changed = true;
+                        break;
                     }
-                    continue;
+                    if self.unit_stamp.get(u).copied().unwrap_or(0) > req.base {
+                        fast_changed.push(u.clone());
+                    }
                 }
-                if self.unit_stamp.get(unit).copied().unwrap_or(0) > req.base {
-                    changed_units.push(unit.clone());
+                if !any_auth_changed {
+                    let reply_digest = if inst.attached_set.is_empty() {
+                        empty_digest
+                    } else {
+                        inst.attached_digest
+                    };
+                    let frontier = inst.frontier;
+                    let chain = inst.chain;
+                    let attached_version = inst.attached_version;
+                    let budget = if req.max_reply_bytes == 0 {
+                        usize::MAX
+                    } else {
+                        req.max_reply_bytes as usize
+                    };
+                    let mut used_bytes = 128usize;
+                    let mut admitted_any_unit = false;
+                    let mut unit_deltas = Vec::with_capacity(fast_changed.len());
+                    let mut deferred_units = Vec::new();
+                    let empty_dir: [DirectoryDelta; 0] = [];
+                    let empty_det = BTreeSet::new();
+                    for unit in fast_changed {
+                        let rows = self.query_unit_delta_sql(
+                            account_id,
+                            &unit,
+                            req.base,
+                            now_ms,
+                            &empty_dir,
+                            &empty_det,
+                        )?;
+                        if !rows.is_empty() {
+                            let delta_bytes: usize = rows
+                                .iter()
+                                .map(|r| {
+                                    32 + r.collection.len()
+                                        + r.key.len()
+                                        + r.value.as_ref().map_or(0, Vec::len)
+                                })
+                                .sum();
+                            if admitted_any_unit && used_bytes + delta_bytes > budget {
+                                deferred_units.push(unit);
+                                continue;
+                            }
+                            used_bytes += delta_bytes;
+                            admitted_any_unit = true;
+                            unit_deltas.push(UnitDelta {
+                                unit,
+                                cut: self.position,
+                                rows,
+                            });
+                        }
+                    }
+                    return Ok(Tier3SyncReply::Ok(Tier3SyncResponse {
+                        incarnation: self.incarnation,
+                        installation: req.installation,
+                        base: req.base,
+                        position: self.position,
+                        durable_position: self.durable_position(),
+                        durability_mode: self.durability_mode,
+                        frontier,
+                        chain,
+                        attached_version,
+                        attached_digest: reply_digest,
+                        outcomes: Vec::new(),
+                        directory_deltas: Vec::new(),
+                        detached_partitions: Vec::new(),
+                        unit_deltas,
+                        staged_pages: Vec::new(),
+                        deferred_units,
+                    }));
                 }
             }
-            if !dir_changed && detached_partitions.is_empty() && changed_units.is_empty() {
-                return Ok(Tier3SyncReply::Ok(Tier3SyncResponse {
-                    incarnation: self.incarnation,
-                    installation: req.installation,
-                    base: req.base,
-                    position: self.position,
-                    durable_position: self.durable_position,
-                    frontier: inst_frontier,
-                    chain: inst_chain,
-                    outcomes: Vec::new(),
-                    directory_deltas: Vec::new(),
-                    detached_partitions: Vec::new(),
-                    unit_deltas: Vec::new(),
-                    staged_pages: Vec::new(),
-                }));
-            }
-            detached_partitions.sort();
-            detached_partitions.dedup();
-            changed_units.sort();
-            changed_units.dedup();
+        }
 
-            let mut directory_deltas = Vec::new();
-            if dir_changed {
-                self.last_reply_sql_queries += 1;
-                let mut stmt = self
-                    .conn
-                    .prepare_cached(
-                        "SELECT payload FROM t3_dir_log
-                         WHERE account_id = ?1 AND dir_pos > ?2
-                         ORDER BY seq ASC",
-                    )
-                    .map_err(|e| e.to_string())?;
-                let rows = stmt
-                    .query_map(params![account_id, req.base as i64], |r| r.get::<_, String>(0))
-                    .map_err(|e| e.to_string())?;
-                for r in rows {
-                    let json = r.map_err(|e| e.to_string())?;
-                    let delta: DirectoryDelta =
-                        serde_json::from_str(&json).map_err(|e| e.to_string())?;
-                    directory_deltas.push(delta);
+        let (
+            mut frontier,
+            mut chain,
+            mut verdicts,
+            mut attached_version,
+            mut attached_set,
+            mut prev_attached_version,
+            mut prev_attached_set,
+        ) = match self.installations.get(&req.installation).cloned() {
+            Some(st) => {
+                if st.account_id != account_id {
+                    return Ok(Tier3SyncReply::Refused(Tier3Refusal::Unauthorized));
                 }
+                (
+                    st.frontier,
+                    st.chain,
+                    st.verdicts,
+                    st.attached_version,
+                    st.attached_set,
+                    st.prev_attached_version,
+                    st.prev_attached_set,
+                )
             }
-            let mut unit_deltas = Vec::new();
-            for unit in changed_units {
-                let rows = self.query_unit_delta_sql(&unit, req.base)?;
-                if !rows.is_empty() {
-                    unit_deltas.push(UnitDelta {
-                        unit,
-                        cut: self.position,
-                        rows,
-                    });
-                }
-            }
-            return Ok(Tier3SyncReply::Ok(Tier3SyncResponse {
-                incarnation: self.incarnation,
-                installation: req.installation,
-                base: req.base,
-                position: self.position,
-                durable_position: self.durable_position,
-                frontier: inst_frontier,
-                chain: inst_chain,
-                outcomes: Vec::new(),
-                directory_deltas,
-                detached_partitions,
-                unit_deltas,
-                staged_pages: Vec::new(),
+            None => (
+                0,
+                genesis_chain(&req.installation, self.incarnation),
+                BTreeMap::new(),
+                0,
+                BTreeSet::new(),
+                None,
+                BTreeSet::new(),
+            ),
+        };
+
+        let expected_chain_before = if req.first_number == 1 {
+            genesis_chain(&req.installation, self.incarnation)
+        } else if let Some(prev) = verdicts.get(&(req.first_number - 1)) {
+            prev.chain
+        } else {
+            return Ok(Tier3SyncReply::Refused(Tier3Refusal::CopiedStore {
+                server_frontier: frontier,
+                server_chain: chain,
+                matched_verdicts: Vec::new(),
+            }));
+        };
+        if req.chain != expected_chain_before {
+            return Ok(Tier3SyncReply::Refused(Tier3Refusal::CopiedStore {
+                server_frontier: frontier,
+                server_chain: chain,
+                matched_verdicts: Vec::new(),
             }));
         }
 
-        let inst = inst_ref.clone();
-
-        // Fast-path copied-store check (identical to ReferenceTier3Server).
-        let expected_prev_chain = if req.first_number <= 1 {
-            genesis_chain(&req.installation, self.incarnation)
-        } else if let Some(prev) = inst.verdicts.get(&(req.first_number - 1)) {
-            prev.chain
-        } else {
-            return Ok(Tier3SyncReply::Refused(Tier3Refusal::WrongBase));
-        };
-        let mut cursor_chain = expected_prev_chain;
-        let mut diverged = false;
+        let mut probe_chain = req.chain;
         let mut matched_verdicts = Vec::new();
         for (idx, sub) in req.actions.iter().enumerate() {
             let num = req.first_number + idx as u64;
-            let op_bytes = sub.action.encode();
-            let cand_chain = next_chain(&cursor_chain, &sub.salt, &op_bytes);
-            if num <= inst.frontier
-                && let Some(existing) = inst.verdicts.get(&num)
-            {
-                if existing.chain == cand_chain {
-                    matched_verdicts.push(existing.clone());
-                    cursor_chain = cand_chain;
-                    continue;
+            let op_bytes = sub.action.encode_binary();
+            probe_chain = next_chain(&probe_chain, &sub.salt, &op_bytes);
+            if num <= frontier {
+                match verdicts.get(&num) {
+                    Some(existing) if existing.chain == probe_chain => {
+                        matched_verdicts.push(existing.clone());
+                    }
+                    _ => {
+                        return Ok(Tier3SyncReply::Refused(Tier3Refusal::CopiedStore {
+                            server_frontier: frontier,
+                            server_chain: chain,
+                            matched_verdicts,
+                        }));
+                    }
                 }
-                diverged = true;
-                break;
             }
-            cursor_chain = cand_chain;
-        }
-        if diverged
-            || (req.actions.is_empty()
-                && req.first_number == inst.frontier + 1
-                && req.chain != inst.chain)
-        {
-            return Ok(Tier3SyncReply::Refused(Tier3Refusal::CopiedStore {
-                server_frontier: inst.frontier,
-                server_chain: inst.chain,
-                matched_verdicts,
-            }));
         }
 
-        // 1. Decide submitted actions (each in one IMMEDIATE SQLite tx, counting statements!).
-        let mut frontier = inst.frontier;
-        let mut chain = inst.chain;
-        let mut verdicts = inst.verdicts;
-        let mut staging_progress = inst.staging_progress;
-        let mut outcomes = Vec::new();
+        // Reconcile idempotent server-stored attached set (`LLP 5000.007 D1.2`).
+        if !req.attached_units.is_empty() {
+            let next_set: BTreeSet<UnitId> = req.attached_units.iter().cloned().collect();
+            if next_set != attached_set {
+                prev_attached_version = Some(attached_version);
+                prev_attached_set = attached_set;
+                attached_set = next_set;
+                attached_version += 1;
+            }
+        } else if req.attached_version != 0 {
+            let cur_vec: Vec<UnitId> = attached_set.iter().cloned().collect();
+            let cur_digest = attached_units_digest(&cur_vec);
+            if req.attached_version == attached_version && req.attached_digest == cur_digest {
+            } else if prev_attached_version == Some(req.attached_version) {
+                let prev_vec: Vec<UnitId> = prev_attached_set.iter().cloned().collect();
+                if req.attached_digest == attached_units_digest(&prev_vec) {
+                    attached_set = prev_attached_set.clone();
+                    attached_version = req.attached_version;
+                } else {
+                    return Ok(Tier3SyncReply::Refused(
+                        Tier3Refusal::AttachedResyncRequired {
+                            server_attached_version: attached_version,
+                        },
+                    ));
+                }
+            } else {
+                return Ok(Tier3SyncReply::Refused(
+                    Tier3Refusal::AttachedResyncRequired {
+                        server_attached_version: attached_version,
+                    },
+                ));
+            }
+        }
+
+        let budget = if req.max_reply_bytes == 0 {
+            usize::MAX
+        } else {
+            req.max_reply_bytes as usize
+        };
+        let mut used_bytes = 128usize;
+
+        // 1. Group-commit new submitted actions in ONE `PRAGMA synchronous = FULL` transaction!
         let ihex = hex_encode(&req.installation);
-
+        let mut outcomes = Vec::new();
+        let mut new_to_decide = Vec::new();
         for (idx, sub) in req.actions.iter().enumerate() {
             let num = req.first_number + idx as u64;
             if num <= frontier {
-                if let Some(v) = verdicts.get(&num) {
-                    outcomes.push(v.clone());
+                if let Some(existing) = verdicts.get(&num) {
+                    outcomes.push(existing.clone());
+                    used_bytes += 96;
                 }
                 continue;
             }
-            if num != frontier + 1 {
-                return Ok(Tier3SyncReply::Refused(Tier3Refusal::WrongBase));
+            if (!outcomes.is_empty() || !new_to_decide.is_empty()) && used_bytes + 128 > budget {
+                break;
             }
-            let op_bytes = sub.action.encode();
-            let next_c = next_chain(&chain, &sub.salt, &op_bytes);
-            let next_pos = self.position + 1;
-            let (accepted, code, stmts) =
-                self.decide_one_sql(account_id, &ihex, num, next_c, next_pos, now_ms, &sub.action)?;
-            self.last_decision_statements = stmts;
-            frontier = num;
-            chain = next_c;
-            let outcome = Tier3Outcome {
-                number: num,
-                accepted,
-                reason: code,
-                position: next_pos,
-                chain: next_c,
-            };
-            verdicts.insert(num, outcome.clone());
-            outcomes.push(outcome);
+            new_to_decide.push((num, sub));
+            used_bytes += 96;
         }
 
-        for u in &req.want_release {
-            staging_progress.remove(u);
+        if !new_to_decide.is_empty() {
+            let group_outcomes = self.decide_group_commit_sql(
+                account_id,
+                &ihex,
+                &mut frontier,
+                &mut chain,
+                now_ms,
+                &new_to_decide,
+            )?;
+            for outcome in group_outcomes {
+                verdicts.insert(outcome.number, outcome.clone());
+                outcomes.push(outcome);
+            }
+            self.publish_snapshot();
         }
 
-        // 2. Directory deltas: check in-memory `account_dir_stamp` first! Zero SQL if unchanged!
+        // 2. Directory deltas (check in-memory `account_dir_stamp` first — zero SQL if unchanged!).
         let mut directory_deltas = Vec::new();
         if self
             .account_dir_stamp
@@ -771,33 +1243,74 @@ impl Tier3SqlServer {
 
         // 3. Fast in-memory detach & unit stamp check (`LLP 5000` §9: O(attached) memory scan!).
         let mut detached_set = BTreeSet::new();
-        let mut changed_units = Vec::new();
-        let release_set: BTreeSet<&UnitId> = req.want_release.iter().collect();
-        let mut seen_units = BTreeSet::new();
-
-        for unit in &req.attached_units {
-            if release_set.contains(unit) || !seen_units.insert(unit) {
-                continue;
-            }
+        for unit in &attached_set {
             if let Some(p) = unit.partition()
                 && !self.can_read(account_id, p, now_ms)
             {
                 detached_set.insert(p.clone());
-                continue;
-            }
-            let stamp = self.unit_stamp.get(unit).copied().unwrap_or(0);
-            if stamp > req.base {
-                changed_units.push(unit.clone());
             }
         }
-        changed_units.sort();
-        let detached_partitions: Vec<PartitionId> = detached_set.into_iter().collect();
+        if attached_set.contains(&UnitId::AccountRoots)
+            && let Some(acct_parts) = self.memberships_by_account.get(account_id)
+        {
+            for p in acct_parts.keys() {
+                if let Some(meta) = self.partitions.get(p)
+                    && meta.deleted_at_pos.is_some_and(|dp| dp > req.base)
+                {
+                    detached_set.insert(p.clone());
+                }
+            }
+        }
+        let detached_partitions: Vec<PartitionId> = detached_set.iter().cloned().collect();
 
-        // 4. Query SQLite ONLY for units whose in-memory stamp > req.base!
+        let mut next_attached = attached_set.clone();
+        for rel in &req.want_release {
+            next_attached.remove(rel);
+        }
+        next_attached.retain(|u| u.partition().is_none_or(|p| !detached_set.contains(p)));
+
+        let behind_map: BTreeMap<&UnitId, u64> =
+            req.behind_units.iter().map(|(u, c)| (u, *c)).collect();
+
+        let mut changed_units = Vec::new();
+        for unit in &next_attached {
+            if let Some(p) = unit.partition()
+                && (detached_set.contains(p) || !self.can_read(account_id, p, now_ms))
+            {
+                continue;
+            }
+            let unit_base = behind_map.get(unit).copied().unwrap_or(req.base);
+            let stamp = self.unit_stamp.get(unit).copied().unwrap_or(0);
+            if stamp > unit_base {
+                changed_units.push((unit.clone(), unit_base));
+            }
+        }
+        changed_units.sort_by(|a, b| a.0.cmp(&b.0));
+
+        // 4. Query SQLite ONLY for units whose in-memory stamp > unit_base!
         let mut unit_deltas = Vec::new();
-        for unit in changed_units {
-            let rows = self.query_unit_delta_sql(&unit, req.base)?;
+        let mut deferred_units = Vec::new();
+        let mut admitted_any_unit = false;
+        for (unit, unit_base) in changed_units {
+            let rows = self.query_unit_delta_sql(
+                account_id,
+                &unit,
+                unit_base,
+                now_ms,
+                &directory_deltas,
+                &detached_set,
+            )?;
             if !rows.is_empty() {
+                let delta_bytes: usize = rows
+                    .iter()
+                    .map(|r| 32 + r.collection.len() + r.key.len() + r.value.as_ref().map_or(0, Vec::len))
+                    .sum();
+                if admitted_any_unit && used_bytes + delta_bytes > budget {
+                    deferred_units.push(unit);
+                    continue;
+                }
+                used_bytes += delta_bytes;
+                admitted_any_unit = true;
                 unit_deltas.push(UnitDelta {
                     unit,
                     cut: self.position,
@@ -806,42 +1319,88 @@ impl Tier3SqlServer {
             }
         }
 
-        // 5. Bounded staged pages for `want_attach` units (`P15`).
-        let page_limit = req.page_rows_limit.max(1);
-        let mut staged_pages = Vec::new();
+        // 5. Stateless client-owned `(collection, row_key)` keyset transfers with finite `catchup_end_pos`!
+        let page_limit = (req.page_rows_limit as usize).max(1);
+        let mut transfer_inputs: Vec<TransferCursor> = req.transfers.clone();
+        let in_flight: BTreeSet<UnitId> = transfer_inputs.iter().map(|t| t.unit.clone()).collect();
         for unit in &req.want_attach {
-            if let Some(p) = unit.partition()
+            if !in_flight.contains(unit) {
+                transfer_inputs.push(TransferCursor {
+                    unit: unit.clone(),
+                    start_pos: self.position,
+                    catchup_end_pos: None,
+                    last_collection: None,
+                    last_key: None,
+                    last_catchup_pos: self.position,
+                    phase: TransferPhase::Scan,
+                });
+            }
+        }
+
+        let mut staged_pages = Vec::new();
+        for cursor in transfer_inputs {
+            if let Some(p) = cursor.unit.partition()
                 && !self.can_read(account_id, p, now_ms)
             {
                 continue;
             }
-            let all_rows = self.query_unit_all_rows_sql(unit)?;
-            let total_pages = all_rows.len().div_ceil(page_limit).max(1) as u32;
-            let (target_cut, page_idx) = match staging_progress.get(unit).copied() {
-                Some((cut, idx)) if cut == self.position => (cut, idx),
-                _ => (self.position, 0),
-            };
-            let start = (page_idx as usize) * page_limit;
-            let end = (start + page_limit).min(all_rows.len());
-            let page_rows = if start < all_rows.len() {
-                all_rows[start..end].to_vec()
-            } else {
-                Vec::new()
-            };
-            let publish = page_idx + 1 >= total_pages;
-            if publish {
-                staging_progress.remove(unit);
-            } else {
-                staging_progress.insert(unit.clone(), (target_cut, page_idx + 1));
+            let page = self.serve_keyset_transfer_sql(account_id, &cursor, page_limit, now_ms)?;
+            let page_bytes: usize = 64
+                + page
+                    .rows
+                    .iter()
+                    .map(|(c, k, v)| 24 + c.len() + k.len() + v.len())
+                    .sum::<usize>()
+                + page
+                    .tombstones
+                    .iter()
+                    .map(|(c, k)| 16 + c.len() + k.len())
+                    .sum::<usize>();
+            if admitted_any_unit && used_bytes + page_bytes > budget {
+                deferred_units.push(cursor.unit.clone());
+                continue;
             }
-            staged_pages.push(StagedPage {
-                unit: unit.clone(),
-                target_cut,
-                page_index: page_idx,
-                total_pages,
-                rows: page_rows,
-                publish,
-            });
+            used_bytes += page_bytes;
+            admitted_any_unit = true;
+            if page.publish {
+                next_attached.insert(cursor.unit.clone());
+            }
+            staged_pages.push(page);
+        }
+
+        if next_attached != attached_set {
+            prev_attached_version = Some(attached_version);
+            prev_attached_set = attached_set;
+            attached_set = next_attached;
+            attached_version += 1;
+        }
+        let att_vec: Vec<UnitId> = attached_set.iter().cloned().collect();
+        let attached_digest = attached_units_digest(&att_vec);
+
+        // Persist updated attached set only when version changed (never on steady-state polls!).
+        let prev_cached_ver = self
+            .installations
+            .get(&req.installation)
+            .map(|c| c.attached_version);
+        if prev_cached_ver != Some(attached_version) {
+            let ihex = hex_encode(&req.installation);
+            let att_json = serde_json::to_string(&att_vec).unwrap_or_else(|_| "[]".into());
+            let _ = self.conn.execute(
+                "INSERT INTO t3_installations
+                 (installation_hex, account_id, frontier, chain, attached_version, attached_set_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(installation_hex) DO UPDATE SET
+                   attached_version = excluded.attached_version,
+                   attached_set_json = excluded.attached_set_json",
+                params![
+                    ihex,
+                    account_id,
+                    frontier as i64,
+                    chain.as_slice(),
+                    attached_version as i64,
+                    att_json
+                ],
+            );
         }
 
         self.installations.insert(
@@ -851,7 +1410,11 @@ impl Tier3SqlServer {
                 frontier,
                 chain,
                 verdicts,
-                staging_progress,
+                attached_version,
+                attached_set,
+                attached_digest,
+                prev_attached_version,
+                prev_attached_set,
             },
         );
 
@@ -860,99 +1423,157 @@ impl Tier3SqlServer {
             installation: req.installation,
             base: req.base,
             position: self.position,
-            durable_position: self.durable_position,
+            durable_position: self.durable_position(),
+            durability_mode: self.durability_mode,
             frontier,
             chain,
+            attached_version,
+            attached_digest,
             outcomes,
             directory_deltas,
             detached_partitions,
             unit_deltas,
             staged_pages,
+            deferred_units,
         }))
     }
 
+    /// Group-commits a batch of decisions inside ONE `PRAGMA synchronous = FULL` `IMMEDIATE`
+    /// transaction, writing durable `t3_logical_log` + `t3_commit_batches(batch_start, batch_end)`.
     #[allow(clippy::too_many_arguments)]
-    fn decide_one_sql(
+    fn decide_group_commit_sql(
         &mut self,
         actor: &str,
         ihex: &str,
-        num: u64,
-        next_c: Chain,
+        frontier: &mut u64,
+        chain: &mut Chain,
+        now_ms: i64,
+        actions: &[(u64, &crate::types::Tier3SubmittedAction)],
+    ) -> Result<Vec<Tier3Outcome>, String> {
+        let batch_start = self.position + 1;
+        let mut outcomes = Vec::with_capacity(actions.len());
+        let mut total_stmts = 0usize;
+
+        self.conn
+            .execute_batch("BEGIN IMMEDIATE;")
+            .map_err(|e| e.to_string())?;
+
+        let body_res: Result<(), String> = (|| {
+            for (num, sub) in actions {
+                let op_bytes = sub.action.encode_binary();
+                let next_c = next_chain(chain, &sub.salt, &op_bytes);
+                let next_pos = self.position + 1;
+                let mut stmts = 0usize;
+
+                let (accepted, code, written_units, server_stamps, touched_p) = self.apply_one_in_tx(
+                    actor,
+                    next_pos,
+                    now_ms,
+                    &sub.action,
+                    &mut stmts,
+                )?;
+
+                let meta_json = serde_json::to_string(&(&written_units, &server_stamps))
+                    .unwrap_or_else(|_| "[[],[]]".into());
+                self.conn
+                    .execute(
+                        "INSERT INTO t3_verdicts (installation_hex, number, accepted, reason, position, chain, meta_json)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        params![
+                            ihex,
+                            *num as i64,
+                            i64::from(accepted),
+                            code as i64,
+                            next_pos as i64,
+                            next_c.as_slice(),
+                            meta_json
+                        ],
+                    )
+                    .map_err(|e| e.to_string())?;
+                stmts += 1;
+
+                // Transactional logical log record committed atomically inside same `synchronous=FULL` tx!
+                let is_erasure = matches!(
+                    sub.action,
+                    Tier3Action::DeleteRoot { .. } | Tier3Action::RevokeMember { .. }
+                );
+                self.conn
+                    .execute(
+                        "INSERT INTO t3_logical_log (position, is_erasure, payload) VALUES (?1, ?2, ?3)",
+                        params![next_pos as i64, i64::from(is_erasure), op_bytes.as_slice()],
+                    )
+                    .map_err(|e| e.to_string())?;
+                stmts += 1;
+
+                self.position = next_pos;
+                *frontier = *num;
+                *chain = next_c;
+                if let Some(tp) = touched_p
+                    && !self.last_touched_partitions.contains(&tp)
+                {
+                    self.last_touched_partitions.push(tp);
+                }
+                outcomes.push(Tier3Outcome {
+                    number: *num,
+                    accepted,
+                    reason: code,
+                    position: next_pos,
+                    chain: next_c,
+                    written_units,
+                    server_stamps,
+                });
+                total_stmts += stmts;
+            }
+
+            let batch_end = self.position;
+            if self.durability_mode == DurabilityModeFlag::SyncArchive {
+                self.durable_position = batch_end;
+            }
+            let persisted_dur = self.durable_position();
+            self.conn
+                .execute(
+                    "UPDATE t3_meta SET position = ?1, durable_position = ?2 WHERE id = 1",
+                    params![batch_end as i64, persisted_dur as i64],
+                )
+                .map_err(|e| e.to_string())?;
+            self.conn
+                .execute(
+                    "INSERT INTO t3_installations (installation_hex, account_id, frontier, chain, attached_version)
+                     VALUES (?1, ?2, ?3, ?4, 0)
+                     ON CONFLICT(installation_hex) DO UPDATE SET frontier = excluded.frontier, chain = excluded.chain",
+                    params![ihex, actor, *frontier as i64, chain.as_slice()],
+                )
+                .map_err(|e| e.to_string())?;
+            self.conn
+                .execute(
+                    "INSERT INTO t3_commit_batches (batch_start, batch_end) VALUES (?1, ?2)",
+                    params![batch_start as i64, batch_end as i64],
+                )
+                .map_err(|e| e.to_string())?;
+            total_stmts += 3;
+            Ok(())
+        })();
+
+        if let Err(e) = body_res {
+            let _ = self.conn.execute_batch("ROLLBACK;");
+            return Err(e);
+        }
+        self.conn
+            .execute_batch("COMMIT;")
+            .map_err(|e| e.to_string())?;
+        self.last_decision_statements = total_stmts / actions.len().max(1);
+        Ok(outcomes)
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn apply_one_in_tx(
+        &mut self,
+        actor: &str,
         next_pos: u64,
         now_ms: i64,
         action: &Tier3Action,
-    ) -> Result<(bool, u8, usize), String> {
-        // Precompute pure authorization & metadata checks from the in-memory mirror BEFORE
-        // starting the SQLite IMMEDIATE transaction (minimizes lock hold time & avoids borrow split!).
-        let precheck_can_read_parent = match action {
-            Tier3Action::CreateRoot {
-                parent_partition: Some(parent_p),
-                ..
-            } => self.can_read(actor, parent_p, now_ms),
-            _ => false,
-        };
-        let precheck_part_exists = match action {
-            Tier3Action::CreateRoot { group, root_id, .. } => {
-                self.partitions.contains_key(&PartitionId::Root {
-                    group: group.clone(),
-                    root_id: root_id.clone(),
-                })
-            }
-            _ => false,
-        };
-        let precheck_init_units = match action {
-            Tier3Action::CreateRoot { group, root_id, .. } => {
-                let part = PartitionId::Root {
-                    group: group.clone(),
-                    root_id: root_id.clone(),
-                };
-                self.initial_units_for_partition(&part)
-            }
-            Tier3Action::GrantMember { partition, .. } => self.initial_units_for_partition(partition),
-            _ => Vec::new(),
-        };
-        let precheck_is_owner = match action {
-            Tier3Action::GrantMember { partition, .. }
-            | Tier3Action::RevokeMember { partition, .. }
-            | Tier3Action::DeleteRoot { partition } => self.is_owner(actor, partition, now_ms),
-            _ => false,
-        };
-        let precheck_owner_count = match action {
-            Tier3Action::RevokeMember { partition, .. }
-            | Tier3Action::LeavePartition { partition } => self.owner_count(partition, now_ms),
-            _ => 0,
-        };
-        let precheck_can_read = match action {
-            Tier3Action::RowWrite { partition, .. } => self.can_read(actor, partition, now_ms),
-            _ => false,
-        };
-        let precheck_lazy = match action {
-            Tier3Action::RowWrite {
-                partition,
-                collection,
-                ..
-            } => self.lazy_config(partition, collection),
-            _ => None,
-        };
-
-        let mut stmts = 0usize;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| e.to_string())?;
-        stmts += 1; // BEGIN IMMEDIATE
-
-        // Apply action to SQLite and stage in-memory stamp updates to commit right after tx.commit()!
-        let mut accepted = true;
-        let mut code = 0u8;
-        let mut touched_units: Vec<UnitId> = Vec::new();
-        let mut dir_updates: Vec<(String, DirectoryDelta)> = Vec::new();
-        let mut new_part: Option<(PartitionId, CachedPartitionMeta)> = None;
-        let mut upsert_mem: Option<(PartitionId, String, CachedMembership)> = None;
-        let mut del_mems: Vec<(PartitionId, String)> = Vec::new();
-        let mut mark_part_deleted: Option<PartitionId> = None;
-        let mut seg_update: Option<(PartitionId, String, u32, usize)> = None;
-
+        stmts: &mut usize,
+    ) -> Result<(bool, u8, Vec<UnitId>, Vec<(u32, i64)>, Option<PartitionId>), String> {
         match action {
             Tier3Action::CreateRoot {
                 group,
@@ -960,102 +1581,103 @@ impl Tier3SqlServer {
                 parent_partition,
                 root_value,
             } => {
-                let Some(gspec) = self.schema.groups.get(group).cloned() else {
-                    accepted = false;
-                    code = reason::MALFORMED;
-                    let res = finish_verdict(
-                        &tx, ihex, num, accepted, code, next_pos, next_c, self.sync_durable,
-                    )?;
-                    tx.commit().map_err(|e| e.to_string())?;
-                    self.position = next_pos;
-                    if self.sync_durable {
-                        self.durable_position = next_pos;
-                    }
-                    return Ok((accepted, code, stmts + res + 1));
+                let Some(gs) = self.schema.groups.get(group).cloned() else {
+                    return Ok((false, reason::MALFORMED, Vec::new(), Vec::new(), None));
                 };
-                if !gspec.by_root {
-                    accepted = false;
-                    code = reason::MALFORMED;
-                } else if let Some(ref want_parent) = gspec.through_parent {
+                if !gs.by_root {
+                    return Ok((false, reason::FORBIDDEN, Vec::new(), Vec::new(), None));
+                }
+                if let Some(parent_group) = &gs.through_parent {
                     match parent_partition {
                         Some(PartitionId::Root { group: pg, .. })
-                            if pg == want_parent && precheck_can_read_parent => {}
-                        Some(PartitionId::Root { .. }) => {
-                            accepted = false;
-                            code = reason::FORBIDDEN;
-                        }
-                        _ => {
-                            accepted = false;
-                            code = reason::MALFORMED;
-                        }
+                            if pg == parent_group
+                                && self.can_read(actor, parent_partition.as_ref().unwrap(), now_ms) => {}
+                        _ => return Ok((false, reason::FORBIDDEN, Vec::new(), Vec::new(), None)),
                     }
                 }
-                let part = PartitionId::Root {
+                let p = PartitionId::Root {
                     group: group.clone(),
                     root_id: root_id.clone(),
                 };
-                if accepted && precheck_part_exists {
-                    accepted = false;
-                    code = reason::EXISTS;
+                if self.partitions.contains_key(&p) {
+                    return Ok((false, reason::EXISTS, Vec::new(), Vec::new(), None));
                 }
-                if accepted {
-                    let pk = part.canonical_key();
-                    let parent_key = parent_partition.as_ref().map(PartitionId::canonical_key);
-                    tx.execute(
-                        "INSERT INTO t3_partitions (partition_key, group_name, parent_key, deleted_at_pos)
-                         VALUES (?1, ?2, ?3, NULL)",
-                        params![pk, group, parent_key],
-                    )
-                    .map_err(|e| e.to_string())?;
-                    stmts += 1;
-                    tx.execute(
-                        "INSERT INTO t3_memberships (partition_key, account_id, role, expires_at, granted_pos)
-                         VALUES (?1, ?2, 1, NULL, ?3)",
-                        params![pk, actor, next_pos as i64],
-                    )
-                    .map_err(|e| e.to_string())?;
-                    stmts += 1;
-                    tx.execute(
-                        "INSERT INTO t3_rows (partition_key, collection, row_key, value, updated_pos, segment_index)
-                         VALUES (?1, ?2, ?3, ?4, ?5, -1)",
-                        params![pk, group, root_id, root_value, next_pos as i64],
-                    )
-                    .map_err(|e| e.to_string())?;
-                    stmts += 1;
-                    let delta = DirectoryDelta {
-                        dir_pos: next_pos,
-                        partition: part.clone(),
-                        attached: true,
-                        role: Some(Role::Owner),
-                        expires_at: None,
-                        initial_units: precheck_init_units,
-                    };
-                    let payload = serde_json::to_string(&delta).unwrap();
-                    tx.execute(
-                        "INSERT INTO t3_dir_log (dir_pos, account_id, payload) VALUES (?1, ?2, ?3)",
-                        params![next_pos as i64, actor, payload],
-                    )
-                    .map_err(|e| e.to_string())?;
-                    stmts += 1;
+                let pk = p.canonical_key();
+                let parent_k = parent_partition.as_ref().map(PartitionId::canonical_key);
+                self.conn.execute(
+                    "INSERT INTO t3_partitions (partition_key, group_name, parent_key, deleted_at_pos, order_key)
+                     VALUES (?1, ?2, ?3, NULL, ?4)",
+                    params![pk, group, parent_k, next_pos as i64],
+                )
+                .map_err(|e| e.to_string())?;
+                self.conn.execute(
+                    "INSERT INTO t3_memberships (partition_key, account_id, role, expires_at, granted_pos)
+                     VALUES (?1, ?2, 0, NULL, ?3)",
+                    params![pk, actor, next_pos as i64],
+                )
+                .map_err(|e| e.to_string())?;
+                self.conn.execute(
+                    "INSERT INTO t3_rows (partition_key, collection, row_key, value, updated_pos, segment_index, is_root)
+                     VALUES (?1, ?2, ?3, ?4, ?5, -1, 1)",
+                    params![pk, group, root_id, root_value.as_slice(), next_pos as i64],
+                )
+                .map_err(|e| e.to_string())?;
+                self.conn.execute(
+                    "INSERT INTO t3_change_history (pos, partition_key, collection, row_key, segment_index, is_root, value)
+                     VALUES (?1, ?2, ?3, ?4, -1, 1, ?5)",
+                    params![next_pos as i64, pk, group, root_id, root_value.as_slice()],
+                )
+                .map_err(|e| e.to_string())?;
+                let initial_units = self.initial_units_for(&p);
+                let delta = DirectoryDelta {
+                    dir_pos: next_pos,
+                    partition: p.clone(),
+                    attached: true,
+                    role: Some(Role::Owner),
+                    expires_at: None,
+                    order_key: next_pos as i64,
+                    initial_units,
+                };
+                let djson = serde_json::to_string(&delta).map_err(|e| e.to_string())?;
+                self.conn.execute(
+                    "INSERT INTO t3_dir_log (dir_pos, account_id, payload) VALUES (?1, ?2, ?3)",
+                    params![next_pos as i64, actor, djson],
+                )
+                .map_err(|e| e.to_string())?;
+                *stmts += 5;
 
-                    new_part = Some((
-                        part.clone(),
-                        CachedPartitionMeta {
-                            parent: parent_partition.clone(),
-                            deleted_at_pos: None,
-                        },
-                    ));
-                    upsert_mem = Some((
-                        part.clone(),
-                        actor.to_owned(),
-                        CachedMembership {
-                            role: Role::Owner,
-                            expires_at: None,
-                        },
-                    ));
-                    touched_units.push(UnitId::PartitionEager(part));
-                    dir_updates.push((actor.to_owned(), delta));
+                if let Some(pp) = parent_partition {
+                    self.through_children
+                        .entry(pp.clone())
+                        .or_default()
+                        .insert(p.clone());
                 }
+                self.partitions.insert(
+                    p.clone(),
+                    SnapshotPartitionMeta {
+                        parent: parent_partition.clone(),
+                        deleted_at_pos: None,
+                        order_key: next_pos as i64,
+                    },
+                );
+                let cm = SnapshotMembership {
+                    role: Role::Owner,
+                    expires_at: None,
+                };
+                self.memberships_by_account
+                    .entry(actor.to_owned())
+                    .or_default()
+                    .insert(p.clone(), cm);
+                self.members_by_partition
+                    .entry(p.clone())
+                    .or_default()
+                    .insert(actor.to_owned(), cm);
+                self.account_dir_stamp.insert(actor.to_owned(), next_pos);
+                self.partition_auth_stamp.insert(p.clone(), next_pos);
+                self.root_stamp.insert(p.clone(), next_pos);
+                self.unit_stamp.insert(UnitId::AccountRoots, next_pos);
+
+                Ok((true, 0, vec![UnitId::AccountRoots], Vec::new(), Some(p)))
             }
             Tier3Action::GrantMember {
                 partition,
@@ -1063,174 +1685,184 @@ impl Tier3SqlServer {
                 role,
                 expires_at,
             } => {
-                if !precheck_is_owner {
-                    accepted = false;
-                    code = reason::FORBIDDEN;
-                } else {
-                    let pk = partition.canonical_key();
-                    let role_i = if *role == Role::Owner { 1i64 } else { 2i64 };
-                    tx.execute(
-                        "INSERT INTO t3_memberships (partition_key, account_id, role, expires_at, granted_pos)
-                         VALUES (?1, ?2, ?3, ?4, ?5)
-                         ON CONFLICT(partition_key, account_id)
-                         DO UPDATE SET role = excluded.role, expires_at = excluded.expires_at, granted_pos = excluded.granted_pos",
-                        params![pk, target_account, role_i, expires_at, next_pos as i64],
-                    )
-                    .map_err(|e| e.to_string())?;
-                    stmts += 1;
-                    let delta = DirectoryDelta {
-                        dir_pos: next_pos,
-                        partition: partition.clone(),
-                        attached: true,
-                        role: Some(*role),
-                        expires_at: *expires_at,
-                        initial_units: precheck_init_units,
-                    };
-                    let payload = serde_json::to_string(&delta).unwrap();
-                    tx.execute(
-                        "INSERT INTO t3_dir_log (dir_pos, account_id, payload) VALUES (?1, ?2, ?3)",
-                        params![next_pos as i64, target_account, payload],
-                    )
-                    .map_err(|e| e.to_string())?;
-                    stmts += 1;
-                    upsert_mem = Some((
-                        partition.clone(),
-                        target_account.clone(),
-                        CachedMembership {
-                            role: *role,
-                            expires_at: *expires_at,
-                        },
-                    ));
-                    dir_updates.push((target_account.clone(), delta));
+                if !self.is_owner(actor, partition, now_ms) {
+                    return Ok((false, reason::FORBIDDEN, Vec::new(), Vec::new(), None));
                 }
+                let pk = partition.canonical_key();
+                let role_i = if *role == Role::Owner { 0 } else { 1 };
+                self.conn.execute(
+                    "INSERT INTO t3_memberships (partition_key, account_id, role, expires_at, granted_pos)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(partition_key, account_id) DO UPDATE SET
+                        role = excluded.role,
+                        expires_at = excluded.expires_at,
+                        granted_pos = excluded.granted_pos",
+                    params![pk, target_account, role_i, expires_at, next_pos as i64],
+                )
+                .map_err(|e| e.to_string())?;
+                let order_key = self
+                    .partitions
+                    .get(partition)
+                    .map_or(next_pos as i64, |m| m.order_key);
+                let initial_units = self.initial_units_for(partition);
+                let delta = DirectoryDelta {
+                    dir_pos: next_pos,
+                    partition: partition.clone(),
+                    attached: true,
+                    role: Some(*role),
+                    expires_at: *expires_at,
+                    order_key,
+                    initial_units,
+                };
+                let djson = serde_json::to_string(&delta).map_err(|e| e.to_string())?;
+                self.conn.execute(
+                    "INSERT INTO t3_dir_log (dir_pos, account_id, payload) VALUES (?1, ?2, ?3)",
+                    params![next_pos as i64, target_account, djson],
+                )
+                .map_err(|e| e.to_string())?;
+                *stmts += 2;
+
+                let cm = SnapshotMembership {
+                    role: *role,
+                    expires_at: *expires_at,
+                };
+                self.memberships_by_account
+                    .entry(target_account.clone())
+                    .or_default()
+                    .insert(partition.clone(), cm);
+                self.members_by_partition
+                    .entry(partition.clone())
+                    .or_default()
+                    .insert(target_account.clone(), cm);
+                self.account_dir_stamp
+                    .insert(target_account.clone(), next_pos);
+                self.partition_auth_stamp.insert(partition.clone(), next_pos);
+                self.unit_stamp.insert(UnitId::AccountRoots, next_pos);
+                Ok((
+                    true,
+                    0,
+                    vec![UnitId::AccountRoots],
+                    Vec::new(),
+                    Some(partition.clone()),
+                ))
             }
             Tier3Action::RevokeMember {
                 partition,
                 target_account,
             } => {
-                if !precheck_is_owner {
-                    accepted = false;
-                    code = reason::FORBIDDEN;
-                } else if let Some(existing) = self
-                    .memberships_by_account
-                    .get(target_account)
-                    .and_then(|mm| mm.get(partition))
-                {
-                    if existing.role == Role::Owner && precheck_owner_count <= 1 {
-                        accepted = false;
-                        code = reason::FORBIDDEN;
-                    } else {
-                        let pk = partition.canonical_key();
-                        tx.execute(
-                            "DELETE FROM t3_memberships WHERE partition_key = ?1 AND account_id = ?2",
-                            params![pk, target_account],
-                        )
-                        .map_err(|e| e.to_string())?;
-                        stmts += 1;
-                        let delta = DirectoryDelta {
-                            dir_pos: next_pos,
-                            partition: partition.clone(),
-                            attached: false,
-                            role: None,
-                            expires_at: None,
-                            initial_units: Vec::new(),
-                        };
-                        let payload = serde_json::to_string(&delta).unwrap();
-                        tx.execute(
-                            "INSERT INTO t3_dir_log (dir_pos, account_id, payload) VALUES (?1, ?2, ?3)",
-                            params![next_pos as i64, target_account, payload],
-                        )
-                        .map_err(|e| e.to_string())?;
-                        stmts += 1;
-                        del_mems.push((partition.clone(), target_account.clone()));
-                        dir_updates.push((target_account.clone(), delta));
-                    }
-                } else {
-                    accepted = false;
-                    code = reason::MISSING;
+                if !self.is_owner(actor, partition, now_ms) {
+                    return Ok((false, reason::FORBIDDEN, Vec::new(), Vec::new(), None));
                 }
+                if target_account == actor && self.owner_count(partition, now_ms) <= 1 {
+                    return Ok((false, reason::FORBIDDEN, Vec::new(), Vec::new(), None));
+                }
+                let pk = partition.canonical_key();
+                self.conn.execute(
+                    "DELETE FROM t3_memberships WHERE partition_key = ?1 AND account_id = ?2",
+                    params![pk, target_account],
+                )
+                .map_err(|e| e.to_string())?;
+                let delta = DirectoryDelta {
+                    dir_pos: next_pos,
+                    partition: partition.clone(),
+                    attached: false,
+                    role: None,
+                    expires_at: None,
+                    order_key: 0,
+                    initial_units: Vec::new(),
+                };
+                let djson = serde_json::to_string(&delta).map_err(|e| e.to_string())?;
+                self.conn.execute(
+                    "INSERT INTO t3_dir_log (dir_pos, account_id, payload) VALUES (?1, ?2, ?3)",
+                    params![next_pos as i64, target_account, djson],
+                )
+                .map_err(|e| e.to_string())?;
+                *stmts += 2;
+
+                if let Some(map) = self.memberships_by_account.get_mut(target_account) {
+                    map.remove(partition);
+                }
+                if let Some(map) = self.members_by_partition.get_mut(partition) {
+                    map.remove(target_account);
+                }
+                self.account_dir_stamp
+                    .insert(target_account.clone(), next_pos);
+                self.partition_auth_stamp.insert(partition.clone(), next_pos);
+                self.unit_stamp.insert(UnitId::AccountRoots, next_pos);
+                Ok((true, 0, Vec::new(), Vec::new(), Some(partition.clone())))
             }
             Tier3Action::LeavePartition { partition } => {
-                if let Some(existing) = self
+                let existing = self
                     .memberships_by_account
                     .get(actor)
-                    .and_then(|mm| mm.get(partition))
-                {
-                    if existing.role == Role::Owner && precheck_owner_count <= 1 {
-                        accepted = false;
-                        code = reason::FORBIDDEN;
-                    } else {
-                        let pk = partition.canonical_key();
-                        tx.execute(
-                            "DELETE FROM t3_memberships WHERE partition_key = ?1 AND account_id = ?2",
-                            params![pk, actor],
-                        )
-                        .map_err(|e| e.to_string())?;
-                        stmts += 1;
-                        let delta = DirectoryDelta {
-                            dir_pos: next_pos,
-                            partition: partition.clone(),
-                            attached: false,
-                            role: None,
-                            expires_at: None,
-                            initial_units: Vec::new(),
-                        };
-                        let payload = serde_json::to_string(&delta).unwrap();
-                        tx.execute(
-                            "INSERT INTO t3_dir_log (dir_pos, account_id, payload) VALUES (?1, ?2, ?3)",
-                            params![next_pos as i64, actor, payload],
-                        )
-                        .map_err(|e| e.to_string())?;
-                        stmts += 1;
-                        del_mems.push((partition.clone(), actor.to_owned()));
-                        dir_updates.push((actor.to_owned(), delta));
-                    }
-                } else {
-                    accepted = false;
-                    code = reason::MISSING;
+                    .and_then(|m| m.get(partition))
+                    .copied();
+                let Some(m) = existing else {
+                    return Ok((false, reason::MISSING, Vec::new(), Vec::new(), None));
+                };
+                if m.role == Role::Owner && self.owner_count(partition, now_ms) <= 1 {
+                    return Ok((false, reason::FORBIDDEN, Vec::new(), Vec::new(), None));
                 }
+                let pk = partition.canonical_key();
+                self.conn.execute(
+                    "DELETE FROM t3_memberships WHERE partition_key = ?1 AND account_id = ?2",
+                    params![pk, actor],
+                )
+                .map_err(|e| e.to_string())?;
+                let delta = DirectoryDelta {
+                    dir_pos: next_pos,
+                    partition: partition.clone(),
+                    attached: false,
+                    role: None,
+                    expires_at: None,
+                    order_key: 0,
+                    initial_units: Vec::new(),
+                };
+                let djson = serde_json::to_string(&delta).map_err(|e| e.to_string())?;
+                self.conn.execute(
+                    "INSERT INTO t3_dir_log (dir_pos, account_id, payload) VALUES (?1, ?2, ?3)",
+                    params![next_pos as i64, actor, djson],
+                )
+                .map_err(|e| e.to_string())?;
+                *stmts += 2;
+
+                if let Some(map) = self.memberships_by_account.get_mut(actor) {
+                    map.remove(partition);
+                }
+                if let Some(map) = self.members_by_partition.get_mut(partition) {
+                    map.remove(actor);
+                }
+                self.account_dir_stamp.insert(actor.to_owned(), next_pos);
+                self.partition_auth_stamp.insert(partition.clone(), next_pos);
+                self.unit_stamp.insert(UnitId::AccountRoots, next_pos);
+                Ok((true, 0, Vec::new(), Vec::new(), Some(partition.clone())))
             }
             Tier3Action::DeleteRoot { partition } => {
-                if !precheck_is_owner {
-                    accepted = false;
-                    code = reason::FORBIDDEN;
-                } else {
-                    let pk = partition.canonical_key();
-                    tx.execute(
-                        "UPDATE t3_partitions SET deleted_at_pos = ?1 WHERE partition_key = ?2",
-                        params![next_pos as i64, pk],
-                    )
-                    .map_err(|e| e.to_string())?;
-                    stmts += 1;
-                    tx.execute("DELETE FROM t3_memberships WHERE partition_key = ?1", params![pk])
-                        .map_err(|e| e.to_string())?;
-                    stmts += 1;
-                    let members: Vec<String> = self
-                        .members_by_partition
-                        .get(partition)
-                        .map(|mm| mm.keys().cloned().collect())
-                        .unwrap_or_default();
-                    for acct in members {
-                        let delta = DirectoryDelta {
-                            dir_pos: next_pos,
-                            partition: partition.clone(),
-                            attached: false,
-                            role: None,
-                            expires_at: None,
-                            initial_units: Vec::new(),
-                        };
-                        let payload = serde_json::to_string(&delta).unwrap();
-                        tx.execute(
-                            "INSERT INTO t3_dir_log (dir_pos, account_id, payload) VALUES (?1, ?2, ?3)",
-                            params![next_pos as i64, acct, payload],
-                        )
-                        .map_err(|e| e.to_string())?;
-                        stmts += 1;
-                        del_mems.push((partition.clone(), acct.clone()));
-                        dir_updates.push((acct, delta));
-                    }
-                    mark_part_deleted = Some(partition.clone());
+                if !self.is_owner(actor, partition, now_ms) {
+                    return Ok((false, reason::FORBIDDEN, Vec::new(), Vec::new(), None));
                 }
+                // O(1) tombstone only — ZERO per-member `t3_dir_log` loop!
+                let pk = partition.canonical_key();
+                self.conn.execute(
+                    "UPDATE t3_partitions SET deleted_at_pos = ?1 WHERE partition_key = ?2",
+                    params![next_pos as i64, pk],
+                )
+                .map_err(|e| e.to_string())?;
+                *stmts += 1;
+
+                if let Some(meta) = self.partitions.get_mut(partition) {
+                    meta.deleted_at_pos = Some(next_pos);
+                }
+                self.partition_auth_stamp.insert(partition.clone(), next_pos);
+                self.root_stamp.insert(partition.clone(), next_pos);
+                self.unit_stamp.insert(UnitId::AccountRoots, next_pos);
+                Ok((
+                    true,
+                    0,
+                    vec![UnitId::AccountRoots],
+                    Vec::new(),
+                    Some(partition.clone()),
+                ))
             }
             Tier3Action::RowWrite {
                 partition,
@@ -1238,358 +1870,1164 @@ impl Tier3SqlServer {
                 key,
                 value,
             } => {
-                if !precheck_can_read {
-                    accepted = false;
-                    code = reason::FORBIDDEN;
-                } else {
-                    let pk = partition.canonical_key();
-                    let seg_i: i64 = if let Some((_, cap)) = precheck_lazy {
-                        let existing_seg: Option<i64> = tx
-                            .query_row(
-                                "SELECT segment_index FROM t3_rows
-                                 WHERE partition_key = ?1 AND collection = ?2 AND row_key = ?3",
-                                params![pk, collection, key],
-                                |r| r.get(0),
-                            )
-                            .optional()
-                            .map_err(|e| e.to_string())?;
-                        stmts += 1;
-                        if let Some(s) = existing_seg {
-                            s
-                        } else {
-                            let cur_seg = self
-                                .active_segments
-                                .get(&(partition.clone(), collection.clone()))
-                                .copied()
-                                .unwrap_or(0);
-                            let cur_count = self
-                                .segment_counts
-                                .get(&(partition.clone(), collection.clone(), cur_seg))
-                                .copied()
-                                .unwrap_or(0);
-                            let (chosen, next_cnt) = if cur_count >= cap {
-                                (cur_seg + 1, 1)
-                            } else {
-                                (cur_seg, cur_count + 1)
+                if !self.can_read(actor, partition, now_ms) {
+                    return Ok((false, reason::FORBIDDEN, Vec::new(), Vec::new(), None));
+                }
+                let (wu, stamps) = self.apply_raw_row_write_sql(
+                    partition,
+                    collection,
+                    key,
+                    value.as_deref(),
+                    next_pos,
+                    stmts,
+                )?;
+                Ok((true, 0, wu, stamps, Some(partition.clone())))
+            }
+            Tier3Action::RowOp {
+                partition,
+                op_bytes,
+            } => {
+                if !self.can_read(actor, partition, now_ms) {
+                    return Ok((false, reason::FORBIDDEN, Vec::new(), Vec::new(), None));
+                }
+                let Ok(op) = Operation::decode(op_bytes) else {
+                    return Ok((false, reason::MALFORMED, Vec::new(), Vec::new(), None));
+                };
+                if let Some(rel) = &self.schema.release {
+                    if let Err(code) = rel.schema.admit_operation(&op, false) {
+                        return Ok((false, code, Vec::new(), Vec::new(), None));
+                    }
+                    if let Err(code) = enforce_declared_bounds(rel, &op) {
+                        return Ok((false, code, Vec::new(), Vec::new(), None));
+                    }
+                }
+                let collection = op.collection().to_owned();
+                let key = op.key().to_owned();
+                let pk = partition.canonical_key();
+                let existing_bytes: Option<Vec<u8>> = self
+                    .conn
+                    .query_row(
+                        "SELECT value FROM t3_rows WHERE partition_key = ?1 AND collection = ?2 AND row_key = ?3",
+                        params![pk, collection, key],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+                *stmts += 1;
+                let existing = existing_bytes.and_then(|b| Row::decode(&b).ok());
+                let next_val = match op {
+                    Operation::Add { row, .. } => {
+                        if existing.is_some() {
+                            return Ok((false, reason::EXISTS, Vec::new(), Vec::new(), None));
+                        }
+                        Some(row.encode())
+                    }
+                    Operation::Put { row, .. } => Some(row.encode()),
+                    Operation::PutIfAbsent { row, .. } => match existing {
+                        Some(cur) => Some(cur.encode()),
+                        None => Some(row.encode()),
+                    },
+                    Operation::Set { fields, .. } => {
+                        let Some(mut cur) = existing else {
+                            return Ok((false, reason::MISSING, Vec::new(), Vec::new(), None));
+                        };
+                        for (num, val) in fields {
+                            cur.fields.insert(num, val);
+                        }
+                        Some(cur.encode())
+                    }
+                    Operation::Join { joins, .. } => {
+                        let mut cur = existing.unwrap_or_default();
+                        for (num, kind, incoming) in joins {
+                            let merged = match cur.fields.get(&num) {
+                                Some(prev) => kind.apply(Some(prev), &incoming).unwrap_or(incoming),
+                                None => incoming,
                             };
-                            seg_update = Some((partition.clone(), collection.clone(), chosen, next_cnt));
-                            chosen as i64
+                            cur.fields.insert(num, merged);
                         }
-                    } else {
-                        -1
-                    };
-
-                    match value {
-                        Some(bytes) => {
-                            tx.execute(
-                                "DELETE FROM t3_gone
-                                 WHERE partition_key = ?1 AND collection = ?2 AND row_key = ?3",
-                                params![pk, collection, key],
-                            )
-                            .map_err(|e| e.to_string())?;
-                            stmts += 1;
-                            tx.execute(
-                                "INSERT INTO t3_rows (partition_key, collection, row_key, value, updated_pos, segment_index)
-                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                                 ON CONFLICT(partition_key, collection, row_key)
-                                 DO UPDATE SET value = excluded.value, updated_pos = excluded.updated_pos, segment_index = excluded.segment_index",
-                                params![pk, collection, key, bytes, next_pos as i64, seg_i],
-                            )
-                            .map_err(|e| e.to_string())?;
-                            stmts += 1;
-                        }
-                        None => {
-                            tx.execute(
-                                "DELETE FROM t3_rows
-                                 WHERE partition_key = ?1 AND collection = ?2 AND row_key = ?3",
-                                params![pk, collection, key],
-                            )
-                            .map_err(|e| e.to_string())?;
-                            stmts += 1;
-                            tx.execute(
-                                "INSERT INTO t3_gone (partition_key, collection, row_key, gone_pos, segment_index)
-                                 VALUES (?1, ?2, ?3, ?4, ?5)
-                                 ON CONFLICT(partition_key, collection, row_key)
-                                 DO UPDATE SET gone_pos = excluded.gone_pos, segment_index = excluded.segment_index",
-                                params![pk, collection, key, next_pos as i64, seg_i],
-                            )
-                            .map_err(|e| e.to_string())?;
-                            stmts += 1;
-                        }
+                        Some(cur.encode())
                     }
-                    let unit = if seg_i < 0 {
-                        UnitId::PartitionEager(partition.clone())
-                    } else {
-                        UnitId::Segment {
-                            partition: partition.clone(),
-                            collection: collection.clone(),
-                            segment_index: seg_i as u32,
-                        }
-                    };
-                    touched_units.push(unit);
-                }
+                    Operation::Remove { .. } => None,
+                };
+                let (wu, stamps) = self.apply_raw_row_write_sql(
+                    partition,
+                    &collection,
+                    &key,
+                    next_val.as_deref(),
+                    next_pos,
+                    stmts,
+                )?;
+                Ok((true, 0, wu, stamps, Some(partition.clone())))
             }
-        }
-
-        stmts += finish_verdict(
-            &tx,
-            ihex,
-            num,
-            accepted,
-            code,
-            next_pos,
-            next_c,
-            self.sync_durable,
-        )?;
-        tx.commit().map_err(|e| e.to_string())?;
-        stmts += 1; // COMMIT
-
-        // Update in-memory stamps & mirrors strictly AFTER durable SQLite commit!
-        self.position = next_pos;
-        if self.sync_durable {
-            self.durable_position = next_pos;
-        }
-        if let Some((p, meta)) = new_part {
-            self.partitions.insert(p, meta);
-        }
-        if let Some(p) = mark_part_deleted {
-            if let Some(m) = self.partitions.get_mut(&p) {
-                m.deleted_at_pos = Some(next_pos);
-            }
-            self.partition_auth_stamp.insert(p, next_pos);
-        }
-        if let Some((p, acct, m)) = upsert_mem {
-            self.partition_auth_stamp.insert(p.clone(), next_pos);
-            self.memberships_by_account
-                .entry(acct.clone())
-                .or_default()
-                .insert(p.clone(), m.clone());
-            self.members_by_partition
-                .entry(p)
-                .or_default()
-                .insert(acct, m);
-        }
-        for (p, acct) in del_mems {
-            self.partition_auth_stamp.insert(p.clone(), next_pos);
-            if let Some(mm) = self.memberships_by_account.get_mut(&acct) {
-                mm.remove(&p);
-            }
-            if let Some(pm) = self.members_by_partition.get_mut(&p) {
-                pm.remove(&acct);
-            }
-        }
-        if let Some((p, coll, seg, cnt)) = seg_update {
-            self.active_segments.insert((p.clone(), coll.clone()), seg);
-            self.segment_counts.insert((p, coll, seg), cnt);
-        }
-        for u in touched_units {
-            self.unit_stamp.insert(u, next_pos);
-        }
-        for (acct, _) in dir_updates {
-            self.account_dir_stamp.insert(acct, next_pos);
-        }
-
-        Ok((accepted, code, stmts))
-    }
-
-    fn query_unit_delta_sql(&mut self, unit: &UnitId, base: u64) -> Result<Vec<RowDelta>, String> {
-        let mut out = Vec::new();
-        match unit {
-            UnitId::AccountRoots => {}
-            UnitId::PartitionEager(p) => {
-                let pk = p.canonical_key();
-                self.last_reply_sql_queries += 1;
-                let mut stmt = self
-                    .conn
-                    .prepare_cached(
-                        "SELECT collection, row_key, value FROM t3_rows
-                         WHERE partition_key = ?1 AND segment_index = -1 AND updated_pos > ?2
-                         ORDER BY collection, row_key",
-                    )
-                    .map_err(|e| e.to_string())?;
-                let rows = stmt
-                    .query_map(params![pk, base as i64], |r| {
-                        Ok(RowDelta {
-                            collection: r.get(0)?,
-                            key: r.get(1)?,
-                            value: Some(r.get(2)?),
-                        })
-                    })
-                    .map_err(|e| e.to_string())?;
-                for r in rows {
-                    out.push(r.map_err(|e| e.to_string())?);
-                }
-                if base > 0 {
-                    self.last_reply_sql_queries += 1;
-                    let mut gstmt = self
-                        .conn
-                        .prepare_cached(
-                            "SELECT collection, row_key FROM t3_gone
-                             WHERE partition_key = ?1 AND segment_index = -1 AND gone_pos > ?2
-                             ORDER BY collection, row_key",
-                        )
-                        .map_err(|e| e.to_string())?;
-                    let grows = gstmt
-                        .query_map(params![pk, base as i64], |r| {
-                            Ok(RowDelta {
-                                collection: r.get(0)?,
-                                key: r.get(1)?,
-                                value: None,
-                            })
-                        })
-                        .map_err(|e| e.to_string())?;
-                    for r in grows {
-                        out.push(r.map_err(|e| e.to_string())?);
-                    }
-                }
-            }
-            UnitId::Segment {
+            Tier3Action::ConditionalBackfill {
                 partition,
                 collection,
-                segment_index,
+                key,
+                field_number,
+                monotonic_i64,
             } => {
                 let pk = partition.canonical_key();
-                self.last_reply_sql_queries += 1;
-                let mut stmt = self
+                let existing: Option<(Vec<u8>, i64, bool)> = self
                     .conn
-                    .prepare_cached(
-                        "SELECT collection, row_key, value FROM t3_rows
-                         WHERE partition_key = ?1 AND collection = ?2 AND segment_index = ?3 AND updated_pos > ?4
-                         ORDER BY row_key",
+                    .query_row(
+                        "SELECT value, segment_index, is_root FROM t3_rows
+                         WHERE partition_key = ?1 AND collection = ?2 AND row_key = ?3",
+                        params![pk, collection, key],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)),
                     )
+                    .optional()
                     .map_err(|e| e.to_string())?;
-                let rows = stmt
-                    .query_map(params![pk, collection, *segment_index as i64, base as i64], |r| {
-                        Ok(RowDelta {
-                            collection: r.get(0)?,
-                            key: r.get(1)?,
-                            value: Some(r.get(2)?),
-                        })
-                    })
-                    .map_err(|e| e.to_string())?;
-                for r in rows {
-                    out.push(r.map_err(|e| e.to_string())?);
+                *stmts += 1;
+                let Some((bytes, seg, is_root)) = existing else {
+                    return Ok((false, reason::MISSING, Vec::new(), Vec::new(), None));
+                };
+                let mut row = Row::decode(&bytes).unwrap_or_default();
+                let cur_val = match row.fields.get(field_number) {
+                    Some(FieldValue::Int(v)) => Some(*v),
+                    _ => None,
+                };
+                let new_val = cur_val.map_or(*monotonic_i64, |c| c.max(*monotonic_i64));
+                row.fields.insert(*field_number, FieldValue::Int(new_val));
+                let encoded = row.encode();
+                self.conn.execute(
+                    "UPDATE t3_rows SET value = ?1, updated_pos = ?2
+                     WHERE partition_key = ?3 AND collection = ?4 AND row_key = ?5",
+                    params![encoded.as_slice(), next_pos as i64, pk, collection, key],
+                )
+                .map_err(|e| e.to_string())?;
+                self.conn.execute(
+                    "INSERT INTO t3_change_history (pos, partition_key, collection, row_key, segment_index, is_root, value)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![next_pos as i64, pk, collection, key, seg, i64::from(is_root), encoded.as_slice()],
+                )
+                .map_err(|e| e.to_string())?;
+                *stmts += 2;
+                if let Some(meta) = self.partitions.get_mut(partition) {
+                    meta.order_key = meta.order_key.max(new_val);
                 }
-                if base > 0 {
-                    self.last_reply_sql_queries += 1;
-                    let mut gstmt = self
-                        .conn
-                        .prepare_cached(
-                            "SELECT collection, row_key FROM t3_gone
-                             WHERE partition_key = ?1 AND collection = ?2 AND segment_index = ?3 AND gone_pos > ?4
-                             ORDER BY row_key",
-                        )
-                        .map_err(|e| e.to_string())?;
-                    let grows = gstmt
-                        .query_map(params![pk, collection, *segment_index as i64, base as i64], |r| {
-                            Ok(RowDelta {
-                                collection: r.get(0)?,
-                                key: r.get(1)?,
-                                value: None,
-                            })
-                        })
-                        .map_err(|e| e.to_string())?;
-                    for r in grows {
-                        out.push(r.map_err(|e| e.to_string())?);
+                let unit = if is_root {
+                    self.root_stamp.insert(partition.clone(), next_pos);
+                    UnitId::AccountRoots
+                } else if seg >= 0 {
+                    UnitId::Segment {
+                        partition: partition.clone(),
+                        collection: collection.clone(),
+                        segment_index: seg as u32,
+                    }
+                } else {
+                    UnitId::PartitionEager(partition.clone())
+                };
+                self.unit_stamp.insert(unit.clone(), next_pos);
+                Ok((
+                    true,
+                    0,
+                    vec![unit],
+                    vec![(*field_number, new_val)],
+                    Some(partition.clone()),
+                ))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_raw_row_write_sql(
+        &mut self,
+        partition: &PartitionId,
+        collection: &str,
+        key: &str,
+        value: Option<&[u8]>,
+        next_pos: u64,
+        stmts: &mut usize,
+    ) -> Result<WriteOutcomeMeta, String> {
+        let pk = partition.canonical_key();
+        let is_root = matches!(
+            partition,
+            PartitionId::Root { group, root_id } if group == collection && root_id == key
+        );
+        let lazy_cfg = self.lazy_config(partition, collection).cloned();
+        let mut written_units = Vec::new();
+        let mut server_stamps = Vec::new();
+
+        match value {
+            Some(bytes) => {
+                let row_len = bytes.len() + key.len() + collection.len() + 32;
+                let existing_seg: Option<i64> = self
+                    .conn
+                    .query_row(
+                        "SELECT segment_index FROM t3_rows
+                         WHERE partition_key = ?1 AND collection = ?2 AND row_key = ?3",
+                        params![pk, collection, key],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+                *stmts += 1;
+
+                let seg_i: i64 = if is_root {
+                    -1
+                } else if let Some(cfg) = lazy_cfg {
+                    if let Some(prev) = existing_seg {
+                        prev
+                    } else {
+                        let tail_key = (partition.clone(), collection.to_owned());
+                        let mut seg = self.active_segments.get(&tail_key).copied().unwrap_or(0);
+                        let (count, cur_bytes) = self
+                            .segment_stats
+                            .get(&(partition.clone(), collection.to_owned(), seg))
+                            .copied()
+                            .unwrap_or((0, 0));
+                        if count >= cfg.segment_capacity.max(1)
+                            || (count > 0 && cur_bytes + row_len > cfg.max_unit_bytes.max(128))
+                        {
+                            seg += 1;
+                            self.active_segments.insert(tail_key, seg);
+                        }
+                        let st = self
+                            .segment_stats
+                            .entry((partition.clone(), collection.to_owned(), seg))
+                            .or_insert((0, 0));
+                        st.0 += 1;
+                        st.1 += row_len;
+                        seg as i64
+                    }
+                } else {
+                    -1
+                };
+
+                self.conn.execute(
+                    "DELETE FROM t3_gone WHERE partition_key = ?1 AND collection = ?2 AND row_key = ?3",
+                    params![pk, collection, key],
+                )
+                .map_err(|e| e.to_string())?;
+                self.conn.execute(
+                    "INSERT INTO t3_rows (partition_key, collection, row_key, value, updated_pos, segment_index, is_root)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(partition_key, collection, row_key) DO UPDATE SET
+                        value = excluded.value,
+                        updated_pos = excluded.updated_pos,
+                        segment_index = excluded.segment_index,
+                        is_root = excluded.is_root",
+                    params![pk, collection, key, bytes, next_pos as i64, seg_i, i64::from(is_root)],
+                )
+                .map_err(|e| e.to_string())?;
+                self.conn.execute(
+                    "INSERT INTO t3_change_history (pos, partition_key, collection, row_key, segment_index, is_root, value)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![next_pos as i64, pk, collection, key, seg_i, i64::from(is_root), bytes],
+                )
+                .map_err(|e| e.to_string())?;
+                *stmts += 3;
+
+                let unit = if is_root {
+                    self.root_stamp.insert(partition.clone(), next_pos);
+                    UnitId::AccountRoots
+                } else if seg_i >= 0 {
+                    UnitId::Segment {
+                        partition: partition.clone(),
+                        collection: collection.to_owned(),
+                        segment_index: seg_i as u32,
+                    }
+                } else {
+                    UnitId::PartitionEager(partition.clone())
+                };
+                self.unit_stamp.insert(unit.clone(), next_pos);
+                written_units.push(unit);
+
+                // Server-maintained root fields (`latest = max(...)`) inside the same transaction!
+                if let PartitionId::Root { group, root_id } = partition
+                    && let Some(gs) = self.schema.groups.get(group).cloned()
+                {
+                    for mf in &gs.maintained_root_fields {
+                        if mf.source_collection == collection
+                            && let Ok(src_row) = Row::decode(bytes)
+                            && let Some(FieldValue::Int(val)) =
+                                src_row.fields.get(&mf.source_field_number)
+                        {
+                            let root_bytes: Option<Vec<u8>> = self
+                                .conn
+                                .query_row(
+                                    "SELECT value FROM t3_rows
+                                     WHERE partition_key = ?1 AND collection = ?2 AND row_key = ?3",
+                                    params![pk, group, root_id],
+                                    |r| r.get(0),
+                                )
+                                .optional()
+                                .map_err(|e| e.to_string())?;
+                            *stmts += 1;
+                            if let Some(rb) = root_bytes {
+                                let mut rrow = Row::decode(&rb).unwrap_or_default();
+                                let cur = match rrow.fields.get(&mf.root_field_number) {
+                                    Some(FieldValue::Int(v)) => *v,
+                                    _ => i64::MIN,
+                                };
+                                let next_v = cur.max(*val);
+                                rrow.fields
+                                    .insert(mf.root_field_number, FieldValue::Int(next_v));
+                                let enc = rrow.encode();
+                                self.conn.execute(
+                                    "UPDATE t3_rows SET value = ?1, updated_pos = ?2
+                                     WHERE partition_key = ?3 AND collection = ?4 AND row_key = ?5",
+                                    params![enc.as_slice(), next_pos as i64, pk, group, root_id],
+                                )
+                                .map_err(|e| e.to_string())?;
+                                self.conn.execute(
+                                    "INSERT INTO t3_change_history (pos, partition_key, collection, row_key, segment_index, is_root, value)
+                                     VALUES (?1, ?2, ?3, ?4, -1, 1, ?5)",
+                                    params![next_pos as i64, pk, group, root_id, enc.as_slice()],
+                                )
+                                .map_err(|e| e.to_string())?;
+                                *stmts += 2;
+                                if let Some(meta) = self.partitions.get_mut(partition) {
+                                    meta.order_key = meta.order_key.max(next_v);
+                                }
+                                self.root_stamp.insert(partition.clone(), next_pos);
+                                self.unit_stamp.insert(UnitId::AccountRoots, next_pos);
+                                if !written_units.contains(&UnitId::AccountRoots) {
+                                    written_units.push(UnitId::AccountRoots);
+                                }
+                                server_stamps.push((mf.root_field_number, next_v));
+                            }
+                        }
                     }
                 }
             }
+            None => {
+                let prev: Option<(i64, bool)> = self
+                    .conn
+                    .query_row(
+                        "SELECT segment_index, is_root FROM t3_rows
+                         WHERE partition_key = ?1 AND collection = ?2 AND row_key = ?3",
+                        params![pk, collection, key],
+                        |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+                *stmts += 1;
+                let (seg_i, was_root) = prev.unwrap_or((-1, is_root));
+                self.conn.execute(
+                    "DELETE FROM t3_rows WHERE partition_key = ?1 AND collection = ?2 AND row_key = ?3",
+                    params![pk, collection, key],
+                )
+                .map_err(|e| e.to_string())?;
+                self.conn.execute(
+                    "INSERT INTO t3_gone (partition_key, collection, row_key, gone_pos, segment_index, is_root)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(partition_key, collection, row_key) DO UPDATE SET
+                        gone_pos = excluded.gone_pos,
+                        segment_index = excluded.segment_index,
+                        is_root = excluded.is_root",
+                    params![pk, collection, key, next_pos as i64, seg_i, i64::from(was_root)],
+                )
+                .map_err(|e| e.to_string())?;
+                self.conn.execute(
+                    "INSERT INTO t3_change_history (pos, partition_key, collection, row_key, segment_index, is_root, value)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
+                    params![next_pos as i64, pk, collection, key, seg_i, i64::from(was_root)],
+                )
+                .map_err(|e| e.to_string())?;
+                *stmts += 3;
+
+                let unit = if was_root {
+                    UnitId::AccountRoots
+                } else if seg_i >= 0 {
+                    UnitId::Segment {
+                        partition: partition.clone(),
+                        collection: collection.to_owned(),
+                        segment_index: seg_i as u32,
+                    }
+                } else {
+                    UnitId::PartitionEager(partition.clone())
+                };
+                self.unit_stamp.insert(unit.clone(), next_pos);
+                written_units.push(unit);
+            }
         }
-        Ok(out)
+        Ok((written_units, server_stamps))
     }
 
-    fn query_unit_all_rows_sql(&mut self, unit: &UnitId) -> Result<Vec<(String, String, Vec<u8>)>, String> {
-        let mut out = Vec::new();
-        match unit {
-            UnitId::AccountRoots => {}
-            UnitId::PartitionEager(p) => {
-                let pk = p.canonical_key();
-                self.last_reply_sql_queries += 1;
-                let mut stmt = self
-                    .conn
-                    .prepare_cached(
-                        "SELECT collection, row_key, value FROM t3_rows
-                         WHERE partition_key = ?1 AND segment_index = -1
-                         ORDER BY collection, row_key",
-                    )
-                    .map_err(|e| e.to_string())?;
-                let rows = stmt
-                    .query_map(params![pk], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                    .map_err(|e| e.to_string())?;
-                for r in rows {
-                    out.push(r.map_err(|e| e.to_string())?);
-                }
-            }
-            UnitId::Segment {
-                partition,
-                collection,
-                segment_index,
-            } => {
-                let pk = partition.canonical_key();
-                self.last_reply_sql_queries += 1;
-                let mut stmt = self
-                    .conn
-                    .prepare_cached(
-                        "SELECT collection, row_key, value FROM t3_rows
-                         WHERE partition_key = ?1 AND collection = ?2 AND segment_index = ?3
-                         ORDER BY row_key",
-                    )
-                    .map_err(|e| e.to_string())?;
-                let rows = stmt
-                    .query_map(params![pk, collection, *segment_index as i64], |r| {
-                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                    })
-                    .map_err(|e| e.to_string())?;
-                for r in rows {
-                    out.push(r.map_err(|e| e.to_string())?);
-                }
-            }
-        }
-        Ok(out)
+    fn query_unit_delta_sql(
+        &mut self,
+        account_id: &str,
+        unit: &UnitId,
+        base: u64,
+        now_ms: i64,
+        directory_deltas: &[DirectoryDelta],
+        detached_set: &BTreeSet<PartitionId>,
+    ) -> Result<Vec<RowDelta>, String> {
+        self.last_reply_sql_queries += 2;
+        query_unit_delta_on_conn(
+            &self.conn,
+            &self.published_snapshot,
+            account_id,
+            unit,
+            base,
+            now_ms,
+            directory_deltas,
+            detached_set,
+        )
+    }
+
+    fn serve_keyset_transfer_sql(
+        &mut self,
+        account_id: &str,
+        cursor: &TransferCursor,
+        page_limit: usize,
+        now_ms: i64,
+    ) -> Result<StagedPage, String> {
+        self.last_reply_sql_queries += 1;
+        serve_keyset_transfer_on_conn(
+            &self.conn,
+            &self.published_snapshot,
+            self.position,
+            account_id,
+            cursor,
+            page_limit,
+            now_ms,
+        )
     }
 }
 
+/// Off-writer atomic single-WAL-snapshot read-only sync reply builder (`LLP 5000.007 D3.1`).
+///
+/// Opens ONE `BEGIN DEFERRED` read transaction on a `SQLITE_OPEN_READ_ONLY` connection, reads
+/// `t3_meta.position` inside the snapshot, matches the exact `StampsSnapshot` for that position,
+/// and builds the reply with zero writer contention and zero `P7` tear!
+pub fn build_reply_from_wal_snapshot(
+    ro_conn: &Connection,
+    snapshot_lookup: &dyn Fn(u64) -> Option<Arc<StampsSnapshot>>,
+    account_id: &str,
+    now_ms: i64,
+    req: &Tier3SyncRequest,
+) -> Result<(u64, Tier3SyncReply), String> {
+    ro_conn
+        .execute_batch("BEGIN DEFERRED;")
+        .map_err(|e| e.to_string())?;
+    let res = (|| -> Result<(u64, Tier3SyncReply), String> {
+        let (incarnation, snap_pos, durable_pos): (u64, u64, u64) = ro_conn
+            .query_row(
+                "SELECT incarnation, position, durable_position FROM t3_meta WHERE id = 1",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)? as u64,
+                        r.get::<_, i64>(1)? as u64,
+                        r.get::<_, i64>(2)? as u64,
+                    ))
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        let snap = snapshot_lookup(snap_pos)
+            .ok_or_else(|| format!("no published StampsSnapshot for WAL position {snap_pos}"))?;
+
+        if req.incarnation != incarnation {
+            return Ok((
+                snap_pos,
+                Tier3SyncReply::Refused(Tier3Refusal::WrongIncarnation {
+                    server_incarnation: incarnation,
+                    restored_frontier: 0,
+                    restored_chain: genesis_chain(&req.installation, incarnation),
+                    preserved_verdicts: Vec::new(),
+                }),
+            ));
+        }
+        if req.base > snap_pos {
+            return Ok((snap_pos, Tier3SyncReply::Refused(Tier3Refusal::WrongBase)));
+        }
+
+        let ihex = hex_encode(&req.installation);
+        let inst_row: Option<(String, u64, Vec<u8>, u64, String)> = ro_conn
+            .query_row(
+                "SELECT account_id, frontier, chain, attached_version, attached_set_json FROM t3_installations
+                 WHERE installation_hex = ?1",
+                params![ihex],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get::<_, i64>(1)? as u64,
+                        r.get(2)?,
+                        r.get::<_, i64>(3)? as u64,
+                        r.get(4)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        let (frontier, chain, attached_version, stored_attached) = match inst_row {
+            Some((acct, f, cb, av, aj)) => {
+                if acct != account_id {
+                    return Ok((snap_pos, Tier3SyncReply::Refused(Tier3Refusal::Unauthorized)));
+                }
+                let c: Chain = cb.as_slice().try_into().map_err(|_| "bad chain")?;
+                let set: Vec<UnitId> = serde_json::from_str(&aj).unwrap_or_default();
+                (f, c, av, set)
+            }
+            None => (
+                0,
+                genesis_chain(&req.installation, incarnation),
+                0,
+                Vec::new(),
+            ),
+        };
+        let effective_attached: Vec<UnitId> = if !req.attached_units.is_empty() {
+            req.attached_units.clone()
+        } else {
+            let stored_digest = attached_units_digest(&stored_attached);
+            if req.attached_version != 0
+                && (req.attached_version != attached_version || req.attached_digest != stored_digest)
+            {
+                return Ok((
+                    snap_pos,
+                    Tier3SyncReply::Refused(Tier3Refusal::AttachedResyncRequired {
+                        server_attached_version: attached_version,
+                    }),
+                ));
+            }
+            stored_attached
+        };
+
+        // Read unacknowledged outcomes (`first_number..=frontier`) strictly from THIS WAL snapshot!
+        let mut outcomes = Vec::new();
+        if frontier >= req.first_number {
+            let mut vstmt = ro_conn
+                .prepare_cached(
+                    "SELECT number, accepted, reason, position, chain, meta_json FROM t3_verdicts
+                     WHERE installation_hex = ?1 AND number >= ?2 AND number <= ?3
+                     ORDER BY number ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = vstmt
+                .query_map(params![ihex, req.first_number as i64, frontier as i64], |vr| {
+                    Ok((
+                        vr.get::<_, i64>(0)? as u64,
+                        vr.get::<_, i64>(1)? != 0,
+                        vr.get::<_, i64>(2)? as u8,
+                        vr.get::<_, i64>(3)? as u64,
+                        vr.get::<_, Vec<u8>>(4)?,
+                        vr.get::<_, String>(5)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for r in rows {
+                let (number, accepted, reason_code, position, cb, meta_json) =
+                    r.map_err(|e| e.to_string())?;
+                let c: Chain = cb.as_slice().try_into().map_err(|_| "bad verdict chain")?;
+                let (written_units, server_stamps): (Vec<UnitId>, Vec<(u32, i64)>) =
+                    serde_json::from_str(&meta_json).unwrap_or_default();
+                outcomes.push(Tier3Outcome {
+                    number,
+                    accepted,
+                    reason: reason_code,
+                    position,
+                    chain: c,
+                    written_units,
+                    server_stamps,
+                });
+            }
+        }
+
+        // Directory deltas from THIS WAL snapshot.
+        let mut directory_deltas = Vec::new();
+        if snap.account_dir_stamp.get(account_id).copied().unwrap_or(0) > req.base {
+            let mut dstmt = ro_conn
+                .prepare_cached(
+                    "SELECT payload FROM t3_dir_log WHERE account_id = ?1 AND dir_pos > ?2 ORDER BY seq ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = dstmt
+                .query_map(params![account_id, req.base as i64], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?;
+            for r in rows {
+                let json = r.map_err(|e| e.to_string())?;
+                directory_deltas
+                    .push(serde_json::from_str(&json).map_err(|e| e.to_string())?);
+            }
+        }
+
+        let behind_map: BTreeMap<&UnitId, u64> =
+            req.behind_units.iter().map(|(u, c)| (u, *c)).collect();
+        let mut detached_set = BTreeSet::new();
+        let mut unit_deltas = Vec::new();
+        for unit in &effective_attached {
+            if let Some(p) = unit.partition()
+                && !snap.can_read(account_id, p, now_ms)
+            {
+                detached_set.insert(p.clone());
+                continue;
+            }
+            let unit_base = behind_map.get(unit).copied().unwrap_or(req.base);
+            if snap.unit_stamp.get(unit).copied().unwrap_or(0) > unit_base {
+                let rows = query_unit_delta_on_conn(
+                    ro_conn,
+                    &snap,
+                    account_id,
+                    unit,
+                    unit_base,
+                    now_ms,
+                    &directory_deltas,
+                    &detached_set,
+                )?;
+                if !rows.is_empty() {
+                    unit_deltas.push(UnitDelta {
+                        unit: unit.clone(),
+                        cut: snap_pos,
+                        rows,
+                    });
+                }
+            }
+        }
+        let detached_partitions: Vec<PartitionId> = detached_set.into_iter().collect();
+
+        let page_limit = (req.page_rows_limit as usize).max(1);
+        let mut staged_pages = Vec::new();
+        for cursor in &req.transfers {
+            if let Some(p) = cursor.unit.partition()
+                && !snap.can_read(account_id, p, now_ms)
+            {
+                continue;
+            }
+            staged_pages.push(serve_keyset_transfer_on_conn(
+                ro_conn,
+                &snap,
+                snap_pos,
+                account_id,
+                cursor,
+                page_limit,
+                now_ms,
+            )?);
+        }
+
+        Ok((
+            snap_pos,
+            Tier3SyncReply::Ok(Tier3SyncResponse {
+                incarnation,
+                installation: req.installation,
+                base: req.base,
+                position: snap_pos,
+                durable_position: if snap.durability_mode == DurabilityModeFlag::Ephemeral {
+                    0
+                } else {
+                    durable_pos
+                },
+                durability_mode: snap.durability_mode,
+                frontier,
+                chain,
+                attached_version,
+                attached_digest: attached_units_digest(&effective_attached),
+                outcomes,
+                directory_deltas,
+                detached_partitions,
+                unit_deltas,
+                staged_pages,
+                deferred_units: Vec::new(),
+            }),
+        ))
+    })();
+    let _ = ro_conn.execute_batch("COMMIT;");
+    res
+}
+
 #[allow(clippy::too_many_arguments)]
-fn finish_verdict(
-    tx: &rusqlite::Transaction<'_>,
-    ihex: &str,
-    num: u64,
-    accepted: bool,
-    code: u8,
-    next_pos: u64,
-    next_c: Chain,
-    sync_durable: bool,
-) -> Result<usize, String> {
-    tx.execute(
-        "INSERT INTO t3_verdicts (installation_hex, action_number, accepted, reason, position, chain)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![
-            ihex,
-            num as i64,
-            if accepted { 1i64 } else { 0i64 },
-            code as i64,
-            next_pos as i64,
-            next_c.as_slice()
-        ],
-    )
-    .map_err(|e| e.to_string())?;
-    tx.execute(
-        "UPDATE t3_installations SET frontier = ?1, chain = ?2 WHERE installation_hex = ?3",
-        params![num as i64, next_c.as_slice(), ihex],
-    )
-    .map_err(|e| e.to_string())?;
-    if sync_durable {
-        tx.execute(
-            "UPDATE t3_meta SET position = ?1, durable_position = ?1 WHERE id = 1",
-            params![next_pos as i64],
-        )
-        .map_err(|e| e.to_string())?;
-    } else {
-        tx.execute(
-            "UPDATE t3_meta SET position = ?1 WHERE id = 1",
-            params![next_pos as i64],
-        )
-        .map_err(|e| e.to_string())?;
+fn query_unit_delta_on_conn(
+    conn: &Connection,
+    snap: &StampsSnapshot,
+    account_id: &str,
+    unit: &UnitId,
+    base: u64,
+    now_ms: i64,
+    directory_deltas: &[DirectoryDelta],
+    detached_set: &BTreeSet<PartitionId>,
+) -> Result<Vec<RowDelta>, String> {
+    let mut by_key: BTreeMap<(String, String), Option<Vec<u8>>> = BTreeMap::new();
+    match unit {
+        UnitId::AccountRoots => {
+            let mut rstmt = conn
+                .prepare_cached(
+                    "SELECT partition_key, collection, row_key, value FROM t3_rows
+                     WHERE is_root = 1 AND updated_pos > ?1",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = rstmt
+                .query_map(params![base as i64], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Vec<u8>>(3)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for r in rows {
+                let (pk, c, k, v) = r.map_err(|e| e.to_string())?;
+                let pid = PartitionId::parse_canonical(&pk)?;
+                if snap.can_read(account_id, &pid, now_ms) {
+                    by_key.insert((c, k), Some(v));
+                }
+            }
+            if let Some(acct_parts) = snap.memberships_by_account.get(account_id) {
+                for p in acct_parts.keys() {
+                    if let PartitionId::Root { group, root_id } = p
+                        && let Some(meta) = snap.partitions.get(p)
+                        && meta.deleted_at_pos.is_some_and(|dp| dp > base)
+                    {
+                        by_key.insert((group.clone(), root_id.clone()), None);
+                    }
+                }
+            }
+            for dd in directory_deltas {
+                if !dd.attached {
+                    for desc in snap.expand_through_descendants(&dd.partition) {
+                        if let PartitionId::Root { group, root_id } = desc
+                            && !snap.can_read(
+                                account_id,
+                                &PartitionId::Root {
+                                    group: group.clone(),
+                                    root_id: root_id.clone(),
+                                },
+                                now_ms,
+                            )
+                        {
+                            by_key.insert((group, root_id), None);
+                        }
+                    }
+                }
+            }
+            for p in detached_set {
+                for desc in snap.expand_through_descendants(p) {
+                    if let PartitionId::Root { group, root_id } = desc
+                        && !snap.can_read(
+                            account_id,
+                            &PartitionId::Root {
+                                group: group.clone(),
+                                root_id: root_id.clone(),
+                            },
+                            now_ms,
+                        )
+                    {
+                        by_key.insert((group, root_id), None);
+                    }
+                }
+            }
+        }
+        UnitId::PartitionEager(p) => {
+            let pk = p.canonical_key();
+            let mut rstmt = conn
+                .prepare_cached(
+                    "SELECT collection, row_key, value FROM t3_rows
+                     WHERE partition_key = ?1 AND is_root = 0 AND segment_index = -1 AND updated_pos > ?2",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = rstmt
+                .query_map(params![pk, base as i64], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Vec<u8>>(2)?))
+                })
+                .map_err(|e| e.to_string())?;
+            for r in rows {
+                let (c, k, v) = r.map_err(|e| e.to_string())?;
+                by_key.insert((c, k), Some(v));
+            }
+            let mut gstmt = conn
+                .prepare_cached(
+                    "SELECT collection, row_key FROM t3_gone
+                     WHERE partition_key = ?1 AND is_root = 0 AND segment_index = -1 AND gone_pos > ?2",
+                )
+                .map_err(|e| e.to_string())?;
+            let grows = gstmt
+                .query_map(params![pk, base as i64], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(|e| e.to_string())?;
+            for r in grows {
+                let (c, k) = r.map_err(|e| e.to_string())?;
+                by_key.entry((c, k)).or_insert(None);
+            }
+        }
+        UnitId::Segment {
+            partition,
+            collection,
+            segment_index,
+        } => {
+            let pk = partition.canonical_key();
+            let seg_i = *segment_index as i64;
+            let mut rstmt = conn
+                .prepare_cached(
+                    "SELECT collection, row_key, value FROM t3_rows
+                     WHERE partition_key = ?1 AND is_root = 0 AND segment_index = ?2
+                       AND collection = ?3 AND updated_pos > ?4",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = rstmt
+                .query_map(params![pk, seg_i, collection, base as i64], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Vec<u8>>(2)?))
+                })
+                .map_err(|e| e.to_string())?;
+            for r in rows {
+                let (c, k, v) = r.map_err(|e| e.to_string())?;
+                by_key.insert((c, k), Some(v));
+            }
+            let mut gstmt = conn
+                .prepare_cached(
+                    "SELECT collection, row_key FROM t3_gone
+                     WHERE partition_key = ?1 AND is_root = 0 AND segment_index = ?2
+                       AND collection = ?3 AND gone_pos > ?4",
+                )
+                .map_err(|e| e.to_string())?;
+            let grows = gstmt
+                .query_map(params![pk, seg_i, collection, base as i64], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(|e| e.to_string())?;
+            for r in grows {
+                let (c, k) = r.map_err(|e| e.to_string())?;
+                by_key.entry((c, k)).or_insert(None);
+            }
+        }
     }
-    Ok(3)
+    Ok(by_key
+        .into_iter()
+        .map(|((collection, key), value)| RowDelta {
+            collection,
+            key,
+            value,
+        })
+        .collect())
+}
+
+fn query_unit_rows_up_to_on_conn(
+    conn: &Connection,
+    snap: &StampsSnapshot,
+    account_id: &str,
+    unit: &UnitId,
+    max_pos: u64,
+    now_ms: i64,
+) -> Result<Vec<(String, String, Vec<u8>)>, String> {
+    let mut out = Vec::new();
+    let max_i = max_pos as i64;
+    match unit {
+        UnitId::AccountRoots => {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT partition_key, collection, row_key, value FROM t3_rows
+                     WHERE is_root = 1 AND updated_pos <= ?1 ORDER BY collection ASC, row_key ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![max_i], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Vec<u8>>(3)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for r in rows {
+                let (pk, c, k, v) = r.map_err(|e| e.to_string())?;
+                let pid = PartitionId::parse_canonical(&pk)?;
+                if snap.can_read(account_id, &pid, now_ms) {
+                    out.push((c, k, v));
+                }
+            }
+        }
+        UnitId::PartitionEager(p) => {
+            let pk = p.canonical_key();
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT collection, row_key, value FROM t3_rows
+                     WHERE partition_key = ?1 AND is_root = 0 AND segment_index = -1
+                       AND updated_pos <= ?2
+                     ORDER BY collection ASC, row_key ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![pk, max_i], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Vec<u8>>(2)?))
+                })
+                .map_err(|e| e.to_string())?;
+            for r in rows {
+                out.push(r.map_err(|e| e.to_string())?);
+            }
+        }
+        UnitId::Segment {
+            partition,
+            collection,
+            segment_index,
+        } => {
+            let pk = partition.canonical_key();
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT collection, row_key, value FROM t3_rows
+                     WHERE partition_key = ?1 AND is_root = 0 AND segment_index = ?2
+                       AND collection = ?3 AND updated_pos <= ?4
+                     ORDER BY collection ASC, row_key ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![pk, *segment_index as i64, collection, max_i], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Vec<u8>>(2)?))
+                })
+                .map_err(|e| e.to_string())?;
+            for r in rows {
+                out.push(r.map_err(|e| e.to_string())?);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn serve_keyset_transfer_on_conn(
+    conn: &Connection,
+    snap: &StampsSnapshot,
+    current_pos: u64,
+    account_id: &str,
+    cursor: &TransferCursor,
+    page_limit: usize,
+    now_ms: i64,
+) -> Result<StagedPage, String> {
+    match cursor.phase {
+        TransferPhase::Scan => {
+            let all_rows = query_unit_rows_up_to_on_conn(
+                conn,
+                snap,
+                account_id,
+                &cursor.unit,
+                cursor.start_pos,
+                now_ms,
+            )?;
+            let total_pages = all_rows.len().div_ceil(page_limit).max(1) as u32;
+            let remaining: Vec<(String, String, Vec<u8>)> = all_rows
+                .into_iter()
+                .filter(|(c, k, _)| match (&cursor.last_collection, &cursor.last_key) {
+                    (Some(lc), Some(lk)) => (c.as_str(), k.as_str()) > (lc.as_str(), lk.as_str()),
+                    _ => true,
+                })
+                .collect();
+
+            if cursor.last_key.is_none() && remaining.len() <= page_limit {
+                return Ok(StagedPage {
+                    unit: cursor.unit.clone(),
+                    target_cut: current_pos,
+                    page_index: 0,
+                    total_pages: 1,
+                    rows: remaining,
+                    tombstones: Vec::new(),
+                    next_cursor: None,
+                    restart_required: false,
+                    publish: true,
+                });
+            }
+
+            let take_n = remaining.len().min(page_limit);
+            let has_more = remaining.len() > take_n;
+            let page_rows: Vec<(String, String, Vec<u8>)> =
+                remaining.into_iter().take(take_n).collect();
+            let last_pair = page_rows.last().map(|(c, k, _)| (c.clone(), k.clone()));
+
+            if has_more {
+                let next_cursor = TransferCursor {
+                    unit: cursor.unit.clone(),
+                    start_pos: cursor.start_pos,
+                    catchup_end_pos: None,
+                    last_collection: last_pair.as_ref().map(|(c, _)| c.clone()),
+                    last_key: last_pair.map(|(_, k)| k),
+                    last_catchup_pos: cursor.start_pos,
+                    phase: TransferPhase::Scan,
+                };
+                Ok(StagedPage {
+                    unit: cursor.unit.clone(),
+                    target_cut: cursor.start_pos,
+                    page_index: 0,
+                    total_pages,
+                    rows: page_rows,
+                    tombstones: Vec::new(),
+                    next_cursor: Some(next_cursor),
+                    restart_required: false,
+                    publish: false,
+                })
+            } else if current_pos == cursor.start_pos {
+                Ok(StagedPage {
+                    unit: cursor.unit.clone(),
+                    target_cut: cursor.start_pos,
+                    page_index: total_pages.saturating_sub(1),
+                    total_pages,
+                    rows: page_rows,
+                    tombstones: Vec::new(),
+                    next_cursor: None,
+                    restart_required: false,
+                    publish: true,
+                })
+            } else {
+                let next_cursor = TransferCursor {
+                    unit: cursor.unit.clone(),
+                    start_pos: cursor.start_pos,
+                    catchup_end_pos: Some(current_pos),
+                    last_collection: None,
+                    last_key: None,
+                    last_catchup_pos: cursor.start_pos,
+                    phase: TransferPhase::Catchup,
+                };
+                Ok(StagedPage {
+                    unit: cursor.unit.clone(),
+                    target_cut: current_pos,
+                    page_index: total_pages.saturating_sub(1),
+                    total_pages: total_pages + 1,
+                    rows: page_rows,
+                    tombstones: Vec::new(),
+                    next_cursor: Some(next_cursor),
+                    restart_required: false,
+                    publish: false,
+                })
+            }
+        }
+        TransferPhase::Catchup => {
+            let end_pos = cursor.catchup_end_pos.unwrap_or(current_pos);
+            // Collapse `t3_change_history` strictly within `(start_pos, end_pos]` keeping the
+            // latest state per `(collection, row_key)` at `<= end_pos` (identical to Reference snapshot!).
+            let mut latest_by_key: LatestChangeMap = BTreeMap::new();
+            match &cursor.unit {
+                UnitId::AccountRoots => {
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT pos, partition_key, collection, row_key, value FROM t3_change_history
+                             WHERE is_root = 1 AND pos > ?1 AND pos <= ?2 ORDER BY seq ASC",
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let rows = stmt
+                        .query_map(params![cursor.start_pos as i64, end_pos as i64], |r| {
+                            Ok((
+                                r.get::<_, i64>(0)? as u64,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, String>(3)?,
+                                r.get::<_, Option<Vec<u8>>>(4)?,
+                            ))
+                        })
+                        .map_err(|e| e.to_string())?;
+                    for r in rows {
+                        let (pos, pk, c, k, val) = r.map_err(|e| e.to_string())?;
+                        let pid = PartitionId::parse_canonical(&pk)?;
+                        if val.is_none() || snap.can_read(account_id, &pid, now_ms) {
+                            latest_by_key.insert((c, k), (pos, val));
+                        }
+                    }
+                }
+                UnitId::PartitionEager(p) => {
+                    let pk = p.canonical_key();
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT pos, collection, row_key, value FROM t3_change_history
+                             WHERE partition_key = ?1 AND is_root = 0 AND segment_index = -1
+                               AND pos > ?2 AND pos <= ?3 ORDER BY seq ASC",
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let rows = stmt
+                        .query_map(params![pk, cursor.start_pos as i64, end_pos as i64], |r| {
+                            Ok((
+                                r.get::<_, i64>(0)? as u64,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, Option<Vec<u8>>>(3)?,
+                            ))
+                        })
+                        .map_err(|e| e.to_string())?;
+                    for r in rows {
+                        let (pos, c, k, val) = r.map_err(|e| e.to_string())?;
+                        latest_by_key.insert((c, k), (pos, val));
+                    }
+                }
+                UnitId::Segment {
+                    partition,
+                    collection,
+                    segment_index,
+                } => {
+                    let pk = partition.canonical_key();
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT pos, collection, row_key, value FROM t3_change_history
+                             WHERE partition_key = ?1 AND is_root = 0 AND segment_index = ?2
+                               AND collection = ?3 AND pos > ?4 AND pos <= ?5 ORDER BY seq ASC",
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let rows = stmt
+                        .query_map(
+                            params![
+                                pk,
+                                *segment_index as i64,
+                                collection,
+                                cursor.start_pos as i64,
+                                end_pos as i64
+                            ],
+                            |r| {
+                                Ok((
+                                    r.get::<_, i64>(0)? as u64,
+                                    r.get::<_, String>(1)?,
+                                    r.get::<_, String>(2)?,
+                                    r.get::<_, Option<Vec<u8>>>(3)?,
+                                ))
+                            },
+                        )
+                        .map_err(|e| e.to_string())?;
+                    for r in rows {
+                        let (pos, c, k, val) = r.map_err(|e| e.to_string())?;
+                        latest_by_key.insert((c, k), (pos, val));
+                    }
+                }
+            }
+
+            let mut changes: Vec<(u64, String, String, Option<Vec<u8>>)> = latest_by_key
+                .into_iter()
+                .map(|((c, k), (pos, val))| (pos, c, k, val))
+                .collect();
+            changes.sort_by(|a, b| (a.0, &a.1, &a.2).cmp(&(b.0, &b.1, &b.2)));
+
+            let filtered: Vec<_> = changes
+                .into_iter()
+                .filter(|(pos, c, k, _)| match (&cursor.last_collection, &cursor.last_key) {
+                    (Some(lc), Some(lk)) => {
+                        (*pos, c.as_str(), k.as_str())
+                            > (cursor.last_catchup_pos, lc.as_str(), lk.as_str())
+                    }
+                    _ => *pos > cursor.last_catchup_pos,
+                })
+                .collect();
+
+            let take_n = filtered.len().min(page_limit);
+            let has_more = filtered.len() > take_n;
+            let mut page_rows = Vec::new();
+            let mut tombstones = Vec::new();
+            let mut last_triple = None;
+            for (pos, c, k, val) in filtered.into_iter().take(take_n) {
+                last_triple = Some((pos, c.clone(), k.clone()));
+                match val {
+                    Some(v) => page_rows.push((c, k, v)),
+                    None => tombstones.push((c, k)),
+                }
+            }
+            let next_cursor = if has_more {
+                let (lp, lc, lk) = last_triple.unwrap();
+                Some(TransferCursor {
+                    unit: cursor.unit.clone(),
+                    start_pos: cursor.start_pos,
+                    catchup_end_pos: Some(end_pos),
+                    last_collection: Some(lc),
+                    last_key: Some(lk),
+                    last_catchup_pos: lp,
+                    phase: TransferPhase::Catchup,
+                })
+            } else {
+                None
+            };
+            Ok(StagedPage {
+                unit: cursor.unit.clone(),
+                target_cut: end_pos,
+                page_index: 0,
+                total_pages: 1,
+                rows: page_rows,
+                tombstones,
+                next_cursor,
+                restart_required: false,
+                publish: !has_more,
+            })
+        }
+    }
 }

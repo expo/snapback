@@ -30,7 +30,9 @@ use snapback6_server::archive::{
 use snapback6_server::auth_crypto::{AppleP8Signer, JwksOAuthVerifier, ProviderOidcConfig};
 use snapback6_server::engine::{CompatibilityPolicy, ServerEngine};
 use snapback6_server::http::{HttpServerState, RunningServer};
+use snapback6_server::runtime::{UnifiedServerConfig, UnifiedServerHandle};
 use snapback6_server::s3_archive::{S3Archive, S3Config};
+use snapback6_tier3::types::Tier3Schema;
 use snapback6_wire::Limits;
 
 fn main() -> ExitCode {
@@ -66,8 +68,8 @@ fn print_usage() {
     println!(
         "snapback6 — Snapback 6 server & Rust toolchain\n\n\
          USAGE:\n\
-           snapback6 serve   --dir <data-dir> --schema <schema.json> [--bind 127.0.0.1:8080]\n\
-                             [--durability ephemeral|async|sync] [--archive-dir <path>]\n\
+           snapback6 serve   --dir <data-dir> --schema <schema.json> [--tier3-schema <tier3.json>]\n\
+                             [--bind 127.0.0.1:8080] [--durability ephemeral|async|sync] [--archive-dir <path>]\n\
                              [--s3-endpoint <url> --s3-bucket <bucket> --s3-region <r> --s3-prefix <p>]\n\
                              [--tls-cert <cert.pem> --tls-key <key.pem>]\n\
                              [--service-token <tok>] [--redirect-scheme <scheme://>]\n\
@@ -200,6 +202,33 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         .get("--redirect-scheme")
         .cloned()
         .unwrap_or_else(|| "snapback://".into());
+
+    // Unified concurrent Tier-3 server runtime when `--tier3-schema` is provided (`LLP 5000.007`).
+    if let Some(t3_path) = flags.get("--tier3-schema") {
+        let t3_text = fs::read_to_string(t3_path)
+            .map_err(|e| format!("read --tier3-schema {t3_path}: {e}"))?;
+        let tier3_schema: Tier3Schema = serde_json::from_str(&t3_text)
+            .map_err(|e| format!("parse --tier3-schema {t3_path}: {e}"))?;
+        let mut ucfg = UnifiedServerConfig::dev_default(data_dir.clone(), schema, tier3_schema);
+        ucfg.durability = durability;
+        ucfg.archive_dir = flags.get("--archive-dir").map(PathBuf::from);
+        ucfg.service_token = service_token;
+        ucfg.redirect_scheme = redirect_scheme;
+        ucfg.bind_addr = bind_addr;
+        let running = UnifiedServerHandle::start(ucfg)?;
+        println!(
+            "snapback6 unified Tier-3 listening on {} (dir={}, durability={durability:?})",
+            running.addr,
+            data_dir.display()
+        );
+        if flags.contains_key("--once-ready-exit") {
+            drop(running);
+            return Ok(());
+        }
+        loop {
+            thread::sleep(Duration::from_secs(1));
+        }
+    }
 
     let db_path = data_dir.join("store.sqlite");
     let mut engine = ServerEngine::open_with_sink(
