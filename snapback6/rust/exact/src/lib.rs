@@ -17,6 +17,7 @@
 
 pub mod cqrs;
 pub mod preview_v1;
+pub mod typed_row;
 
 use std::collections::BTreeMap;
 

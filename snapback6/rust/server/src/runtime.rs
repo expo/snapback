@@ -24,7 +24,7 @@
 // @ref LLP 5000.007#d4-four-tier-schema-upgrade-classification--immutable-releases-llp-5000-6 — four-tier release activation with Tier-2 index prep, Tier-3 conditional backfill, and Tier-4 family retirement
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{BufReader, Read as _, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -33,6 +33,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OpenFlags};
+use rustls::{ServerConfig as RustlsServerConfig, ServerConnection};
 use serde::{Deserialize, Serialize};
 use snapback6_schema::Schema;
 use snapback6_schema::releases::{ReleaseManifest, UpgradeTier, classify_upgrade, validate_release};
@@ -51,6 +52,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use crate::archive::{ArchiveSink, DirectoryArchive, DurabilityMode};
 use crate::auth_crypto::{DevOrJwksOAuthVerifier, OAuthVerifier};
 use crate::engine::{CompatibilityPolicy, ServerEngine, ServerError};
+use crate::s3_archive::{S3CommitArchive, S3Config};
 use crate::worker::{EffectDispatcher, WorkerStore};
 
 pub type DecodedCommitBatch = (u64, u64, u64, Vec<(u64, bool, Vec<u8>)>);
@@ -207,6 +209,13 @@ pub struct HintBroker {
     parked_count: AtomicUsize,
 }
 
+/// Result of attempting to register a parked `/v1/hint` waiter.
+pub enum HintRegisterOutcome {
+    Immediate(HintWakeup),
+    Parked(oneshot::Receiver<HintWakeup>),
+    TooManyWaiters,
+}
+
 impl HintBroker {
     pub fn new() -> Self {
         Self::default()
@@ -216,6 +225,29 @@ impl HintBroker {
         self.parked_count.load(Ordering::Relaxed)
     }
 
+    /// Atomic check-before-park with per-account waiter bound (`max_per_account`).
+    pub fn register_or_immediate_bounded(
+        &self,
+        account_id: &str,
+        after_pos: u64,
+        max_per_account: usize,
+    ) -> HintRegisterOutcome {
+        let mut st = self.state.lock().unwrap();
+        let cur = st.watermarks.get(account_id).copied().unwrap_or(0);
+        if cur > after_pos {
+            return HintRegisterOutcome::Immediate(HintWakeup::Sync { position: cur });
+        }
+        let entry = st.waiters.entry(account_id.to_owned()).or_default();
+        entry.retain(|w| !w.tx.is_closed());
+        if max_per_account > 0 && entry.len() >= max_per_account {
+            return HintRegisterOutcome::TooManyWaiters;
+        }
+        let (tx, rx) = oneshot::channel();
+        entry.push(HintWaiter { after_pos, tx });
+        self.parked_count.fetch_add(1, Ordering::Relaxed);
+        HintRegisterOutcome::Parked(rx)
+    }
+
     /// Atomic check-before-park: returns immediately if `account_id` already has a newer
     /// watermark `> after_pos`; otherwise registers a lightweight `oneshot::Sender`.
     pub fn register_or_immediate(
@@ -223,18 +255,11 @@ impl HintBroker {
         account_id: &str,
         after_pos: u64,
     ) -> Result<HintWakeup, oneshot::Receiver<HintWakeup>> {
-        let mut st = self.state.lock().unwrap();
-        let cur = st.watermarks.get(account_id).copied().unwrap_or(0);
-        if cur > after_pos {
-            return Ok(HintWakeup::Sync { position: cur });
+        match self.register_or_immediate_bounded(account_id, after_pos, 0) {
+            HintRegisterOutcome::Immediate(ev) => Ok(ev),
+            HintRegisterOutcome::Parked(rx) => Err(rx),
+            HintRegisterOutcome::TooManyWaiters => unreachable!("max_per_account=0 is unbounded"),
         }
-        let (tx, rx) = oneshot::channel();
-        st.waiters
-            .entry(account_id.to_owned())
-            .or_default()
-            .push(HintWaiter { after_pos, tx });
-        self.parked_count.fetch_add(1, Ordering::Relaxed);
-        Err(rx)
     }
 
     /// Decrement parked counter when a waiter finishes or times out, cleaning closed senders.
@@ -412,6 +437,7 @@ impl WalReaderPool {
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )
             .map_err(|e| e.to_string())?;
+            let _ = conn.busy_timeout(Duration::from_secs(5));
             conns.push(conn);
         }
         Ok(Self {
@@ -427,11 +453,15 @@ impl WalReaderPool {
         };
         let conn = match conn {
             Some(c) => c,
-            None => Connection::open_with_flags(
-                &self.path,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )
-            .map_err(|e| e.to_string())?,
+            None => {
+                let c = Connection::open_with_flags(
+                    &self.path,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )
+                .map_err(|e| e.to_string())?;
+                let _ = c.busy_timeout(Duration::from_secs(5));
+                c
+            }
         };
         let res = f(&conn);
         let mut guard = self.conns.lock().unwrap();
@@ -449,6 +479,9 @@ pub struct UnifiedServerConfig {
     pub tier3_schema: Tier3Schema,
     pub durability: DurabilityMode,
     pub archive_dir: Option<PathBuf>,
+    pub s3_config: Option<S3Config>,
+    pub tls_cert_pem: Option<Vec<u8>>,
+    pub tls_key_pem: Option<Vec<u8>>,
     pub service_token: String,
     pub redirect_scheme: String,
     pub bind_addr: String,
@@ -456,6 +489,12 @@ pub struct UnifiedServerConfig {
     pub effect_dispatcher: Option<Arc<dyn EffectDispatcher>>,
     pub expiry_sweep_interval_ms: u64,
     pub archive_ship_interval_ms: u64,
+    /// Per-phase HTTP I/O timeout (TLS handshake, headers/body read, write) for slowloris defense.
+    pub io_timeout_ms: u64,
+    /// Maximum simultaneous TCP connections (`503 Service Unavailable` when exceeded).
+    pub max_connections: usize,
+    /// Maximum simultaneous parked `/v1/hint` waiters per account (`429 Too Many Requests` when exceeded).
+    pub max_hints_per_account: usize,
 }
 
 impl UnifiedServerConfig {
@@ -466,6 +505,9 @@ impl UnifiedServerConfig {
             tier3_schema,
             durability: DurabilityMode::Ephemeral,
             archive_dir: None,
+            s3_config: None,
+            tls_cert_pem: None,
+            tls_key_pem: None,
             service_token: "dev-service-token".into(),
             redirect_scheme: "snapback://".into(),
             bind_addr: "127.0.0.1:0".into(),
@@ -476,6 +518,9 @@ impl UnifiedServerConfig {
             effect_dispatcher: None,
             expiry_sweep_interval_ms: 5_000,
             archive_ship_interval_ms: 25,
+            io_timeout_ms: 5_000,
+            max_connections: 2_048,
+            max_hints_per_account: 32,
         }
     }
 }
@@ -532,6 +577,7 @@ enum WriterCmd {
 /// Running unified concurrent Snapback 6 server handle.
 pub struct UnifiedServerHandle {
     pub addr: SocketAddr,
+    db_path: PathBuf,
     writer_tx: mpsc::UnboundedSender<WriterCmd>,
     snapshots: Arc<RwLock<SnapshotRing>>,
     hint_broker: Arc<HintBroker>,
@@ -549,9 +595,9 @@ pub struct UnifiedServerHandle {
 impl UnifiedServerHandle {
     pub fn start(cfg: UnifiedServerConfig) -> Result<Self, String> {
         fs::create_dir_all(&cfg.data_dir).map_err(|e| e.to_string())?;
-        let t3_db_path = cfg.data_dir.join("tier3.sqlite");
-        let eng_db_path = cfg.data_dir.join("store.sqlite");
-        let worker_db_path = cfg.data_dir.join("worker.sqlite");
+        // Single unified SQLite database holding Tier-3 (`t3_*`), auth/public (`sb6_*`),
+        // and supervised worker outbox (`sb6_effects`, `sb6_schedules`) tables atomically!
+        let db_path = cfg.data_dir.join("snapback6.sqlite");
 
         let durability_flag = match cfg.durability {
             DurabilityMode::Ephemeral => DurabilityModeFlag::Ephemeral,
@@ -559,17 +605,21 @@ impl UnifiedServerHandle {
             DurabilityMode::SyncArchive => DurabilityModeFlag::SyncArchive,
         };
 
-        let commit_archive: Option<Arc<dyn CommitGroupArchiveSink>> = match &cfg.archive_dir {
-            Some(dir) => Some(Arc::new(DirectoryCommitArchive::open(dir)?)),
-            None => None,
-        };
+        let commit_archive: Option<Arc<dyn CommitGroupArchiveSink>> =
+            if let Some(ref s3_cfg) = cfg.s3_config {
+                Some(Arc::new(S3CommitArchive::open(s3_cfg.clone())?))
+            } else if let Some(ref dir) = cfg.archive_dir {
+                Some(Arc::new(DirectoryCommitArchive::open(dir)?))
+            } else {
+                None
+            };
         let legacy_archive: Option<Box<dyn ArchiveSink>> = match &cfg.archive_dir {
             Some(dir) => Some(Box::new(DirectoryArchive::open(dir.join("legacy"))?)),
             None => None,
         };
 
         let mut tier3 = Tier3SqlServer::open_with_mode(
-            &t3_db_path,
+            &db_path,
             cfg.tier3_schema.clone(),
             1,
             durability_flag,
@@ -577,7 +627,7 @@ impl UnifiedServerHandle {
         let initial_snap = tier3.stamps_snapshot();
         let initial_d = tier3.durable_position();
         let mut engine = ServerEngine::open_with_sink(
-            &eng_db_path,
+            &db_path,
             cfg.schema.clone(),
             Limits::default(),
             1,
@@ -586,7 +636,7 @@ impl UnifiedServerHandle {
             &cfg.service_token,
         )?;
         engine.set_compat_policy(CompatibilityPolicy::default());
-        let mut worker = WorkerStore::open(&worker_db_path)?;
+        let mut worker = WorkerStore::open(&db_path)?;
 
         // Register internal server sweep installation on Tier-3 server so server-side expiry
         // sweeps & Tier-3 conditional backfills run as first-class audited actions!
@@ -603,7 +653,7 @@ impl UnifiedServerHandle {
         let durable_atomic = Arc::new(AtomicU64::new(initial_d));
         let shutdown = Arc::new(AtomicBool::new(false));
 
-        let ro_pool = Arc::new(WalReaderPool::new(t3_db_path.clone(), 4)?);
+        let ro_pool = Arc::new(WalReaderPool::new(db_path.clone(), 4)?);
         let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<WriterCmd>();
 
         // 1. Dedicated single SQLite writer actor `std::thread` (`LLP 5000.007 D2.1`).
@@ -623,7 +673,15 @@ impl UnifiedServerHandle {
             .spawn(move || {
                 let mut sweep_num = 0u64;
                 let mut sweep_chain = genesis_chain(&sweep_inst, tier3.incarnation());
-                while let Some(cmd) = writer_rx.blocking_recv() {
+                let mut pending_cmds: VecDeque<WriterCmd> = VecDeque::new();
+                loop {
+                    let cmd = match pending_cmds.pop_front() {
+                        Some(c) => c,
+                        None => match writer_rx.blocking_recv() {
+                            Some(c) => c,
+                            None => break,
+                        },
+                    };
                     match cmd {
                         WriterCmd::Shutdown => break,
                         WriterCmd::RegisterTier3Inst {
@@ -642,32 +700,66 @@ impl UnifiedServerHandle {
                             req,
                             reply,
                         } => {
+                            // Cross-client group-commit coalescing (`LLP 5000.007 D2.1`):
+                            // drain all immediately queued `Tier3Sync` requests into ONE
+                            // `PRAGMA synchronous = FULL` transaction & ONE `t3_commit_batches` span!
+                            let mut batch_cmds = vec![(account_id, now_ms, req, reply)];
+                            while batch_cmds.len() < 64 {
+                                match writer_rx.try_recv() {
+                                    Ok(WriterCmd::Tier3Sync {
+                                        account_id,
+                                        now_ms,
+                                        req,
+                                        reply,
+                                    }) => batch_cmds.push((account_id, now_ms, req, reply)),
+                                    Ok(other) => pending_cmds.push_back(other),
+                                    Err(_) => break,
+                                }
+                            }
                             let prev_pos = tier3.position();
-                            let res = tier3.handle_sync(&account_id, now_ms, &req);
-                            if res.is_ok() && tier3.position() > prev_pos {
-                                // In SyncArchive mode, synchronously ship commit-group batch
-                                // before releasing reply so `D == C` is genuinely off-machine!
-                                if tier3.durability_mode() == DurabilityModeFlag::SyncArchive
-                                    && let Some(ref arch) = w_commit_archive
-                                    && let Ok(batches) = tier3.read_unshipped_commit_batches(
-                                        w_durable.load(Ordering::Acquire),
-                                        16,
-                                    )
-                                {
-                                    for b in batches {
-                                        if arch.put_commit_batch(tier3.incarnation(), &b).is_ok() {
-                                            let _ = tier3.advance_durable(b.batch_end);
-                                            w_durable.store(b.batch_end, Ordering::Release);
+                            let batch_now = batch_cmds.last().map_or(0, |(_, n, _, _)| *n);
+                            let inputs: Vec<(&str, i64, &Tier3SyncRequest)> = batch_cmds
+                                .iter()
+                                .map(|(a, n, r, _)| (a.as_str(), *n, r))
+                                .collect();
+                            match tier3.handle_sync_group_batch(&inputs) {
+                                Ok(replies) => {
+                                    if tier3.position() > prev_pos {
+                                        // In SyncArchive mode, synchronously ship commit-group batch
+                                        // before releasing replies so `D == C` is genuinely off-machine!
+                                        if tier3.durability_mode() == DurabilityModeFlag::SyncArchive
+                                            && let Some(ref arch) = w_commit_archive
+                                            && let Ok(batches) = tier3.read_unshipped_commit_batches(
+                                                w_durable.load(Ordering::Acquire),
+                                                16,
+                                            )
+                                        {
+                                            for b in batches {
+                                                if arch.put_commit_batch(tier3.incarnation(), &b).is_ok()
+                                                {
+                                                    let _ = tier3.advance_durable(b.batch_end);
+                                                    w_durable.store(b.batch_end, Ordering::Release);
+                                                }
+                                            }
                                         }
+                                        let snap = tier3.stamps_snapshot();
+                                        let touched = tier3.last_touched_partitions().to_vec();
+                                        w_snapshots.write().unwrap().publish(Arc::clone(&snap));
+                                        w_hints.notify_commit(&snap, &touched, batch_now);
+                                        w_ship.notify_one();
+                                    }
+                                    for ((_, _, _, reply_tx), rep) in
+                                        batch_cmds.into_iter().zip(replies)
+                                    {
+                                        let _ = reply_tx.send(Ok(rep));
                                     }
                                 }
-                                let snap = tier3.stamps_snapshot();
-                                let touched = tier3.last_touched_partitions().to_vec();
-                                w_snapshots.write().unwrap().publish(Arc::clone(&snap));
-                                w_hints.notify_commit(&snap, &touched, now_ms);
-                                w_ship.notify_one();
+                                Err(e) => {
+                                    for (_, _, _, reply_tx) in batch_cmds {
+                                        let _ = reply_tx.send(Err(e.clone()));
+                                    }
+                                }
                             }
-                            let _ = reply.send(res);
                         }
                         WriterCmd::ReadUnshippedBatches { after_d, reply } => {
                             let res = tier3
@@ -697,7 +789,10 @@ impl UnifiedServerHandle {
                                     }
                                     None => UpgradeTier::InstantCompatible,
                                 };
-                                // Tier 2: prepare declared server indexes (`LLP 5000.007 D4`).
+                                // Tier 2: create real SQLite indexes (`LLP 5000.007 D4`).
+                                for idx in &manifest.server_indexes {
+                                    tier3.ensure_server_index(idx)?;
+                                }
                                 let created_indexes = manifest.server_indexes.len();
                                 // Tier 3: conditional monotonic backfill on maintained fields if any.
                                 let mut backfilled = 0usize;
@@ -796,22 +891,16 @@ impl UnifiedServerHandle {
                             let _ = reply.send(res);
                         }
                         WriterCmd::SweepExpiredMemberships { now_ms, reply } => {
-                            let snap = tier3.stamps_snapshot();
-                            let mut expired = Vec::new();
-                            for (p, members) in &snap.members_by_partition {
-                                for (acct, m) in members {
-                                    if m.expires_at.is_some_and(|exp| now_ms >= exp) {
-                                        expired.push((p.clone(), acct.clone()));
-                                    }
+                            let count = match tier3.sweep_expired_memberships_sql(now_ms, 64) {
+                                Ok(touched) if !touched.is_empty() => {
+                                    let snap = tier3.stamps_snapshot();
+                                    w_snapshots.write().unwrap().publish(Arc::clone(&snap));
+                                    w_hints.notify_commit(&snap, &touched, now_ms);
+                                    w_ship.notify_one();
+                                    touched.len()
                                 }
-                            }
-                            let count = expired.len();
-                            if count > 0 {
-                                // Notify waiters for affected accounts so clients detach promptly.
-                                let touched: Vec<PartitionId> =
-                                    expired.into_iter().map(|(p, _)| p).collect();
-                                w_hints.notify_commit(&snap, &touched, now_ms);
-                            }
+                                _ => 0,
+                            };
                             let _ = reply.send(count);
                         }
                         WriterCmd::LegacyHttp {
@@ -840,8 +929,24 @@ impl UnifiedServerHandle {
             })
             .map_err(|e| e.to_string())?;
 
-        // 2. Multi-threaded `tokio` runtime for raw-TcpStream HTTP/1.1, WAL readers, hint broker,
-        //    off-writer archive shipper, expiry sweeper, and supervised worker!
+        // Optional `rustls` TLS server config when PEM cert + key are supplied.
+        let tls_server_cfg: Option<Arc<RustlsServerConfig>> =
+            match (&cfg.tls_cert_pem, &cfg.tls_key_pem) {
+                (Some(cert_pem), Some(key_pem)) => Some(build_rustls_server_config(cert_pem, key_pem)?),
+                (None, None) => None,
+                _ => {
+                    return Err(
+                        "both tls_cert_pem and tls_key_pem must be supplied together".into(),
+                    );
+                }
+            };
+        let io_timeout = Duration::from_millis(cfg.io_timeout_ms.max(100));
+        let max_connections = cfg.max_connections.max(1);
+        let max_hints_per_account = cfg.max_hints_per_account;
+        let active_connections = Arc::new(AtomicUsize::new(0));
+
+        // 2. Multi-threaded `tokio` runtime for raw-TcpStream HTTP/1.1 (+ optional rustls TLS),
+        //    WAL readers, hint broker, off-writer archive shipper, expiry sweeper, and worker!
         let (addr_tx, addr_rx) = std::sync::mpsc::channel::<Result<SocketAddr, String>>();
         let bind_addr = cfg.bind_addr.clone();
         let t_writer = writer_tx.clone();
@@ -858,6 +963,8 @@ impl UnifiedServerHandle {
         let t_dispatcher = cfg.effect_dispatcher.clone();
         let t_sweep_ms = cfg.expiry_sweep_interval_ms.max(50);
         let t_ship_ms = cfg.archive_ship_interval_ms.max(10);
+        let t_tls_cfg = tls_server_cfg;
+        let t_active_conns = Arc::clone(&active_connections);
 
         let runtime_thread = thread::Builder::new()
             .name("sb6-tokio-runtime".into())
@@ -874,12 +981,32 @@ impl UnifiedServerHandle {
                     }
                 };
                 rt.block_on(async move {
-                    let listener = match TcpListener::bind(&bind_addr).await {
-                        Ok(l) => l,
-                        Err(e) => {
-                            let _ = addr_tx.send(Err(e.to_string()));
-                            return;
+                    let listener = match bind_addr.parse::<SocketAddr>() {
+                        Ok(sa) => {
+                            let sock_res = if sa.is_ipv4() {
+                                tokio::net::TcpSocket::new_v4()
+                            } else {
+                                tokio::net::TcpSocket::new_v6()
+                            };
+                            match sock_res.and_then(|s| {
+                                let _ = s.set_reuseaddr(true);
+                                s.bind(sa)?;
+                                s.listen(1024)
+                            }) {
+                                Ok(l) => l,
+                                Err(e) => {
+                                    let _ = addr_tx.send(Err(e.to_string()));
+                                    return;
+                                }
+                            }
                         }
+                        Err(_) => match TcpListener::bind(&bind_addr).await {
+                            Ok(l) => l,
+                            Err(e) => {
+                                let _ = addr_tx.send(Err(e.to_string()));
+                                return;
+                            }
+                        },
                     };
                     let local_addr = match listener.local_addr() {
                         Ok(a) => a,
@@ -995,15 +1122,45 @@ impl UnifiedServerHandle {
                         durability_flag,
                         durable_atomic: t_durable,
                         service_token: t_service_token,
+                        io_timeout,
+                        max_hints_per_account,
                     });
 
                     while !t_shutdown.load(Ordering::Relaxed) {
                         tokio::select! {
                             accept_res = listener.accept() => {
                                 if let Ok((stream, _peer)) = accept_res {
+                                    let prev = t_active_conns.fetch_add(1, Ordering::AcqRel);
+                                    let active_c = Arc::clone(&t_active_conns);
+                                    let tls_c = t_tls_cfg.clone();
                                     let c = Arc::clone(&ctx);
+                                    if prev >= max_connections {
+                                        tokio::spawn(async move {
+                                            let _permit = ConnPermit(active_c);
+                                            let mut conn = match ConnStream::accept(stream, tls_c, c.io_timeout).await {
+                                                Ok(s) => s,
+                                                Err(_) => return,
+                                            };
+                                            let _ = tokio::time::timeout(
+                                                c.io_timeout,
+                                                write_http_response(
+                                                    &mut conn,
+                                                    503,
+                                                    "application/json",
+                                                    &[],
+                                                    br#"{"error":"server_overloaded"}"#,
+                                                    false,
+                                                ),
+                                            )
+                                            .await;
+                                        });
+                                        continue;
+                                    }
                                     tokio::spawn(async move {
-                                        let _ = handle_raw_connection(stream, c).await;
+                                        let _permit = ConnPermit(active_c);
+                                        if let Ok(conn) = ConnStream::accept(stream, tls_c, c.io_timeout).await {
+                                            let _ = handle_raw_connection(conn, c).await;
+                                        }
                                     });
                                 }
                             }
@@ -1020,6 +1177,7 @@ impl UnifiedServerHandle {
 
         Ok(Self {
             addr,
+            db_path,
             writer_tx,
             snapshots,
             hint_broker,
@@ -1033,6 +1191,20 @@ impl UnifiedServerHandle {
             runtime_thread: Some(runtime_thread),
             writer_thread: Some(writer_thread),
         })
+    }
+
+    /// Path to the single unified SQLite database (`snapback6.sqlite`).
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    /// Trigger an immediate bounded server-side expiry sweep at `now_ms` (for tests/ops).
+    pub fn sweep_expired_memberships_now(&self, now_ms: i64) -> Result<usize, String> {
+        let (tx, rx) = oneshot::channel();
+        self.writer_tx
+            .send(WriterCmd::SweepExpiredMemberships { now_ms, reply: tx })
+            .map_err(|e| e.to_string())?;
+        rx.blocking_recv().map_err(|e| e.to_string())
     }
 
     pub fn hint_broker(&self) -> &Arc<HintBroker> {
@@ -1137,6 +1309,171 @@ impl Drop for UnifiedServerHandle {
     }
 }
 
+struct ConnPermit(Arc<AtomicUsize>);
+
+impl Drop for ConnPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn build_rustls_server_config(
+    cert_pem: &[u8],
+    key_pem: &[u8],
+) -> Result<Arc<RustlsServerConfig>, String> {
+    let mut cert_reader = BufReader::new(cert_pem);
+    let cert_chain = rustls_pemfile::certs(&mut cert_reader)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("parse TLS cert PEM: {e}"))?;
+    if cert_chain.is_empty() {
+        return Err("TLS cert PEM contains no certificates".into());
+    }
+    let mut key_reader = BufReader::new(key_pem);
+    let key = rustls_pemfile::private_key(&mut key_reader)
+        .map_err(|e| format!("parse TLS key PEM: {e}"))?
+        .ok_or_else(|| "TLS key PEM contains no private key".to_string())?;
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let cfg = RustlsServerConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("rustls versions: {e}"))?
+        .with_no_client_auth()
+        .with_single_cert(cert_chain, key)
+        .map_err(|e| format!("rustls ServerConfig: {e}"))?;
+    Ok(Arc::new(cfg))
+}
+
+/// Async `#![forbid(unsafe_code)]` `rustls::ServerConnection` adapter over `tokio::net::TcpStream`
+/// with zero extra dependencies.
+struct AsyncTlsStream {
+    tcp: TcpStream,
+    conn: ServerConnection,
+}
+
+impl AsyncTlsStream {
+    async fn accept(
+        tcp: TcpStream,
+        cfg: Arc<RustlsServerConfig>,
+    ) -> Result<Self, String> {
+        let conn = ServerConnection::new(cfg).map_err(|e| format!("TLS accept init: {e}"))?;
+        let mut s = Self { tcp, conn };
+        let mut tmp = [0u8; 4096];
+        while s.conn.is_handshaking() {
+            s.flush_tls_out().await?;
+            if !s.conn.is_handshaking() {
+                break;
+            }
+            if s.conn.wants_read() {
+                let n = s.tcp.read(&mut tmp).await.map_err(|e| e.to_string())?;
+                if n == 0 {
+                    return Err("EOF during TLS handshake".into());
+                }
+                let mut slice = &tmp[..n];
+                while !slice.is_empty() {
+                    s.conn.read_tls(&mut slice).map_err(|e| e.to_string())?;
+                    s.conn.process_new_packets().map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        s.flush_tls_out().await?;
+        Ok(s)
+    }
+
+    async fn flush_tls_out(&mut self) -> Result<(), String> {
+        let mut out = Vec::new();
+        while self.conn.wants_write() {
+            self.conn.write_tls(&mut out).map_err(|e| e.to_string())?;
+        }
+        if !out.is_empty() {
+            self.tcp.write_all(&out).await.map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    async fn read(&mut self, dst: &mut [u8]) -> Result<usize, String> {
+        let mut tmp = [0u8; 4096];
+        loop {
+            match self.conn.reader().read(dst) {
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    self.flush_tls_out().await?;
+                    let n = self.tcp.read(&mut tmp).await.map_err(|er| er.to_string())?;
+                    if n == 0 {
+                        return Ok(0);
+                    }
+                    let mut slice = &tmp[..n];
+                    while !slice.is_empty() {
+                        self.conn.read_tls(&mut slice).map_err(|er| er.to_string())?;
+                        let io_state =
+                            self.conn.process_new_packets().map_err(|er| er.to_string())?;
+                        if io_state.peer_has_closed() && io_state.plaintext_bytes_to_read() == 0 {
+                            return Ok(0);
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(0),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    }
+
+    async fn write_all(&mut self, data: &[u8]) -> Result<(), String> {
+        self.conn.writer().write_all(data).map_err(|e| e.to_string())?;
+        self.flush_tls_out().await
+    }
+
+    async fn flush(&mut self) -> Result<(), String> {
+        self.conn.writer().flush().map_err(|e| e.to_string())?;
+        self.flush_tls_out().await?;
+        self.tcp.flush().await.map_err(|e| e.to_string())
+    }
+}
+
+enum ConnStream {
+    Plain(TcpStream),
+    Tls(Box<AsyncTlsStream>),
+}
+
+impl ConnStream {
+    async fn accept(
+        tcp: TcpStream,
+        tls_cfg: Option<Arc<RustlsServerConfig>>,
+        io_timeout: Duration,
+    ) -> Result<Self, String> {
+        let _ = tcp.set_nodelay(true);
+        match tls_cfg {
+            Some(cfg) => {
+                let tls = tokio::time::timeout(io_timeout, AsyncTlsStream::accept(tcp, cfg))
+                    .await
+                    .map_err(|_| "TLS handshake timed out".to_string())??;
+                Ok(Self::Tls(Box::new(tls)))
+            }
+            None => Ok(Self::Plain(tcp)),
+        }
+    }
+
+    async fn read(&mut self, dst: &mut [u8]) -> Result<usize, String> {
+        match self {
+            Self::Plain(s) => s.read(dst).await.map_err(|e| e.to_string()),
+            Self::Tls(t) => t.read(dst).await,
+        }
+    }
+
+    async fn write_all(&mut self, data: &[u8]) -> Result<(), String> {
+        match self {
+            Self::Plain(s) => s.write_all(data).await.map_err(|e| e.to_string()),
+            Self::Tls(t) => t.write_all(data).await,
+        }
+    }
+
+    async fn flush(&mut self) -> Result<(), String> {
+        match self {
+            Self::Plain(s) => s.flush().await.map_err(|e| e.to_string()),
+            Self::Tls(t) => t.flush().await,
+        }
+    }
+}
+
 struct HttpConnContext {
     writer_tx: mpsc::UnboundedSender<WriterCmd>,
     snapshots: Arc<RwLock<SnapshotRing>>,
@@ -1147,65 +1484,157 @@ struct HttpConnContext {
     durability_flag: DurabilityModeFlag,
     durable_atomic: Arc<AtomicU64>,
     service_token: String,
+    io_timeout: Duration,
+    max_hints_per_account: usize,
 }
 
-/// Raw `TcpStream` HTTP/1.1 connection handler designed so parked `/v1/hint` waiters
-/// drop all parsing buffers before parking (`LLP 5000.007 D3.2`: `<= 4 KiB` per waiter!).
-async fn handle_raw_connection(mut stream: TcpStream, ctx: Arc<HttpConnContext>) -> Result<(), String> {
-    let (method, target, headers, body) = read_http_request(&mut stream).await?;
-    let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
-
-    // FAST PATH: `GET /v1/hint` — parse auth + query, drop ALL request buffers BEFORE parking!
-    if method == "GET" && path == "/v1/hint" {
-        let Some(account_id) = authenticate_bearer(&headers, &ctx.token_cache) else {
-            return write_http_response(
-                &mut stream,
-                401,
-                "application/json",
-                &[],
-                br#"{"error":"unauthorized"}"#,
-            )
-            .await;
+/// Raw `TcpStream` / `rustls` TLS HTTP/1.1 connection handler supporting HTTP/1.1 keep-alive,
+/// slowloris phase deadlines, per-account `/v1/hint` caps, and compact `<= 4 KiB` hint parking!
+async fn handle_raw_connection(mut stream: ConnStream, ctx: Arc<HttpConnContext>) -> Result<(), String> {
+    let mut carry = Vec::new();
+    for req_idx in 0..128usize {
+        let req_opt = match tokio::time::timeout(
+            ctx.io_timeout,
+            read_http_request(&mut stream, &mut carry),
+        )
+        .await
+        {
+            Ok(Ok(Some(r))) => r,
+            Ok(Ok(None)) => return Ok(()), // Clean EOF between keep-alive requests
+            Ok(Err(e)) => {
+                if req_idx == 0 {
+                    return Err(e);
+                }
+                return Ok(());
+            }
+            Err(_) => return Ok(()), // Slowloris or idle keep-alive deadline reached
         };
-        let params = parse_query(query);
-        let after_pos: u64 = params
-            .get("after")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
-        let timeout_ms: u64 = params
-            .get("timeout_ms")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(25_000)
-            .min(60_000);
-        // Drop ALL request headers/body/query memory BEFORE parking on the oneshot!
-        drop(method);
-        drop(target);
-        drop(headers);
-        drop(body);
-        drop(params);
+        let (method, target, headers, body) = req_opt;
+        let client_wants_keep_alive = !headers
+            .get("connection")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("close"));
+        let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
 
-        let rx = match ctx.hint_broker.register_or_immediate(&account_id, after_pos) {
-            Ok(ev) => {
-                let payload = serde_json::to_vec(&ev).unwrap();
-                return write_http_response(&mut stream, 200, "application/json", &[], &payload)
+        // FAST PATH: `GET /v1/hint` — parse auth + query, drop ALL request buffers BEFORE parking!
+        if method == "GET" && path == "/v1/hint" {
+            let Some(account_id) = authenticate_bearer(&headers, &ctx.token_cache) else {
+                let _ = tokio::time::timeout(
+                    ctx.io_timeout,
+                    write_http_response(
+                        &mut stream,
+                        401,
+                        "application/json",
+                        &[],
+                        br#"{"error":"unauthorized"}"#,
+                        false,
+                    ),
+                )
+                .await;
+                return Ok(());
+            };
+            let params = parse_query(query);
+            let after_pos: u64 = params
+                .get("after")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let timeout_ms: u64 = params
+                .get("timeout_ms")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(25_000)
+                .min(60_000);
+            // Drop ALL request headers/body/query/carry memory BEFORE parking on the oneshot!
+            drop(method);
+            drop(target);
+            drop(headers);
+            drop(body);
+            drop(params);
+            drop(carry);
+
+            let rx = match ctx.hint_broker.register_or_immediate_bounded(
+                &account_id,
+                after_pos,
+                ctx.max_hints_per_account,
+            ) {
+                HintRegisterOutcome::Immediate(ev) => {
+                    let payload = serde_json::to_vec(&ev).unwrap();
+                    let _ = tokio::time::timeout(
+                        ctx.io_timeout,
+                        write_http_response(&mut stream, 200, "application/json", &[], &payload, false),
+                    )
                     .await;
-            }
-            Err(rx) => rx,
-        };
+                    return Ok(());
+                }
+                HintRegisterOutcome::TooManyWaiters => {
+                    let _ = tokio::time::timeout(
+                        ctx.io_timeout,
+                        write_http_response(
+                            &mut stream,
+                            429,
+                            "application/json",
+                            &[],
+                            br#"{"error":"too_many_hint_waiters"}"#,
+                            false,
+                        ),
+                    )
+                    .await;
+                    return Ok(());
+                }
+                HintRegisterOutcome::Parked(rx) => rx,
+            };
 
-        let result = tokio::select! {
-            ev = rx => ev.ok(),
-            _ = tokio::time::sleep(Duration::from_millis(timeout_ms)) => None,
-        };
-        ctx.hint_broker.release_waiter(&account_id);
-        return match result {
-            Some(ev) => {
-                let payload = serde_json::to_vec(&ev).unwrap();
-                write_http_response(&mut stream, 200, "application/json", &[], &payload).await
+            let result = tokio::select! {
+                ev = rx => ev.ok(),
+                _ = tokio::time::sleep(Duration::from_millis(timeout_ms)) => None,
+            };
+            ctx.hint_broker.release_waiter(&account_id);
+            match result {
+                Some(ev) => {
+                    let payload = serde_json::to_vec(&ev).unwrap();
+                    let _ = tokio::time::timeout(
+                        ctx.io_timeout,
+                        write_http_response(&mut stream, 200, "application/json", &[], &payload, false),
+                    )
+                    .await;
+                }
+                None => {
+                    let _ = tokio::time::timeout(
+                        ctx.io_timeout,
+                        write_http_response(&mut stream, 204, "text/plain", &[], b"", false),
+                    )
+                    .await;
+                }
             }
-            None => write_http_response(&mut stream, 204, "text/plain", &[], b"").await,
-        };
+            return Ok(());
+        }
+
+        let (status, ct, extra_owned, resp_body) =
+            dispatch_http_request(&ctx, method, target, headers, body).await?;
+        let extra_refs: Vec<(&str, &str)> = extra_owned
+            .iter()
+            .map(|(k, v)| (*k, v.as_str()))
+            .collect();
+        let keep_alive = client_wants_keep_alive && req_idx + 1 < 128;
+        tokio::time::timeout(
+            ctx.io_timeout,
+            write_http_response(&mut stream, status, ct, &extra_refs, &resp_body, keep_alive),
+        )
+        .await
+        .map_err(|_| "HTTP response write timed out".to_string())??;
+        if !keep_alive {
+            return Ok(());
+        }
     }
+    Ok(())
+}
+
+async fn dispatch_http_request(
+    ctx: &Arc<HttpConnContext>,
+    method: String,
+    target: String,
+    headers: BTreeMap<String, String>,
+    body: Vec<u8>,
+) -> Result<(u16, &'static str, Vec<(&'static str, String)>, Vec<u8>), String> {
+    let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
 
     if method == "GET" && path == "/healthz" {
         let snap = Arc::clone(&ctx.snapshots.read().unwrap().latest);
@@ -1217,30 +1646,26 @@ async fn handle_raw_connection(mut stream: TcpStream, ctx: Arc<HttpConnContext>)
             "parkedHints": ctx.hint_broker.parked_waiters(),
         }))
         .unwrap();
-        return write_http_response(&mut stream, 200, "application/json", &[], &body).await;
+        return Ok((200, "application/json", Vec::new(), body));
     }
 
     // `POST /v1/sync`: canonical `#![no_std]` binary Tier-3 sync!
     if method == "POST" && path == "/v1/sync" {
         let Some(account_id) = authenticate_bearer(&headers, &ctx.token_cache) else {
-            return write_http_response(
-                &mut stream,
+            return Ok((
                 401,
                 "application/json",
-                &[],
-                br#"{"error":"unauthorized"}"#,
-            )
-            .await;
+                Vec::new(),
+                br#"{"error":"unauthorized"}"#.to_vec(),
+            ));
         };
         let Ok(req) = decode_tier3_request(&body) else {
-            return write_http_response(
-                &mut stream,
+            return Ok((
                 400,
                 "application/json",
-                &[],
-                br#"{"error":"malformed_tier3_request"}"#,
-            )
-            .await;
+                Vec::new(),
+                br#"{"error":"malformed_tier3_request"}"#.to_vec(),
+            ));
         };
         let now_ms = now_epoch_ms();
 
@@ -1274,14 +1699,7 @@ async fn handle_raw_connection(mut stream: TcpStream, ctx: Arc<HttpConnContext>)
                 )
             {
                 let out = encode_tier3_reply(&reply);
-                return write_http_response(
-                    &mut stream,
-                    200,
-                    "application/octet-stream",
-                    &[],
-                    &out,
-                )
-                .await;
+                return Ok((200, "application/octet-stream", Vec::new(), out));
             }
         }
 
@@ -1300,130 +1718,104 @@ async fn handle_raw_connection(mut stream: TcpStream, ctx: Arc<HttpConnContext>)
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
         let out = encode_tier3_reply(&reply);
-        return write_http_response(&mut stream, 200, "application/octet-stream", &[], &out).await;
+        return Ok((200, "application/octet-stream", Vec::new(), out));
     }
 
     // `POST /v1/presence` & `GET /v1/presence` (`LLP 5000.007 D3.3`): stateless TTL presence!
     if path == "/v1/presence" {
         let Some(account_id) = authenticate_bearer(&headers, &ctx.token_cache) else {
-            return write_http_response(
-                &mut stream,
+            return Ok((
                 401,
                 "application/json",
-                &[],
-                br#"{"error":"unauthorized"}"#,
-            )
-            .await;
+                Vec::new(),
+                br#"{"error":"unauthorized"}"#.to_vec(),
+            ));
         };
         let now_ms = now_epoch_ms();
         let snap = Arc::clone(&ctx.snapshots.read().unwrap().latest);
         if method == "POST" {
             let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) else {
-                return write_http_response(
-                    &mut stream,
-                    400,
-                    "application/json",
-                    &[],
-                    br#"{"error":"bad_json"}"#,
-                )
-                .await;
+                return Ok((400, "application/json", Vec::new(), br#"{"error":"bad_json"}"#.to_vec()));
             };
             let Some(pk) = v["partition"].as_str() else {
-                return write_http_response(
-                    &mut stream,
+                return Ok((
                     400,
                     "application/json",
-                    &[],
-                    br#"{"error":"missing_partition"}"#,
-                )
-                .await;
+                    Vec::new(),
+                    br#"{"error":"missing_partition"}"#.to_vec(),
+                ));
             };
             let Ok(pid) = PartitionId::parse_canonical(pk) else {
-                return write_http_response(
-                    &mut stream,
+                return Ok((
                     400,
                     "application/json",
-                    &[],
-                    br#"{"error":"bad_partition"}"#,
-                )
-                .await;
+                    Vec::new(),
+                    br#"{"error":"bad_partition"}"#.to_vec(),
+                ));
             };
             if !snap.can_read(&account_id, &pid, now_ms) {
-                return write_http_response(
-                    &mut stream,
+                return Ok((
                     403,
                     "application/json",
-                    &[],
-                    br#"{"error":"forbidden"}"#,
-                )
-                .await;
+                    Vec::new(),
+                    br#"{"error":"forbidden"}"#.to_vec(),
+                ));
             }
             let ttl_ms = v["ttlMs"].as_u64().unwrap_or(15_000);
             ctx.presence
                 .set(pid.clone(), account_id, v["payload"].clone(), now_ms, ttl_ms);
             ctx.hint_broker.notify_presence(&snap, &pid, now_ms);
-            return write_http_response(&mut stream, 200, "application/json", &[], br#"{"ok":true}"#)
-                .await;
+            return Ok((200, "application/json", Vec::new(), br#"{"ok":true}"#.to_vec()));
         }
         if method == "GET" {
             let params = parse_query(query);
             let Some(pk) = params.get("partition") else {
-                return write_http_response(
-                    &mut stream,
+                return Ok((
                     400,
                     "application/json",
-                    &[],
-                    br#"{"error":"missing_partition"}"#,
-                )
-                .await;
+                    Vec::new(),
+                    br#"{"error":"missing_partition"}"#.to_vec(),
+                ));
             };
             let Ok(pid) = PartitionId::parse_canonical(pk) else {
-                return write_http_response(
-                    &mut stream,
+                return Ok((
                     400,
                     "application/json",
-                    &[],
-                    br#"{"error":"bad_partition"}"#,
-                )
-                .await;
+                    Vec::new(),
+                    br#"{"error":"bad_partition"}"#.to_vec(),
+                ));
             };
             if !snap.can_read(&account_id, &pid, now_ms) {
-                return write_http_response(
-                    &mut stream,
+                return Ok((
                     403,
                     "application/json",
-                    &[],
-                    br#"{"error":"forbidden"}"#,
-                )
-                .await;
+                    Vec::new(),
+                    br#"{"error":"forbidden"}"#.to_vec(),
+                ));
             }
             let entries = ctx.presence.get(&pid, now_ms);
             let out = serde_json::to_vec(&serde_json::json!({ "entries": entries })).unwrap();
-            return write_http_response(&mut stream, 200, "application/json", &[], &out).await;
+            return Ok((200, "application/json", Vec::new(), out));
         }
     }
 
     // `POST /service/release`: four-tier release activation (`LLP 5000.007 D4`).
     if method == "POST" && path == "/service/release" {
         if !is_service_authorized(&headers, &ctx.service_token) {
-            return write_http_response(
-                &mut stream,
+            return Ok((
                 401,
                 "application/json",
-                &[],
-                br#"{"error":"unauthorized"}"#,
-            )
-            .await;
+                Vec::new(),
+                br#"{"error":"unauthorized"}"#.to_vec(),
+            ));
         }
         let Ok(manifest) = serde_json::from_slice::<ReleaseManifest>(&body) else {
-            return write_http_response(
-                &mut stream,
+            return Ok((
                 400,
                 "application/json",
-                &[],
-                br#"{"error":"bad_release_manifest"}"#,
-            )
-            .await;
+                Vec::new(),
+                br#"{"error":"bad_release_manifest"}"#.to_vec(),
+            ));
         };
         let (tx, rx) = oneshot::channel();
         ctx.writer_tx
@@ -1434,19 +1826,21 @@ async fn handle_raw_connection(mut stream: TcpStream, ctx: Arc<HttpConnContext>)
             })
             .map_err(|e| e.to_string())?;
         return match rx.await.map_err(|e| e.to_string())? {
-            Ok(v) => {
-                let out = serde_json::to_vec(&v).unwrap();
-                write_http_response(&mut stream, 200, "application/json", &[], &out).await
-            }
-            Err(e) => {
-                let out = serde_json::to_vec(&serde_json::json!({ "error": e })).unwrap();
-                write_http_response(&mut stream, 400, "application/json", &[], &out).await
-            }
+            Ok(v) => Ok((200, "application/json", Vec::new(), serde_json::to_vec(&v).unwrap())),
+            Err(e) => Ok((
+                400,
+                "application/json",
+                Vec::new(),
+                serde_json::to_vec(&serde_json::json!({ "error": e })).unwrap(),
+            )),
         };
     }
 
     // `GET /fn/<name>`: enforce `SyncArchive` `D >= snapshot_pos` barrier (`LLP 5000.007 D3.1`)!
-    if method == "GET" && path.starts_with("/fn/") && ctx.durability_flag == DurabilityModeFlag::SyncArchive {
+    if method == "GET"
+        && path.starts_with("/fn/")
+        && ctx.durability_flag == DurabilityModeFlag::SyncArchive
+    {
         let target_pos = ctx.snapshots.read().unwrap().latest.position;
         let start = std::time::Instant::now();
         while ctx.durable_atomic.load(Ordering::Acquire) < target_pos
@@ -1469,17 +1863,11 @@ async fn handle_raw_connection(mut stream: TcpStream, ctx: Arc<HttpConnContext>)
         })
         .map_err(|e| e.to_string())?;
     let (status, extra_hdrs, resp_body) = rx.await.map_err(|e| e.to_string())?;
-    let ct = extra_hdrs
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-        .map(|(_, v)| v.as_str())
-        .unwrap_or("application/json");
-    let filtered: Vec<(&str, &str)> = extra_hdrs
-        .iter()
+    let filtered: Vec<(&'static str, String)> = extra_hdrs
+        .into_iter()
         .filter(|(k, _)| !k.eq_ignore_ascii_case("content-type"))
-        .map(|(k, v)| (*k, v.as_str()))
         .collect();
-    write_http_response(&mut stream, status, ct, &filtered, &resp_body).await
+    Ok((status, "application/json", filtered, resp_body))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1730,23 +2118,29 @@ fn is_service_authorized(headers: &BTreeMap<String, String>, service_token: &str
         .is_some_and(|t| t == service_token)
 }
 
+type ParsedHttpReq = (String, String, BTreeMap<String, String>, Vec<u8>);
+
 async fn read_http_request(
-    stream: &mut TcpStream,
-) -> Result<(String, String, BTreeMap<String, String>, Vec<u8>), String> {
-    let mut buf = Vec::with_capacity(512);
+    stream: &mut ConnStream,
+    carry: &mut Vec<u8>,
+) -> Result<Option<ParsedHttpReq>, String> {
+    let mut buf = std::mem::take(carry);
     let mut tmp = [0u8; 1024];
     let header_end = loop {
-        let n = stream.read(&mut tmp).await.map_err(|e| e.to_string())?;
-        if n == 0 {
-            return Err("EOF before HTTP headers".into());
-        }
-        buf.extend_from_slice(&tmp[..n]);
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break pos;
         }
         if buf.len() > 64 * 1024 {
             return Err("HTTP headers too large".into());
         }
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Err("EOF before HTTP headers".into());
+        }
+        buf.extend_from_slice(&tmp[..n]);
     };
     let head_str = std::str::from_utf8(&buf[..header_end]).map_err(|_| "non-UTF8 headers")?;
     let mut lines = head_str.split("\r\n");
@@ -1771,25 +2165,25 @@ async fn read_http_request(
     let mut body = buf[header_end + 4..].to_vec();
     while body.len() < content_len {
         let need = (content_len - body.len()).min(tmp.len());
-        let n = stream
-            .read(&mut tmp[..need])
-            .await
-            .map_err(|e| e.to_string())?;
+        let n = stream.read(&mut tmp[..need]).await?;
         if n == 0 {
-            break;
+            return Err("EOF before HTTP body complete".into());
         }
         body.extend_from_slice(&tmp[..n]);
     }
-    body.truncate(content_len);
-    Ok((method, target, headers, body))
+    if body.len() > content_len {
+        *carry = body.split_off(content_len);
+    }
+    Ok(Some((method, target, headers, body)))
 }
 
 async fn write_http_response(
-    stream: &mut TcpStream,
+    stream: &mut ConnStream,
     status: u16,
     content_type: &str,
     extra_headers: &[(&str, &str)],
     body: &[u8],
+    keep_alive: bool,
 ) -> Result<(), String> {
     let reason = match status {
         200 => "OK",
@@ -1800,10 +2194,13 @@ async fn write_http_response(
         403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
+        429 => "Too Many Requests",
+        503 => "Service Unavailable",
         _ => "Error",
     };
+    let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
     let mut head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n",
         body.len()
     );
     for (k, v) in extra_headers {
@@ -1813,14 +2210,11 @@ async fn write_http_response(
         head.push_str("\r\n");
     }
     head.push_str("\r\n");
-    stream
-        .write_all(head.as_bytes())
-        .await
-        .map_err(|e| e.to_string())?;
+    stream.write_all(head.as_bytes()).await?;
     if !body.is_empty() {
-        stream.write_all(body).await.map_err(|e| e.to_string())?;
+        stream.write_all(body).await?;
     }
-    stream.flush().await.map_err(|e| e.to_string())
+    stream.flush().await
 }
 
 fn parse_query(q: &str) -> BTreeMap<String, String> {

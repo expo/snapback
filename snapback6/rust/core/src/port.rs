@@ -42,8 +42,13 @@ pub trait Snapshot {
     fn list_driver_records(&self, prefix: &str) -> Result<BTreeMap<String, Vec<u8>>, PortError>;
 }
 
+pub type RowWriteEntry = (String, String, Option<Vec<u8>>);
+pub type DriverRecordWrite = (String, Option<Vec<u8>>);
+pub type PublishedUnitRows = (String, Vec<(String, String, Vec<u8>)>);
+
 /// Storage port owned by the host (`snapback6-exact` or `snapback6-standalone`).
-/// Supports staged versions published by one atomic flip (LLP 5000 §12 item 1).
+/// Supports staged versions published by one atomic flip (`LLP 5000 §12 item 1`) and
+/// the `LLP 5000.006 §3.2` 3-phase multi-partition detach/publish pipeline.
 pub trait Port {
     type Snap<'a>: Snapshot
     where
@@ -59,6 +64,71 @@ pub trait Port {
     /// Publish the staged version and driver metadata in one atomic flip batch.
     fn publish_staged(&mut self, driver_records: Vec<(String, Option<Vec<u8>>)>)
     -> Result<(), PortError>;
+
+    /// `LLP 5000.006 §3.2` Step 0 (Pre-Phase-A, `SourceState::Keep`, `<= 4 MiB`):
+    /// demote/restore any surviving-partition local prediction overlays that reference
+    /// partitions about to be detached in Phase A.
+    fn pre_phase_a_cleanup(
+        &mut self,
+        row_writes: Vec<(String, String, Option<Vec<u8>>)>,
+        driver_records: Vec<(String, Option<Vec<u8>>)>,
+    ) -> Result<(), PortError> {
+        if row_writes.is_empty() && driver_records.is_empty() {
+            return Ok(());
+        }
+        self.commit(Batch {
+            row_writes,
+            replace_all_rows: false,
+            driver_records,
+        })
+    }
+
+    /// `LLP 5000.006 §3.2` Step 1 (Phase-A detach-first, `SourceState::Keep`, `<= 4,096 B`):
+    /// atomically hide every row under `partition_canonical_key` (`Mark(Hole)` in Exact3),
+    /// remove its `AccountRoots` entry `(group, root_id)` if any, and persist the detach
+    /// metadata without advancing source position `C`.
+    fn detach_partition_phase_a(
+        &mut self,
+        _partition_canonical_key: &str,
+        root_removal: Option<(String, String)>,
+        driver_records: Vec<(String, Option<Vec<u8>>)>,
+    ) -> Result<(), PortError> {
+        let mut row_writes = Vec::new();
+        if let Some((coll, key)) = root_removal {
+            row_writes.push((coll, key, None));
+        }
+        self.commit(Batch {
+            row_writes,
+            replace_all_rows: false,
+            driver_records,
+        })
+    }
+
+    /// `LLP 5000.006 §3.2` Step 2 (Phase-B advance, `SourceState::Advance`, `<= 4 MiB`):
+    /// atomically publish full staged unit spans (`begin_page` + `Replace(Page)` in Exact3),
+    /// apply surviving row deltas, persist driver metadata, and advance `C` from
+    /// `expected_cut` to `next_cut`.
+    fn commit_phase_b(
+        &mut self,
+        _expected_cut: u64,
+        _next_cut: u64,
+        published_unit_rows: Vec<PublishedUnitRows>,
+        delta_writes: Vec<RowWriteEntry>,
+        driver_records: Vec<DriverRecordWrite>,
+    ) -> Result<(), PortError> {
+        let mut row_writes = Vec::new();
+        for (_unit_key, rows) in published_unit_rows {
+            for (c, k, v) in rows {
+                row_writes.push((c, k, Some(v)));
+            }
+        }
+        row_writes.extend(delta_writes);
+        self.commit(Batch {
+            row_writes,
+            replace_all_rows: false,
+            driver_records,
+        })
+    }
 }
 
 /// Deterministic in-memory `Port` for tests and simulation.
@@ -175,6 +245,87 @@ impl Port for MemoryPort {
     ) -> Result<(), PortError> {
         let staged = self.staged.take().unwrap_or_default();
         self.rows = staged;
+        for (k, v) in driver_records {
+            match v {
+                Some(bytes) => {
+                    self.records.insert(k, bytes);
+                }
+                None => {
+                    self.records.remove(&k);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn detach_partition_phase_a(
+        &mut self,
+        partition_canonical_key: &str,
+        root_removal: Option<(String, String)>,
+        driver_records: Vec<(String, Option<Vec<u8>>)>,
+    ) -> Result<(), PortError> {
+        let next_n = self.commits + 1;
+        if self.fail_commit_on == Some(next_n) {
+            self.fail_commit_on = None;
+            return Err(PortError::FaultInjected(
+                "simulated power cut before Phase-A detach",
+            ));
+        }
+        self.commits = next_n;
+        let eager_pfx = format!("eager:{partition_canonical_key}::");
+        let seg_pfx = format!("seg:{partition_canonical_key}:");
+        self.rows
+            .retain(|(c, _), _| !c.starts_with(&eager_pfx) && !c.starts_with(&seg_pfx));
+        if let Some((coll, key)) = root_removal {
+            self.rows.remove(&(coll, key));
+        }
+        for (k, v) in driver_records {
+            match v {
+                Some(bytes) => {
+                    self.records.insert(k, bytes);
+                }
+                None => {
+                    self.records.remove(&k);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn commit_phase_b(
+        &mut self,
+        _expected_cut: u64,
+        _next_cut: u64,
+        published_unit_rows: Vec<PublishedUnitRows>,
+        delta_writes: Vec<RowWriteEntry>,
+        driver_records: Vec<DriverRecordWrite>,
+    ) -> Result<(), PortError> {
+        let next_n = self.commits + 1;
+        if self.fail_commit_on == Some(next_n) {
+            self.fail_commit_on = None;
+            return Err(PortError::FaultInjected(
+                "simulated power cut before Phase-B advance",
+            ));
+        }
+        self.commits = next_n;
+        // Replace every published unit's entire prefix atomically (matching Exact3 Replace(Page)!).
+        for (unit_key, rows) in published_unit_rows {
+            let pfx = format!("{unit_key}::");
+            self.rows.retain(|(c, _), _| !c.starts_with(&pfx));
+            for (c, k, v) in rows {
+                self.rows.insert((c, k), v);
+            }
+        }
+        for (c, k, v) in delta_writes {
+            match v {
+                Some(bytes) => {
+                    self.rows.insert((c, k), bytes);
+                }
+                None => {
+                    self.rows.remove(&(c, k));
+                }
+            }
+        }
         for (k, v) in driver_records {
             match v {
                 Some(bytes) => {

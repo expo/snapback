@@ -7,7 +7,8 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
@@ -19,8 +20,8 @@ use snapback6_wire::tier3_wire::{
 
 use crate::{HttpResponse, OnlineError, parse_error_status, parse_http_response, url_encode};
 
-/// Parsed HTTP/HTTPS endpoint supporting both plain HTTP (loopback/local) and
-/// pure-Rust `rustls` HTTPS (`webpki-roots` or custom test root CA).
+/// Parsed HTTP/HTTPS endpoint supporting both plain HTTP (with HTTP/1.1 keep-alive pooling)
+/// and pure-Rust `rustls` HTTPS (`webpki-roots` or custom test root CA).
 #[derive(Clone)]
 pub struct EndpointTransport {
     scheme_https: bool,
@@ -29,6 +30,8 @@ pub struct EndpointTransport {
     explicit_addr: Option<SocketAddr>,
     timeout: Duration,
     tls_config: Option<Arc<ClientConfig>>,
+    keep_alive_pool: Arc<Mutex<Vec<TcpStream>>>,
+    reused_connections: Arc<AtomicUsize>,
 }
 
 impl std::fmt::Debug for EndpointTransport {
@@ -51,6 +54,8 @@ impl EndpointTransport {
             explicit_addr: Some(addr),
             timeout: Duration::from_secs(10),
             tls_config: None,
+            keep_alive_pool: Arc::new(Mutex::new(Vec::new())),
+            reused_connections: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -85,7 +90,14 @@ impl EndpointTransport {
             explicit_addr: None,
             timeout: Duration::from_secs(15),
             tls_config,
+            keep_alive_pool: Arc::new(Mutex::new(Vec::new())),
+            reused_connections: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    /// Number of HTTP requests served over reused HTTP/1.1 keep-alive TCP connections.
+    pub fn reused_connection_count(&self) -> usize {
+        self.reused_connections.load(Ordering::Relaxed)
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -121,7 +133,7 @@ impl EndpointTransport {
         extra_headers: &[(&str, &str)],
         body: &[u8],
     ) -> Result<HttpResponse, OnlineError> {
-        self.request_with_timeout(method, target, extra_headers, body, self.timeout)
+        self.request_inner(method, target, extra_headers, body, self.timeout, true)
     }
 
     pub fn request_with_timeout(
@@ -132,27 +144,63 @@ impl EndpointTransport {
         body: &[u8],
         read_timeout: Duration,
     ) -> Result<HttpResponse, OnlineError> {
-        let addr = match self.explicit_addr {
-            Some(a) => a,
-            None => (self.host.as_str(), self.port)
-                .to_socket_addrs()
-                .map_err(|e| OnlineError::Io(e.to_string()))?
-                .next()
-                .ok_or_else(|| OnlineError::Io(format!("DNS failed for {}", self.host)))?,
+        self.request_inner(method, target, extra_headers, body, read_timeout, false)
+    }
+
+    fn dial_tcp(&self, read_timeout: Duration) -> Result<TcpStream, OnlineError> {
+        let stream = match self.explicit_addr {
+            Some(a) => TcpStream::connect_timeout(&a, self.timeout)
+                .map_err(|e| OnlineError::Io(e.to_string()))?,
+            None => {
+                let addrs: Vec<SocketAddr> = (self.host.as_str(), self.port)
+                    .to_socket_addrs()
+                    .map_err(|e| OnlineError::Io(e.to_string()))?
+                    .collect();
+                if addrs.is_empty() {
+                    return Err(OnlineError::Io(format!("DNS failed for {}", self.host)));
+                }
+                let mut last_err = None;
+                let mut connected = None;
+                for a in addrs {
+                    match TcpStream::connect_timeout(&a, self.timeout) {
+                        Ok(s) => {
+                            connected = Some(s);
+                            break;
+                        }
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                connected.ok_or_else(|| {
+                    OnlineError::Io(
+                        last_err
+                            .map(|e| e.to_string())
+                            .unwrap_or_else(|| format!("connect failed for {}", self.host)),
+                    )
+                })?
+            }
         };
-        let stream = TcpStream::connect_timeout(&addr, self.timeout)
-            .map_err(|e| OnlineError::Io(e.to_string()))?;
+        let _ = stream.set_nodelay(true);
         stream
             .set_read_timeout(Some(read_timeout))
             .map_err(|e| OnlineError::Io(e.to_string()))?;
         stream
             .set_write_timeout(Some(self.timeout))
             .map_err(|e| OnlineError::Io(e.to_string()))?;
+        Ok(stream)
+    }
 
+    fn build_request_head(
+        &self,
+        method: &str,
+        target: &str,
+        extra_headers: &[(&str, &str)],
+        body_len: usize,
+        keep_alive: bool,
+    ) -> String {
+        let conn = if keep_alive { "keep-alive" } else { "close" };
         let mut head = format!(
-            "{method} {target} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Length: {}\r\n",
-            self.host_header(),
-            body.len()
+            "{method} {target} HTTP/1.1\r\nHost: {}\r\nConnection: {conn}\r\nContent-Length: {body_len}\r\n",
+            self.host_header()
         );
         for (k, v) in extra_headers {
             head.push_str(k);
@@ -161,8 +209,53 @@ impl EndpointTransport {
             head.push_str("\r\n");
         }
         head.push_str("\r\n");
+        head
+    }
 
-        let mut raw = Vec::new();
+    fn request_inner(
+        &self,
+        method: &str,
+        target: &str,
+        extra_headers: &[(&str, &str)],
+        body: &[u8],
+        read_timeout: Duration,
+        allow_keep_alive: bool,
+    ) -> Result<HttpResponse, OnlineError> {
+        let wants_keep_alive = allow_keep_alive && !self.scheme_https;
+        if wants_keep_alive {
+            // Try an idle pooled HTTP/1.1 keep-alive connection first; transparently reconnect if stale!
+            let pooled = { self.keep_alive_pool.lock().unwrap().pop() };
+            if let Some(mut tcp) = pooled {
+                let _ = tcp.set_read_timeout(Some(read_timeout));
+                let _ = tcp.set_write_timeout(Some(self.timeout));
+                let head = self.build_request_head(method, target, extra_headers, body.len(), true);
+                let send_ok = tcp.write_all(head.as_bytes()).is_ok()
+                    && (body.is_empty() || tcp.write_all(body).is_ok())
+                    && tcp.flush().is_ok();
+                if send_ok
+                    && let Ok((resp, server_keep_alive)) = read_http_response_framed(&mut tcp)
+                {
+                    self.reused_connections.fetch_add(1, Ordering::Relaxed);
+                    if server_keep_alive {
+                        let mut guard = self.keep_alive_pool.lock().unwrap();
+                        if guard.len() < 4 {
+                            guard.push(tcp);
+                        }
+                    }
+                    return Ok(resp);
+                }
+            }
+        }
+
+        let stream = self.dial_tcp(read_timeout)?;
+        let head = self.build_request_head(
+            method,
+            target,
+            extra_headers,
+            body.len(),
+            wants_keep_alive,
+        );
+
         if self.scheme_https {
             let cfg = self
                 .tls_config
@@ -180,7 +273,8 @@ impl EndpointTransport {
                     .map_err(|e| OnlineError::Io(e.to_string()))?;
             }
             tls.flush().map_err(|e| OnlineError::Io(e.to_string()))?;
-            let _ = tls.read_to_end(&mut raw);
+            let (resp, _) = read_http_response_framed(&mut tls)?;
+            Ok(resp)
         } else {
             let mut tcp = stream;
             tcp.write_all(head.as_bytes())
@@ -190,17 +284,120 @@ impl EndpointTransport {
                     .map_err(|e| OnlineError::Io(e.to_string()))?;
             }
             tcp.flush().map_err(|e| OnlineError::Io(e.to_string()))?;
-            tcp.read_to_end(&mut raw)
+            let (resp, server_keep_alive) = read_http_response_framed(&mut tcp)?;
+            if wants_keep_alive && server_keep_alive {
+                let mut guard = self.keep_alive_pool.lock().unwrap();
+                if guard.len() < 4 {
+                    guard.push(tcp);
+                }
+            }
+            Ok(resp)
+        }
+    }
+}
+
+/// Framed HTTP/1.1 response reader supporting exact `Content-Length`, `204`/`304`,
+/// `Transfer-Encoding: chunked`, and `Connection: close` fallback so keep-alive connections
+/// never block waiting for EOF!
+fn read_http_response_framed(reader: &mut impl Read) -> Result<(HttpResponse, bool), OnlineError> {
+    let mut buf = Vec::with_capacity(512);
+    let mut tmp = [0u8; 4096];
+    let head_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        let n = reader
+            .read(&mut tmp)
+            .map_err(|e| OnlineError::Io(e.to_string()))?;
+        if n == 0 {
+            return Err(OnlineError::Io("EOF before HTTP response headers".into()));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.len() > 64 * 1024 {
+            return Err(OnlineError::Codec("HTTP response headers too large".into()));
+        }
+    };
+    let mut parsed = parse_http_response(&buf[..head_end + 4])?;
+    let mut rest = buf[head_end + 4..].to_vec();
+    let conn_close = parsed
+        .header("connection")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("close"));
+    let is_chunked = parsed
+        .header("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+
+    if matches!(parsed.status, 204 | 304) {
+        parsed.body = Vec::new();
+        return Ok((parsed, !conn_close));
+    }
+
+    if let Some(cl_str) = parsed.header("content-length") {
+        let cl: usize = cl_str
+            .trim()
+            .parse()
+            .map_err(|_| OnlineError::Codec("invalid Content-Length".into()))?;
+        while rest.len() < cl {
+            let need = (cl - rest.len()).min(tmp.len());
+            let n = reader
+                .read(&mut tmp[..need])
                 .map_err(|e| OnlineError::Io(e.to_string()))?;
+            if n == 0 {
+                return Err(OnlineError::Io("EOF before Content-Length body complete".into()));
+            }
+            rest.extend_from_slice(&tmp[..n]);
         }
-        let mut resp = parse_http_response(&raw)?;
-        if resp
-            .header("transfer-encoding")
-            .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
-        {
-            resp.body = decode_chunked(&resp.body)?;
+        rest.truncate(cl);
+        parsed.body = rest;
+        return Ok((parsed, !conn_close));
+    }
+
+    if is_chunked {
+        loop {
+            if let Ok(decoded) = decode_chunked_complete(&rest) {
+                parsed.body = decoded;
+                return Ok((parsed, !conn_close));
+            }
+            let n = reader
+                .read(&mut tmp)
+                .map_err(|e| OnlineError::Io(e.to_string()))?;
+            if n == 0 {
+                break;
+            }
+            rest.extend_from_slice(&tmp[..n]);
         }
-        Ok(resp)
+        parsed.body = decode_chunked(&rest)?;
+        return Ok((parsed, false));
+    }
+
+    // No Content-Length and not chunked -> read until EOF (`Connection: close` semantics).
+    let _ = reader.read_to_end(&mut rest);
+    parsed.body = rest;
+    Ok((parsed, false))
+}
+
+fn decode_chunked_complete(mut input: &[u8]) -> Result<Vec<u8>, ()> {
+    let mut out = Vec::new();
+    loop {
+        let crlf = input.windows(2).position(|w| w == b"\r\n").ok_or(())?;
+        let len_str = std::str::from_utf8(&input[..crlf])
+            .map_err(|_| ())?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let len = usize::from_str_radix(len_str, 16).map_err(|_| ())?;
+        input = &input[crlf + 2..];
+        if len == 0 {
+            if input.len() >= 2 && &input[..2] == b"\r\n" {
+                return Ok(out);
+            }
+            return Err(());
+        }
+        if input.len() < len + 2 {
+            return Err(());
+        }
+        out.extend_from_slice(&input[..len]);
+        input = &input[len + 2..];
     }
 }
 
@@ -287,6 +484,10 @@ impl Tier3HttpClient {
 
     pub fn from_url(url: &str, bearer_token: impl Into<String>) -> Result<Self, OnlineError> {
         Ok(Self::new(EndpointTransport::from_url(url)?, bearer_token))
+    }
+
+    pub fn transport(&self) -> &EndpointTransport {
+        &self.transport
     }
 
     /// `POST /v1/sync` with canonical `#![no_std]` binary Tier-3 request/reply encoding!

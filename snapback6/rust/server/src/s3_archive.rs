@@ -20,9 +20,11 @@ use hmac::{Hmac, Mac};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use sha2::Sha256;
+use snapback6_tier3::sqlite::CommitGroupLogBatch;
 use snapback6_wire::{hex_encode, sha256};
 
 use crate::archive::{ArchiveSink, LogicalLogRecord};
+use crate::runtime::{CommitGroupArchiveSink, DirectoryCommitArchive};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -132,65 +134,277 @@ impl S3Archive {
         canonical_uri: &str,
         body: &[u8],
     ) -> Result<(u16, Vec<u8>), String> {
-        let parsed = parse_endpoint(&self.cfg.endpoint)?;
-        let (amz_date, date_stamp) = utc_sigv4_timestamps();
-        let payload_hash = hex_encode(&sha256(body));
-
-        let authorization = sign_aws_v4(
-            method,
-            canonical_uri,
-            &parsed.host_header,
-            &amz_date,
-            &date_stamp,
-            &self.cfg.region,
-            "s3",
-            &payload_hash,
-            &self.cfg.access_key_id,
-            &self.cfg.secret_access_key,
-        );
-
-        let mut req_head = format!(
-            "{method} {canonical_uri} HTTP/1.1\r\n\
-             Host: {}\r\n\
-             Connection: close\r\n\
-             Content-Length: {}\r\n\
-             x-amz-content-sha256: {payload_hash}\r\n\
-             x-amz-date: {amz_date}\r\n\
-             Authorization: {authorization}\r\n\r\n",
-            parsed.host_header,
-            body.len()
-        );
-        let timeout = Duration::from_secs(self.cfg.timeout_secs.max(1));
-        let tcp = TcpStream::connect((parsed.host.as_str(), parsed.port))
-            .map_err(|e| format!("S3 connect {}:{}: {e}", parsed.host, parsed.port))?;
-        tcp.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
-        tcp.set_write_timeout(Some(timeout)).map_err(|e| e.to_string())?;
-
-        let mut raw = Vec::new();
-        if parsed.https {
-            let server_name = ServerName::try_from(parsed.host.clone())
-                .map_err(|_| format!("invalid TLS hostname {}", parsed.host))?;
-            let conn = ClientConnection::new(Arc::clone(&self.tls_config), server_name)
-                .map_err(|e| format!("TLS init: {e}"))?;
-            let mut tls = StreamOwned::new(conn, tcp);
-            tls.write_all(req_head.as_bytes()).map_err(|e| e.to_string())?;
-            if !body.is_empty() {
-                tls.write_all(body).map_err(|e| e.to_string())?;
-            }
-            tls.flush().map_err(|e| e.to_string())?;
-            tls.read_to_end(&mut raw).map_err(|e| e.to_string())?;
-        } else {
-            let mut tcp = tcp;
-            tcp.write_all(req_head.as_bytes()).map_err(|e| e.to_string())?;
-            if !body.is_empty() {
-                tcp.write_all(body).map_err(|e| e.to_string())?;
-            }
-            tcp.flush().map_err(|e| e.to_string())?;
-            tcp.read_to_end(&mut raw).map_err(|e| e.to_string())?;
-        }
-        req_head.clear();
-        parse_http_status_and_body(&raw)
+        signed_s3_request(&self.cfg, &self.tls_config, method, canonical_uri, &[], body)
     }
+}
+
+/// Shared SigV4 HTTP/HTTPS S3 request executor supporting both object URI and query parameters
+/// (e.g. `ListObjectsV2`).
+fn signed_s3_request(
+    cfg: &S3Config,
+    tls_config: &Arc<ClientConfig>,
+    method: &str,
+    canonical_uri: &str,
+    query_params: &[(&str, &str)],
+    body: &[u8],
+) -> Result<(u16, Vec<u8>), String> {
+    let parsed = parse_endpoint(&cfg.endpoint)?;
+    let (amz_date, date_stamp) = utc_sigv4_timestamps();
+    let payload_hash = hex_encode(&sha256(body));
+
+    let mut sorted_q: Vec<(String, String)> = query_params
+        .iter()
+        .map(|(k, v)| (aws_percent_encode(k), aws_percent_encode(v)))
+        .collect();
+    sorted_q.sort();
+    let canonical_query = sorted_q
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&");
+
+    let authorization = sign_aws_v4_with_query(
+        method,
+        canonical_uri,
+        &canonical_query,
+        &parsed.host_header,
+        &amz_date,
+        &date_stamp,
+        &cfg.region,
+        "s3",
+        &payload_hash,
+        &cfg.access_key_id,
+        &cfg.secret_access_key,
+    );
+
+    let request_target = if canonical_query.is_empty() {
+        canonical_uri.to_owned()
+    } else {
+        format!("{canonical_uri}?{canonical_query}")
+    };
+
+    let mut req_head = format!(
+        "{method} {request_target} HTTP/1.1\r\n\
+         Host: {}\r\n\
+         Connection: close\r\n\
+         Content-Length: {}\r\n\
+         x-amz-content-sha256: {payload_hash}\r\n\
+         x-amz-date: {amz_date}\r\n\
+         Authorization: {authorization}\r\n\r\n",
+        parsed.host_header,
+        body.len()
+    );
+    let timeout = Duration::from_secs(cfg.timeout_secs.max(1));
+    let tcp = TcpStream::connect((parsed.host.as_str(), parsed.port))
+        .map_err(|e| format!("S3 connect {}:{}: {e}", parsed.host, parsed.port))?;
+    tcp.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
+    tcp.set_write_timeout(Some(timeout)).map_err(|e| e.to_string())?;
+
+    let mut raw = Vec::new();
+    if parsed.https {
+        let server_name = ServerName::try_from(parsed.host.clone())
+            .map_err(|_| format!("invalid TLS hostname {}", parsed.host))?;
+        let conn = ClientConnection::new(Arc::clone(tls_config), server_name)
+            .map_err(|e| format!("TLS init: {e}"))?;
+        let mut tls = StreamOwned::new(conn, tcp);
+        tls.write_all(req_head.as_bytes()).map_err(|e| e.to_string())?;
+        if !body.is_empty() {
+            tls.write_all(body).map_err(|e| e.to_string())?;
+        }
+        tls.flush().map_err(|e| e.to_string())?;
+        tls.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+    } else {
+        let mut tcp = tcp;
+        tcp.write_all(req_head.as_bytes()).map_err(|e| e.to_string())?;
+        if !body.is_empty() {
+            tcp.write_all(body).map_err(|e| e.to_string())?;
+        }
+        tcp.flush().map_err(|e| e.to_string())?;
+        tcp.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+    }
+    req_head.clear();
+    parse_http_status_and_body(&raw)
+}
+
+/// O(1)-per-batch S3 / R2 / MinIO commit-group archive sink (`LLP 5000.007 D2.2`):
+///
+/// - Writes deterministic `log/<inc:020>/<batch_start:020>-<batch_end:020>.bin`
+///   (and `erasure/...` when any record in the batch is an erasure), with ZERO manifest rewrites!
+/// - Discovers batches during restore via real SigV4 `ListObjectsV2` prefix listing + pagination.
+#[derive(Clone)]
+pub struct S3CommitArchive {
+    cfg: S3Config,
+    tls_config: Arc<ClientConfig>,
+}
+
+impl S3CommitArchive {
+    pub fn open(cfg: S3Config) -> Result<Self, String> {
+        let mut root_store = RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let tls_config = Arc::new(
+            ClientConfig::builder()
+                .with_root_certificates(root_store)
+                .with_no_client_auth(),
+        );
+        Ok(Self { cfg, tls_config })
+    }
+
+    fn key_with_prefix(&self, rel: &str) -> String {
+        let prefix = self.cfg.prefix.trim_matches('/');
+        let rel = rel.trim_start_matches('/');
+        if prefix.is_empty() {
+            rel.to_owned()
+        } else {
+            format!("{prefix}/{rel}")
+        }
+    }
+
+    fn object_uri(&self, full_key: &str) -> String {
+        format!("/{}/{}", self.cfg.bucket, full_key.trim_start_matches('/'))
+    }
+
+    fn put_key(&self, rel: &str, body: &[u8]) -> Result<(), String> {
+        let full = self.key_with_prefix(rel);
+        let uri = self.object_uri(&full);
+        let (status, resp) =
+            signed_s3_request(&self.cfg, &self.tls_config, "PUT", &uri, &[], body)?;
+        if !(200..300).contains(&status) {
+            return Err(format!(
+                "S3 commit-batch PUT {uri} failed with HTTP {status}: {}",
+                String::from_utf8_lossy(&resp)
+            ));
+        }
+        Ok(())
+    }
+
+    fn get_full_key(&self, full_key: &str) -> Result<Vec<u8>, String> {
+        let uri = self.object_uri(full_key);
+        let (status, resp) =
+            signed_s3_request(&self.cfg, &self.tls_config, "GET", &uri, &[], &[])?;
+        if !(200..300).contains(&status) {
+            return Err(format!(
+                "S3 commit-batch GET {uri} failed with HTTP {status}: {}",
+                String::from_utf8_lossy(&resp)
+            ));
+        }
+        Ok(resp)
+    }
+
+    /// List all object keys under `rel_prefix` using SigV4 `ListObjectsV2` with pagination.
+    pub fn list_keys_v2(&self, rel_prefix: &str) -> Result<Vec<String>, String> {
+        let full_prefix = self.key_with_prefix(rel_prefix);
+        let bucket_uri = format!("/{}", self.cfg.bucket);
+        let mut keys = Vec::new();
+        let mut continuation: Option<String> = None;
+        loop {
+            let mut params: Vec<(&str, &str)> =
+                vec![("list-type", "2"), ("prefix", full_prefix.as_str())];
+            if let Some(ref tok) = continuation {
+                params.push(("continuation-token", tok.as_str()));
+            }
+            let (status, body) = signed_s3_request(
+                &self.cfg,
+                &self.tls_config,
+                "GET",
+                &bucket_uri,
+                &params,
+                &[],
+            )?;
+            if !(200..300).contains(&status) {
+                return Err(format!(
+                    "S3 ListObjectsV2 {bucket_uri}?prefix={full_prefix} failed HTTP {status}: {}",
+                    String::from_utf8_lossy(&body)
+                ));
+            }
+            let xml = String::from_utf8_lossy(&body);
+            for k in extract_xml_tags(&xml, "Key") {
+                keys.push(k);
+            }
+            let truncated = extract_xml_tags(&xml, "IsTruncated")
+                .first()
+                .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+            if !truncated {
+                break;
+            }
+            continuation = extract_xml_tags(&xml, "NextContinuationToken").into_iter().next();
+            if continuation.is_none() {
+                break;
+            }
+        }
+        Ok(keys)
+    }
+}
+
+impl CommitGroupArchiveSink for S3CommitArchive {
+    fn put_commit_batch(
+        &self,
+        incarnation: u64,
+        batch: &CommitGroupLogBatch,
+    ) -> Result<String, String> {
+        let fname = format!("{:020}-{:020}.bin", batch.batch_start, batch.batch_end);
+        let log_rel = format!("log/{incarnation:020}/{fname}");
+        let bytes = DirectoryCommitArchive::encode_batch_object(incarnation, batch);
+        self.put_key(&log_rel, &bytes)?;
+        if batch.records.iter().any(|(_, is_erasure, _)| *is_erasure) {
+            let er_rel = format!("erasure/{incarnation:020}/{fname}");
+            self.put_key(&er_rel, &bytes)?;
+        }
+        Ok(log_rel)
+    }
+
+    fn list_commit_batches(&self, incarnation: u64) -> Result<Vec<(u64, u64, Vec<u8>)>, String> {
+        let rel_prefix = format!("log/{incarnation:020}/");
+        let keys = self.list_keys_v2(&rel_prefix)?;
+        let mut out = Vec::new();
+        for full_key in keys {
+            let fname = full_key.rsplit('/').next().unwrap_or(&full_key);
+            if !fname.ends_with(".bin") {
+                continue;
+            }
+            let stem = fname.trim_end_matches(".bin");
+            if let Some((a, b)) = stem.split_once('-')
+                && let (Ok(start), Ok(end)) = (a.parse::<u64>(), b.parse::<u64>())
+            {
+                let bytes = self.get_full_key(&full_key)?;
+                let _ = DirectoryCommitArchive::verify_batch_object(&bytes)?;
+                out.push((start, end, bytes));
+            }
+        }
+        out.sort_by_key(|(s, e, _)| (*s, *e));
+        Ok(out)
+    }
+}
+
+fn aws_percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn extract_xml_tags(xml: &str, tag: &str) -> Vec<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(s) = rest.find(&open) {
+        let after = &rest[s + open.len()..];
+        let Some(e) = after.find(&close) else {
+            break;
+        };
+        let raw = after[..e]
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">");
+        out.push(raw);
+        rest = &after[e + close.len()..];
+    }
+    out
 }
 
 impl ArchiveSink for S3Archive {
@@ -329,12 +543,42 @@ pub fn sign_aws_v4(
     access_key_id: &str,
     secret_access_key: &str,
 ) -> String {
+    sign_aws_v4_with_query(
+        method,
+        canonical_uri,
+        "",
+        host,
+        amz_date,
+        date_stamp,
+        region,
+        service,
+        payload_sha256_hex,
+        access_key_id,
+        secret_access_key,
+    )
+}
+
+/// Real AWS Signature Version 4 (`AWS4-HMAC-SHA256`) including canonical query string.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_aws_v4_with_query(
+    method: &str,
+    canonical_uri: &str,
+    canonical_query: &str,
+    host: &str,
+    amz_date: &str,
+    date_stamp: &str,
+    region: &str,
+    service: &str,
+    payload_sha256_hex: &str,
+    access_key_id: &str,
+    secret_access_key: &str,
+) -> String {
     let canonical_headers = format!(
         "host:{host}\nx-amz-content-sha256:{payload_sha256_hex}\nx-amz-date:{amz_date}\n"
     );
     let signed_headers = "host;x-amz-content-sha256;x-amz-date";
     let canonical_request = format!(
-        "{method}\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{payload_sha256_hex}"
+        "{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_sha256_hex}"
     );
     let canonical_hash = hex_encode(&sha256(canonical_request.as_bytes()));
     let scope = format!("{date_stamp}/{region}/{service}/aws4_request");
@@ -538,6 +782,182 @@ mod tests {
         assert_eq!(reopened.highest_advertised_d(), 2);
         assert_eq!(reopened.read_all_records().unwrap(), vec![rec1, rec2.clone()]);
         assert_eq!(reopened.read_erasure_records().unwrap(), vec![rec2]);
+
+        stop.store(true, Ordering::Release);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn s3_commit_archive_put_list_objects_v2_with_pagination_and_zero_manifest() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let obj_bg = Arc::clone(&objects);
+        let stop_bg = Arc::clone(&stop);
+
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        loop {
+                            let n = s.read(&mut tmp).unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let head = std::str::from_utf8(&buf[..head_end]).unwrap().to_owned();
+                                let mut lines = head.split("\r\n");
+                                let req_line = lines.next().unwrap();
+                                let mut parts = req_line.split_whitespace();
+                                let method = parts.next().unwrap().to_owned();
+                                let target = parts.next().unwrap().to_owned();
+                                let mut content_len = 0usize;
+                                for l in lines {
+                                    if let Some((k, v)) = l.split_once(':')
+                                        && k.eq_ignore_ascii_case("content-length")
+                                    {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                                let mut body = buf[head_end + 4..].to_vec();
+                                while body.len() < content_len {
+                                    let m = s.read(&mut tmp).unwrap_or(0);
+                                    if m == 0 {
+                                        break;
+                                    }
+                                    body.extend_from_slice(&tmp[..m]);
+                                }
+                                body.truncate(content_len);
+                                if method == "PUT" {
+                                    obj_bg.lock().unwrap().insert(target, body);
+                                    let _ = s.write_all(
+                                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                    );
+                                } else if method == "GET" {
+                                    if let Some((path, query)) = target.split_once('?')
+                                        && query.contains("list-type=2")
+                                    {
+                                        // Parse prefix & continuation-token and return 1 key per page to prove pagination!
+                                        let bucket_prefix = format!("{}/", path.trim_end_matches('/'));
+                                        let mut prefix = String::new();
+                                        let mut page_idx = 0usize;
+                                        for pair in query.split('&') {
+                                            if let Some((k, v)) = pair.split_once('=') {
+                                                if k == "prefix" {
+                                                    prefix = v.replace("%2F", "/");
+                                                } else if k == "continuation-token" {
+                                                    page_idx = v.parse().unwrap_or(0);
+                                                }
+                                            }
+                                        }
+                                        let all_keys: Vec<String> = obj_bg
+                                            .lock()
+                                            .unwrap()
+                                            .keys()
+                                            .filter_map(|k| k.strip_prefix(&bucket_prefix))
+                                            .filter(|k| k.starts_with(&prefix))
+                                            .map(str::to_owned)
+                                            .collect();
+                                        let chunk: Vec<&String> =
+                                            all_keys.iter().skip(page_idx).take(1).collect();
+                                        let has_more = page_idx + 1 < all_keys.len();
+                                        let mut xml = String::from("<ListBucketResult>");
+                                        for k in chunk {
+                                            xml.push_str(&format!("<Contents><Key>{k}</Key></Contents>"));
+                                        }
+                                        xml.push_str(&format!(
+                                            "<IsTruncated>{}</IsTruncated>",
+                                            if has_more { "true" } else { "false" }
+                                        ));
+                                        if has_more {
+                                            xml.push_str(&format!(
+                                                "<NextContinuationToken>{}</NextContinuationToken>",
+                                                page_idx + 1
+                                            ));
+                                        }
+                                        xml.push_str("</ListBucketResult>");
+                                        let hdr = format!(
+                                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                            xml.len()
+                                        );
+                                        let _ = s.write_all(hdr.as_bytes());
+                                        let _ = s.write_all(xml.as_bytes());
+                                    } else if let Some(val) =
+                                        obj_bg.lock().unwrap().get(&target).cloned()
+                                    {
+                                        let hdr = format!(
+                                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                            val.len()
+                                        );
+                                        let _ = s.write_all(hdr.as_bytes());
+                                        let _ = s.write_all(&val);
+                                    } else {
+                                        let _ = s.write_all(
+                                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                        );
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let cfg = S3Config {
+            endpoint: format!("http://{addr}"),
+            bucket: "sb6-prod".into(),
+            region: "auto".into(),
+            prefix: "tier3-app".into(),
+            access_key_id: "AKIAEXAMPLE".into(),
+            secret_access_key: "secret-key-example".into(),
+            timeout_secs: 5,
+        };
+        let s3 = S3CommitArchive::open(cfg).unwrap();
+        let b1 = CommitGroupLogBatch {
+            batch_start: 1,
+            batch_end: 2,
+            records: vec![
+                (1, false, b"rec-1".to_vec()),
+                (2, false, b"rec-2".to_vec()),
+            ],
+        };
+        let b2 = CommitGroupLogBatch {
+            batch_start: 3,
+            batch_end: 4,
+            records: vec![
+                (3, true, b"rec-3-erasure".to_vec()),
+                (4, false, b"rec-4".to_vec()),
+            ],
+        };
+        s3.put_commit_batch(1, &b1).unwrap();
+        s3.put_commit_batch(1, &b2).unwrap();
+
+        // Verify ZERO manifest/index.jsonl was ever written (strict O(1) commit-group S3 PUTs)!
+        let stored_keys: Vec<String> = objects.lock().unwrap().keys().cloned().collect();
+        assert!(!stored_keys.iter().any(|k| k.contains("manifest")));
+        assert!(stored_keys.iter().any(|k| k.contains("/erasure/00000000000000000001/00000000000000000003-00000000000000000004.bin")));
+
+        // Verify ListObjectsV2 pagination discovers BOTH batches & SHA-256 verifies cleanly!
+        let listed = s3.list_commit_batches(1).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!((listed[0].0, listed[0].1), (1, 2));
+        assert_eq!((listed[1].0, listed[1].1), (3, 4));
+        let decoded = DirectoryCommitArchive::verify_batch_object(&listed[1].2).unwrap();
+        assert_eq!(decoded.3[0].0, 3);
+        assert!(decoded.3[0].1);
 
         stop.store(true, Ordering::Release);
         let _ = handle.join();

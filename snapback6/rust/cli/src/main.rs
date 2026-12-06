@@ -212,6 +212,45 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         let mut ucfg = UnifiedServerConfig::dev_default(data_dir.clone(), schema, tier3_schema);
         ucfg.durability = durability;
         ucfg.archive_dir = flags.get("--archive-dir").map(PathBuf::from);
+        if let Some(endpoint) = flags.get("--s3-endpoint") {
+            let bucket = require_flag(&flags, "--s3-bucket")?.to_owned();
+            let region = flags
+                .get("--s3-region")
+                .cloned()
+                .unwrap_or_else(|| "auto".into());
+            let prefix = flags.get("--s3-prefix").cloned().unwrap_or_default();
+            let access_key_id = flags
+                .get("--s3-access-key")
+                .cloned()
+                .or_else(|| env::var("SNAPBACK6_S3_ACCESS_KEY_ID").ok())
+                .or_else(|| env::var("AWS_ACCESS_KEY_ID").ok())
+                .ok_or("S3 archive requires --s3-access-key or AWS_ACCESS_KEY_ID")?;
+            let secret_access_key = flags
+                .get("--s3-secret-key")
+                .cloned()
+                .or_else(|| env::var("SNAPBACK6_S3_SECRET_ACCESS_KEY").ok())
+                .or_else(|| env::var("AWS_SECRET_ACCESS_KEY").ok())
+                .ok_or("S3 archive requires --s3-secret-key or AWS_SECRET_ACCESS_KEY")?;
+            ucfg.s3_config = Some(S3Config {
+                endpoint: endpoint.clone(),
+                bucket,
+                region,
+                prefix,
+                access_key_id,
+                secret_access_key,
+                timeout_secs: 15,
+            });
+        }
+        if let (Some(cert_path), Some(key_path)) =
+            (flags.get("--tls-cert"), flags.get("--tls-key"))
+        {
+            ucfg.tls_cert_pem = Some(
+                fs::read(cert_path).map_err(|e| format!("read --tls-cert: {e}"))?,
+            );
+            ucfg.tls_key_pem = Some(
+                fs::read(key_path).map_err(|e| format!("read --tls-key: {e}"))?,
+            );
+        }
         ucfg.service_token = service_token;
         ucfg.redirect_scheme = redirect_scheme;
         ucfg.bind_addr = bind_addr;

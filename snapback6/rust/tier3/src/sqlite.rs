@@ -22,9 +22,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use snapback6_schema::releases::enforce_declared_bounds;
+use serde::{Deserialize, Serialize};
+use snapback6_schema::releases::{ServerIndexSpec, enforce_declared_bounds};
 use snapback6_wire::row::{FieldValue, Operation, Row};
-use snapback6_wire::{Chain, Installation, genesis_chain, hex_encode, next_chain, reason};
+use snapback6_wire::{Chain, Installation, Salt, genesis_chain, hex_encode, next_chain, reason};
 
 use crate::types::{
     DirectoryDelta, DurabilityModeFlag, PartitionId, Role, RowDelta, SnapshotMembership,
@@ -47,6 +48,21 @@ struct CachedInstallation {
     attached_digest: snapback6_wire::Digest32,
     prev_attached_version: Option<u64>,
     prev_attached_set: BTreeSet<UnitId>,
+}
+
+/// Compact deterministic logical-log record stored inside `t3_logical_log` and shipped
+/// inside commit-group archive objects (`LLP 5000.007 D2.2, D2.4`) so disaster restores
+/// replay rows AND preserve installation frontiers, chains, and verdicts cleanly!
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tier3LogEnvelope {
+    pub origin_incarnation: u64,
+    pub position: u64,
+    pub actor: String,
+    pub installation: Installation,
+    pub action_number: u64,
+    pub salt: Salt,
+    pub now_ms: i64,
+    pub action_bytes: Vec<u8>,
 }
 
 /// One durable commit-group batch queued for the off-writer archive shipper
@@ -138,6 +154,7 @@ impl Tier3SqlServer {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
+             PRAGMA busy_timeout = 5000;
              CREATE TABLE IF NOT EXISTS t3_meta (
                  id INTEGER PRIMARY KEY CHECK (id = 1),
                  incarnation INTEGER NOT NULL,
@@ -984,6 +1001,15 @@ impl Tier3SqlServer {
                         any_auth_changed = true;
                         break;
                     }
+                    if u == &UnitId::AccountRoots
+                        && let Some(acct_parts) = self.memberships_by_account.get(account_id)
+                        && acct_parts
+                            .values()
+                            .any(|m| m.expires_at.is_some_and(|exp| now_ms >= exp))
+                    {
+                        any_auth_changed = true;
+                        break;
+                    }
                     if self.unit_stamp.get(u).copied().unwrap_or(0) > req.base {
                         fast_changed.push(u.clone());
                     }
@@ -1200,6 +1226,7 @@ impl Tier3SqlServer {
         if !new_to_decide.is_empty() {
             let group_outcomes = self.decide_group_commit_sql(
                 account_id,
+                req.installation,
                 &ihex,
                 &mut frontier,
                 &mut chain,
@@ -1253,10 +1280,13 @@ impl Tier3SqlServer {
         if attached_set.contains(&UnitId::AccountRoots)
             && let Some(acct_parts) = self.memberships_by_account.get(account_id)
         {
-            for p in acct_parts.keys() {
+            for (p, m) in acct_parts {
                 if let Some(meta) = self.partitions.get(p)
                     && meta.deleted_at_pos.is_some_and(|dp| dp > req.base)
                 {
+                    detached_set.insert(p.clone());
+                }
+                if m.expires_at.is_some_and(|exp| now_ms >= exp) {
                     detached_set.insert(p.clone());
                 }
             }
@@ -1281,7 +1311,7 @@ impl Tier3SqlServer {
             }
             let unit_base = behind_map.get(unit).copied().unwrap_or(req.base);
             let stamp = self.unit_stamp.get(unit).copied().unwrap_or(0);
-            if stamp > unit_base {
+            if stamp > unit_base || (unit == &UnitId::AccountRoots && !detached_set.is_empty()) {
                 changed_units.push((unit.clone(), unit_base));
             }
         }
@@ -1438,12 +1468,622 @@ impl Tier3SqlServer {
         }))
     }
 
+    /// Cross-client writer group-commit coalescing (`LLP 5000.007 D2.1`):
+    /// drains multiple queued concurrent client sync requests into **ONE** `PRAGMA synchronous = FULL`
+    /// `BEGIN IMMEDIATE ... COMMIT` transaction and **ONE** `t3_commit_batches` fsync span,
+    /// then publishes one `Arc<StampsSnapshot>` and builds every client's exact reply!
+    pub fn handle_sync_group_batch(
+        &mut self,
+        batch: &[(&str, i64, &Tier3SyncRequest)],
+    ) -> Result<Vec<Tier3SyncReply>, String> {
+        if batch.is_empty() {
+            return Ok(Vec::new());
+        }
+        if batch.len() == 1 {
+            let (acct, now, req) = batch[0];
+            return Ok(vec![self.handle_sync(acct, now, req)?]);
+        }
+
+        // Phase 1: pre-validate write-bearing requests & collect all new actions to commit in ONE tx!
+        let mut pre_refused: Vec<Option<Tier3SyncReply>> = vec![None; batch.len()];
+        let mut coalesced_writes: Vec<(usize, String, Installation, u64, i64, crate::types::Tier3SubmittedAction)> =
+            Vec::new();
+        let mut simulated_frontier: HashMap<Installation, (u64, Chain)> = HashMap::new();
+
+        for (idx, &(acct, now_ms, req)) in batch.iter().enumerate() {
+            if req.incarnation != self.incarnation
+                || req.base > self.position
+                || req.actions.is_empty()
+            {
+                continue;
+            }
+            if let Some(rel) = &self.schema.release
+                && req.schema_family != 0
+                && req.schema_family < rel.schema.family
+            {
+                continue;
+            }
+            let Some(inst) = self.installations.get(&req.installation) else {
+                continue;
+            };
+            if inst.account_id != acct {
+                continue;
+            }
+            let (cur_f, cur_c) = simulated_frontier
+                .get(&req.installation)
+                .copied()
+                .unwrap_or((inst.frontier, inst.chain));
+            let expected_before = if req.first_number == 1 {
+                genesis_chain(&req.installation, self.incarnation)
+            } else if req.first_number - 1 == cur_f {
+                cur_c
+            } else if let Some(prev) = inst.verdicts.get(&(req.first_number - 1)) {
+                prev.chain
+            } else {
+                continue;
+            };
+            if req.chain != expected_before {
+                continue;
+            }
+            let mut probe = req.chain;
+            let mut valid = true;
+            let mut local_adds = Vec::new();
+            for (i, sub) in req.actions.iter().enumerate() {
+                let num = req.first_number + i as u64;
+                probe = next_chain(&probe, &sub.salt, &sub.action.encode_binary());
+                if num <= cur_f {
+                    if inst.verdicts.get(&num).is_none_or(|v| v.chain != probe) {
+                        valid = false;
+                        break;
+                    }
+                } else {
+                    local_adds.push((num, sub.clone()));
+                }
+            }
+            if valid && !local_adds.is_empty() {
+                let mut f_next = cur_f;
+                let mut c_next = cur_c;
+                for (num, sub) in local_adds {
+                    c_next = next_chain(&c_next, &sub.salt, &sub.action.encode_binary());
+                    f_next = num;
+                    coalesced_writes.push((idx, acct.to_owned(), req.installation, num, now_ms, sub));
+                }
+                simulated_frontier.insert(req.installation, (f_next, c_next));
+            }
+        }
+
+        // Phase 2: commit ALL coalesced actions from ALL concurrent clients in ONE `synchronous=FULL` tx!
+        if !coalesced_writes.is_empty() {
+            let batch_start = self.position + 1;
+            self.last_touched_partitions.clear();
+            let mut total_stmts = 0usize;
+            let mut touched_installs: HashMap<Installation, (String, u64, Chain)> = HashMap::new();
+
+            self.conn
+                .execute_batch("BEGIN IMMEDIATE;")
+                .map_err(|e| e.to_string())?;
+            let tx_res: Result<(), String> = (|| {
+                for (_, actor, inst_id, num, now_ms, sub) in &coalesced_writes {
+                    let ihex = hex_encode(inst_id);
+                    let prev_chain = touched_installs
+                        .get(inst_id)
+                        .map(|(_, _, c)| *c)
+                        .or_else(|| self.installations.get(inst_id).map(|st| st.chain))
+                        .unwrap_or_else(|| genesis_chain(inst_id, self.incarnation));
+                    let op_bytes = sub.action.encode_binary();
+                    let next_c = next_chain(&prev_chain, &sub.salt, &op_bytes);
+                    let next_pos = self.position + 1;
+                    let mut stmts = 0usize;
+                    let (accepted, code, written_units, server_stamps, touched_p) =
+                        self.apply_one_in_tx(actor, next_pos, *now_ms, &sub.action, &mut stmts)?;
+                    let meta_json = serde_json::to_string(&(&written_units, &server_stamps))
+                        .unwrap_or_else(|_| "[[],[]]".into());
+                    self.conn
+                        .execute(
+                            "INSERT INTO t3_verdicts (installation_hex, number, accepted, reason, position, chain, meta_json)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                            params![
+                                ihex,
+                                *num as i64,
+                                i64::from(accepted),
+                                code as i64,
+                                next_pos as i64,
+                                next_c.as_slice(),
+                                meta_json
+                            ],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let is_erasure = matches!(
+                        sub.action,
+                        Tier3Action::DeleteRoot { .. } | Tier3Action::RevokeMember { .. }
+                    );
+                    let env = Tier3LogEnvelope {
+                        origin_incarnation: self.incarnation,
+                        position: next_pos,
+                        actor: actor.clone(),
+                        installation: *inst_id,
+                        action_number: *num,
+                        salt: sub.salt,
+                        now_ms: *now_ms,
+                        action_bytes: op_bytes,
+                    };
+                    let env_bytes = serde_json::to_vec(&env).map_err(|e| e.to_string())?;
+                    self.conn
+                        .execute(
+                            "INSERT INTO t3_logical_log (position, is_erasure, payload) VALUES (?1, ?2, ?3)",
+                            params![next_pos as i64, i64::from(is_erasure), env_bytes.as_slice()],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    stmts += 2;
+                    self.position = next_pos;
+                    if let Some(tp) = touched_p
+                        && !self.last_touched_partitions.contains(&tp)
+                    {
+                        self.last_touched_partitions.push(tp);
+                    }
+                    let outcome = Tier3Outcome {
+                        number: *num,
+                        accepted,
+                        reason: code,
+                        position: next_pos,
+                        chain: next_c,
+                        written_units,
+                        server_stamps,
+                    };
+                    if let Some(st) = self.installations.get_mut(inst_id) {
+                        st.frontier = *num;
+                        st.chain = next_c;
+                        st.verdicts.insert(*num, outcome);
+                    }
+                    touched_installs.insert(*inst_id, (actor.clone(), *num, next_c));
+                    total_stmts += stmts;
+                }
+                let batch_end = self.position;
+                if self.durability_mode == DurabilityModeFlag::SyncArchive {
+                    self.durable_position = batch_end;
+                }
+                let persisted_dur = self.durable_position();
+                self.conn
+                    .execute(
+                        "UPDATE t3_meta SET position = ?1, durable_position = ?2 WHERE id = 1",
+                        params![batch_end as i64, persisted_dur as i64],
+                    )
+                    .map_err(|e| e.to_string())?;
+                for (inst_id, (actor, f, c)) in &touched_installs {
+                    let ihex = hex_encode(inst_id);
+                    self.conn
+                        .execute(
+                            "INSERT INTO t3_installations (installation_hex, account_id, frontier, chain, attached_version)
+                             VALUES (?1, ?2, ?3, ?4, 0)
+                             ON CONFLICT(installation_hex) DO UPDATE SET frontier = excluded.frontier, chain = excluded.chain",
+                            params![ihex, actor, *f as i64, c.as_slice()],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    total_stmts += 1;
+                }
+                self.conn
+                    .execute(
+                        "INSERT INTO t3_commit_batches (batch_start, batch_end) VALUES (?1, ?2)",
+                        params![batch_start as i64, batch_end as i64],
+                    )
+                    .map_err(|e| e.to_string())?;
+                total_stmts += 2;
+                Ok(())
+            })();
+            if let Err(e) = tx_res {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                return Err(e);
+            }
+            self.conn
+                .execute_batch("COMMIT;")
+                .map_err(|e| e.to_string())?;
+            self.last_decision_statements = total_stmts / coalesced_writes.len().max(1);
+            self.publish_snapshot();
+        }
+
+        // Phase 3: build each client's reply cleanly (coalesced actions are now idempotent verdict hits!).
+        let mut union_touched = self.last_touched_partitions.clone();
+        let mut replies = Vec::with_capacity(batch.len());
+        for (idx, &(acct, now_ms, req)) in batch.iter().enumerate() {
+            if let Some(refused) = pre_refused[idx].take() {
+                replies.push(refused);
+            } else {
+                replies.push(self.handle_sync(acct, now_ms, req)?);
+                for tp in &self.last_touched_partitions {
+                    if !union_touched.contains(tp) {
+                        union_touched.push(tp.clone());
+                    }
+                }
+            }
+        }
+        self.last_touched_partitions = union_touched;
+        Ok(replies)
+    }
+
+    /// Real Tier-2 SQLite index DDL creation (`LLP 5000.007 D4`).
+    pub fn ensure_server_index(&mut self, idx: &ServerIndexSpec) -> Result<(), String> {
+        let safe_name: String = idx
+            .name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+            .collect();
+        let sql = format!(
+            "CREATE INDEX IF NOT EXISTS idx_t3_rel_{safe_name} ON t3_rows (collection, partition_key, updated_pos)"
+        );
+        self.conn.execute_batch(&sql).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Real bounded server-side expiry sweep (`LLP 5000.007 D3.3`):
+    /// removes expired `t3_memberships` rows inside an `IMMEDIATE` transaction, emits
+    /// `attached: false` `t3_dir_log` entries, updates stamps, and publishes a fresh `StampsSnapshot`!
+    pub fn sweep_expired_memberships_sql(
+        &mut self,
+        now_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<PartitionId>, String> {
+        let mut expired: Vec<(PartitionId, String)> = Vec::new();
+        for (p, members) in &self.members_by_partition {
+            for (acct, m) in members {
+                if m.expires_at.is_some_and(|exp| now_ms >= exp) {
+                    expired.push((p.clone(), acct.clone()));
+                    if expired.len() >= limit.max(1) {
+                        break;
+                    }
+                }
+            }
+            if expired.len() >= limit.max(1) {
+                break;
+            }
+        }
+        if expired.is_empty() {
+            return Ok(Vec::new());
+        }
+        let batch_start = self.position + 1;
+        let sweep_inst = [0xFEu8; 16];
+        let sweep_ihex = hex_encode(&sweep_inst);
+        let mut sweep_frontier = self
+            .installations
+            .get(&sweep_inst)
+            .map(|st| st.frontier)
+            .unwrap_or(0);
+        let mut sweep_chain = self
+            .installations
+            .get(&sweep_inst)
+            .map(|st| st.chain)
+            .unwrap_or_else(|| genesis_chain(&sweep_inst, self.incarnation));
+        let mut touched = Vec::new();
+        self.conn
+            .execute_batch("BEGIN IMMEDIATE;")
+            .map_err(|e| e.to_string())?;
+        let res: Result<(), String> = (|| {
+            for (p, acct) in &expired {
+                let next_pos = self.position + 1;
+                sweep_frontier += 1;
+                let pk = p.canonical_key();
+                let act = Tier3Action::RevokeMember {
+                    partition: p.clone(),
+                    target_account: acct.clone(),
+                };
+                let act_bytes = act.encode_binary();
+                let salt = [0xEEu8; 8];
+                sweep_chain = next_chain(&sweep_chain, &salt, &act_bytes);
+                self.conn
+                    .execute(
+                        "DELETE FROM t3_memberships WHERE partition_key = ?1 AND account_id = ?2",
+                        params![pk, acct],
+                    )
+                    .map_err(|e| e.to_string())?;
+                let delta = DirectoryDelta {
+                    dir_pos: next_pos,
+                    partition: p.clone(),
+                    attached: false,
+                    role: None,
+                    expires_at: None,
+                    order_key: 0,
+                    initial_units: Vec::new(),
+                };
+                let djson = serde_json::to_string(&delta).map_err(|e| e.to_string())?;
+                self.conn
+                    .execute(
+                        "INSERT INTO t3_dir_log (dir_pos, account_id, payload) VALUES (?1, ?2, ?3)",
+                        params![next_pos as i64, acct, djson],
+                    )
+                    .map_err(|e| e.to_string())?;
+                let env = Tier3LogEnvelope {
+                    origin_incarnation: self.incarnation,
+                    position: next_pos,
+                    actor: "__snapback_service__".into(),
+                    installation: sweep_inst,
+                    action_number: sweep_frontier,
+                    salt,
+                    now_ms,
+                    action_bytes: act_bytes,
+                };
+                let env_bytes = serde_json::to_vec(&env).map_err(|e| e.to_string())?;
+                self.conn
+                    .execute(
+                        "INSERT INTO t3_logical_log (position, is_erasure, payload) VALUES (?1, 1, ?2)",
+                        params![next_pos as i64, env_bytes.as_slice()],
+                    )
+                    .map_err(|e| e.to_string())?;
+                self.conn
+                    .execute(
+                        "INSERT OR REPLACE INTO t3_verdicts
+                         (installation_hex, number, accepted, reason, position, chain, meta_json)
+                         VALUES (?1, ?2, 1, 0, ?3, ?4, '[[],[]]')",
+                        params![sweep_ihex, sweep_frontier as i64, next_pos as i64, sweep_chain.as_slice()],
+                    )
+                    .map_err(|e| e.to_string())?;
+                if let Some(m) = self.memberships_by_account.get_mut(acct) {
+                    m.remove(p);
+                }
+                if let Some(m) = self.members_by_partition.get_mut(p) {
+                    m.remove(acct);
+                }
+                self.account_dir_stamp.insert(acct.clone(), next_pos);
+                self.partition_auth_stamp.insert(p.clone(), next_pos);
+                self.unit_stamp.insert(UnitId::AccountRoots, next_pos);
+                self.position = next_pos;
+                if let Some(st) = self.installations.get_mut(&sweep_inst) {
+                    st.frontier = sweep_frontier;
+                    st.chain = sweep_chain;
+                    st.verdicts.insert(
+                        sweep_frontier,
+                        Tier3Outcome {
+                            number: sweep_frontier,
+                            accepted: true,
+                            reason: 0,
+                            position: next_pos,
+                            chain: sweep_chain,
+                            written_units: Vec::new(),
+                            server_stamps: Vec::new(),
+                        },
+                    );
+                }
+                if !touched.contains(p) {
+                    touched.push(p.clone());
+                }
+            }
+            self.conn
+                .execute(
+                    "INSERT INTO t3_installations
+                     (installation_hex, account_id, frontier, chain, attached_version, attached_set_json)
+                     VALUES (?1, '__snapback_service__', ?2, ?3, 0, '[]')
+                     ON CONFLICT(installation_hex) DO UPDATE SET frontier = excluded.frontier, chain = excluded.chain",
+                    params![sweep_ihex, sweep_frontier as i64, sweep_chain.as_slice()],
+                )
+                .map_err(|e| e.to_string())?;
+            self.conn
+                .execute(
+                    "INSERT INTO t3_commit_batches (batch_start, batch_end) VALUES (?1, ?2)",
+                    params![batch_start as i64, self.position as i64],
+                )
+                .map_err(|e| e.to_string())?;
+            if self.durability_mode == DurabilityModeFlag::SyncArchive {
+                self.durable_position = self.position;
+            }
+            let dur = self.durable_position();
+            self.conn
+                .execute(
+                    "UPDATE t3_meta SET position = ?1, durable_position = ?2 WHERE id = 1",
+                    params![self.position as i64, dur as i64],
+                )
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+        if let Err(e) = res {
+            let _ = self.conn.execute_batch("ROLLBACK;");
+            return Err(e);
+        }
+        self.conn
+            .execute_batch("COMMIT;")
+            .map_err(|e| e.to_string())?;
+        self.last_touched_partitions = touched.clone();
+        self.publish_snapshot();
+        Ok(touched)
+    }
+
+    /// Disaster restore from an optional `VACUUM INTO` base backup plus commit-group archive
+    /// batches (`LLP 5000.007 D2.4`): allocates a strictly new `new_incarnation` (`P13`),
+    /// replays every archived `Tier3LogEnvelope` with `position > base_pos`, and **preserves
+    /// exact installation frontiers, chains, and verdicts** for chain-equality reconciliation!
+    pub fn restore_from_commit_batches(
+        base_backup: Option<&Path>,
+        dest_path: &Path,
+        schema: Tier3Schema,
+        new_incarnation: u64,
+        durability_mode: DurabilityModeFlag,
+        batches: &[CommitGroupLogBatch],
+    ) -> Result<Self, String> {
+        if let Some(parent) = dest_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        if dest_path.exists() {
+            let _ = std::fs::remove_file(dest_path);
+        }
+        if let Some(base) = base_backup {
+            std::fs::copy(base, dest_path).map_err(|e| e.to_string())?;
+        }
+        let mut srv = Self::open_with_mode(dest_path, schema, new_incarnation, durability_mode)?;
+        if base_backup.is_some() && new_incarnation <= srv.incarnation {
+            return Err(format!(
+                "P13 violation: restore new_incarnation ({new_incarnation}) must exceed base incarnation ({})",
+                srv.incarnation
+            ));
+        }
+        let base_pos = srv.position;
+        srv.incarnation = new_incarnation;
+
+        let mut envelopes: Vec<Tier3LogEnvelope> = Vec::new();
+        for b in batches {
+            for (_pos, _is_erasure, payload) in &b.records {
+                let env: Tier3LogEnvelope =
+                    serde_json::from_slice(payload).map_err(|e| format!("bad log envelope: {e}"))?;
+                if env.position > base_pos {
+                    envelopes.push(env);
+                }
+            }
+        }
+        envelopes.sort_by_key(|e| e.position);
+        envelopes.dedup_by_key(|e| e.position);
+
+        srv.conn
+            .execute_batch("BEGIN IMMEDIATE;")
+            .map_err(|e| e.to_string())?;
+        let replay_res: Result<(), String> = (|| {
+            for env in &envelopes {
+                if env.position != srv.position + 1 {
+                    return Err(format!(
+                        "non-contiguous restore log: expected position {}, got {}",
+                        srv.position + 1,
+                        env.position
+                    ));
+                }
+                let action = Tier3Action::decode_binary(&env.action_bytes)
+                    .map_err(|_| "corrupt action_bytes in Tier3LogEnvelope".to_string())?;
+                let ihex = hex_encode(&env.installation);
+                let prev_chain = srv
+                    .installations
+                    .get(&env.installation)
+                    .map(|st| st.chain)
+                    .unwrap_or_else(|| genesis_chain(&env.installation, env.origin_incarnation));
+                let next_c = next_chain(&prev_chain, &env.salt, &env.action_bytes);
+                let mut stmts = 0usize;
+                let (accepted, code, written_units, server_stamps, _) = srv.apply_one_in_tx(
+                    &env.actor,
+                    env.position,
+                    env.now_ms,
+                    &action,
+                    &mut stmts,
+                )?;
+                let meta_json = serde_json::to_string(&(&written_units, &server_stamps))
+                    .unwrap_or_else(|_| "[[],[]]".into());
+                srv.conn
+                    .execute(
+                        "INSERT OR REPLACE INTO t3_verdicts
+                         (installation_hex, number, accepted, reason, position, chain, meta_json)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        params![
+                            ihex,
+                            env.action_number as i64,
+                            i64::from(accepted),
+                            code as i64,
+                            env.position as i64,
+                            next_c.as_slice(),
+                            meta_json
+                        ],
+                    )
+                    .map_err(|e| e.to_string())?;
+                srv.conn
+                    .execute(
+                        "INSERT INTO t3_installations
+                         (installation_hex, account_id, frontier, chain, attached_version, attached_set_json)
+                         VALUES (?1, ?2, ?3, ?4, 0, '[]')
+                         ON CONFLICT(installation_hex) DO UPDATE SET
+                           frontier = excluded.frontier,
+                           chain = excluded.chain,
+                           attached_version = 0,
+                           attached_set_json = '[]'",
+                        params![ihex, env.actor, env.action_number as i64, next_c.as_slice()],
+                    )
+                    .map_err(|e| e.to_string())?;
+                let entry = srv
+                    .installations
+                    .entry(env.installation)
+                    .or_insert_with(|| CachedInstallation {
+                        account_id: env.actor.clone(),
+                        frontier: 0,
+                        chain: prev_chain,
+                        verdicts: BTreeMap::new(),
+                        attached_version: 0,
+                        attached_set: BTreeSet::new(),
+                        attached_digest: attached_units_digest(&[]),
+                        prev_attached_version: None,
+                        prev_attached_set: BTreeSet::new(),
+                    });
+                entry.frontier = env.action_number;
+                entry.chain = next_c;
+                entry.verdicts.insert(
+                    env.action_number,
+                    Tier3Outcome {
+                        number: env.action_number,
+                        accepted,
+                        reason: code,
+                        position: env.position,
+                        chain: next_c,
+                        written_units,
+                        server_stamps,
+                    },
+                );
+                srv.position = env.position;
+            }
+
+            // Reset attached sets & normalize frontier-0 genesis chains to `new_incarnation`!
+            for (inst_id, st) in &mut srv.installations {
+                st.attached_version = 0;
+                st.attached_set.clear();
+                st.attached_digest = attached_units_digest(&[]);
+                st.prev_attached_version = None;
+                st.prev_attached_set.clear();
+                let ihex = hex_encode(inst_id);
+                if st.frontier == 0 {
+                    st.chain = genesis_chain(inst_id, new_incarnation);
+                    srv.conn
+                        .execute(
+                            "UPDATE t3_installations SET chain = ?1, attached_version = 0, attached_set_json = '[]'
+                             WHERE installation_hex = ?2",
+                            params![st.chain.as_slice(), ihex],
+                        )
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    srv.conn
+                        .execute(
+                            "UPDATE t3_installations SET attached_version = 0, attached_set_json = '[]'
+                             WHERE installation_hex = ?1",
+                            params![ihex],
+                        )
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            let restored_d = if durability_mode == DurabilityModeFlag::Ephemeral {
+                0
+            } else {
+                srv.position
+            };
+            srv.durable_position = restored_d;
+            srv.conn
+                .execute(
+                    "UPDATE t3_meta SET incarnation = ?1, position = ?2, durable_position = ?3 WHERE id = 1",
+                    params![new_incarnation as i64, srv.position as i64, restored_d as i64],
+                )
+                .map_err(|e| e.to_string())?;
+            srv.conn
+                .execute("DELETE FROM t3_logical_log", [])
+                .map_err(|e| e.to_string())?;
+            srv.conn
+                .execute("DELETE FROM t3_commit_batches", [])
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+        if let Err(e) = replay_res {
+            let _ = srv.conn.execute_batch("ROLLBACK;");
+            return Err(e);
+        }
+        srv.conn
+            .execute_batch("COMMIT;")
+            .map_err(|e| e.to_string())?;
+        srv.publish_snapshot();
+        Ok(srv)
+    }
+
     /// Group-commits a batch of decisions inside ONE `PRAGMA synchronous = FULL` `IMMEDIATE`
     /// transaction, writing durable `t3_logical_log` + `t3_commit_batches(batch_start, batch_end)`.
     #[allow(clippy::too_many_arguments)]
     fn decide_group_commit_sql(
         &mut self,
         actor: &str,
+        installation: Installation,
         ihex: &str,
         frontier: &mut u64,
         chain: &mut Chain,
@@ -1492,15 +2132,26 @@ impl Tier3SqlServer {
                     .map_err(|e| e.to_string())?;
                 stmts += 1;
 
-                // Transactional logical log record committed atomically inside same `synchronous=FULL` tx!
+                // Transactional logical log envelope committed atomically inside same `synchronous=FULL` tx!
                 let is_erasure = matches!(
                     sub.action,
                     Tier3Action::DeleteRoot { .. } | Tier3Action::RevokeMember { .. }
                 );
+                let env = Tier3LogEnvelope {
+                    origin_incarnation: self.incarnation,
+                    position: next_pos,
+                    actor: actor.to_owned(),
+                    installation,
+                    action_number: *num,
+                    salt: sub.salt,
+                    now_ms,
+                    action_bytes: op_bytes,
+                };
+                let env_bytes = serde_json::to_vec(&env).map_err(|e| e.to_string())?;
                 self.conn
                     .execute(
                         "INSERT INTO t3_logical_log (position, is_erasure, payload) VALUES (?1, ?2, ?3)",
-                        params![next_pos as i64, i64::from(is_erasure), op_bytes.as_slice()],
+                        params![next_pos as i64, i64::from(is_erasure), env_bytes.as_slice()],
                     )
                     .map_err(|e| e.to_string())?;
                 stmts += 1;
@@ -1750,10 +2401,19 @@ impl Tier3SqlServer {
                 partition,
                 target_account,
             } => {
-                if !self.is_owner(actor, partition, now_ms) {
+                let is_service_expiry_sweep = actor == "__snapback_service__"
+                    && self
+                        .members_by_partition
+                        .get(partition)
+                        .and_then(|m| m.get(target_account))
+                        .is_some_and(|mem| mem.expires_at.is_some_and(|exp| now_ms >= exp));
+                if !is_service_expiry_sweep && !self.is_owner(actor, partition, now_ms) {
                     return Ok((false, reason::FORBIDDEN, Vec::new(), Vec::new(), None));
                 }
-                if target_account == actor && self.owner_count(partition, now_ms) <= 1 {
+                if !is_service_expiry_sweep
+                    && target_account == actor
+                    && self.owner_count(partition, now_ms) <= 1
+                {
                     return Ok((false, reason::FORBIDDEN, Vec::new(), Vec::new(), None));
                 }
                 let pk = partition.canonical_key();
@@ -2574,19 +3234,52 @@ fn query_unit_delta_on_conn(
                     }
                 }
             }
-            for dd in directory_deltas {
-                if !dd.attached {
-                    for desc in snap.expand_through_descendants(&dd.partition) {
-                        if let PartitionId::Root { group, root_id } = desc
-                            && !snap.can_read(
-                                account_id,
-                                &PartitionId::Root {
-                                    group: group.clone(),
-                                    root_id: root_id.clone(),
-                                },
-                                now_ms,
-                            )
-                        {
+            let effective_dds: Vec<DirectoryDelta> = {
+                let mut dstmt = conn
+                    .prepare_cached(
+                        "SELECT payload FROM t3_dir_log
+                         WHERE account_id = ?1 AND dir_pos > ?2
+                         ORDER BY seq ASC",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let drows = dstmt
+                    .query_map(params![account_id, base as i64], |r| r.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?;
+                let mut out = Vec::new();
+                for dr in drows {
+                    let json = dr.map_err(|e| e.to_string())?;
+                    out.push(serde_json::from_str::<DirectoryDelta>(&json).map_err(|e| e.to_string())?);
+                }
+                if out.is_empty() && !directory_deltas.is_empty() {
+                    directory_deltas.to_vec()
+                } else {
+                    out
+                }
+            };
+            for dd in &effective_dds {
+                for desc in snap.expand_through_descendants(&dd.partition) {
+                    if let PartitionId::Root { group, root_id } = desc {
+                        let pid = PartitionId::Root {
+                            group: group.clone(),
+                            root_id: root_id.clone(),
+                        };
+                        if dd.attached {
+                            if snap.can_read(account_id, &pid, now_ms) {
+                                let pk = pid.canonical_key();
+                                let val: Option<Vec<u8>> = conn
+                                    .query_row(
+                                        "SELECT value FROM t3_rows
+                                         WHERE partition_key = ?1 AND collection = ?2 AND row_key = ?3",
+                                        params![pk, group, root_id],
+                                        |r| r.get(0),
+                                    )
+                                    .optional()
+                                    .map_err(|e| e.to_string())?;
+                                if let Some(v) = val {
+                                    by_key.insert((group, root_id), Some(v));
+                                }
+                            }
+                        } else if !snap.can_read(account_id, &pid, now_ms) {
                             by_key.insert((group, root_id), None);
                         }
                     }

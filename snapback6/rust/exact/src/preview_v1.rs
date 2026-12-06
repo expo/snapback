@@ -15,7 +15,9 @@
 // @ref LLP 5000.002#d3-exact3-linking-seam-one-versioned-port-contract-two-packagings-joint-proposal-to-exact3 — binds directly onto Exact3 LLP 1203.003 port::v1_preview
 use std::collections::{BTreeMap, BTreeSet};
 
-use snapback6_core::port::{Batch, Port, PortError, Snapshot};
+use snapback6_core::port::{
+    Batch, DriverRecordWrite, Port, PortError, PublishedUnitRows, RowWriteEntry, Snapshot,
+};
 use snapback6_wire::sha256;
 
 /// Mirrors `exact_collection_api::port::v1_preview::PORT_ABI_PREVIEW_VERSION`.
@@ -685,6 +687,139 @@ impl<P: Exact3PreviewPort> Port for Exact3PreviewAdapter<P> {
         self.marked_collections.extend(opened);
         Ok(())
     }
+
+    fn pre_phase_a_cleanup(
+        &mut self,
+        row_writes: Vec<RowWriteEntry>,
+        driver_records: Vec<DriverRecordWrite>,
+    ) -> Result<(), PortError> {
+        if row_writes.is_empty() && driver_records.is_empty() {
+            return Ok(());
+        }
+        let mut deltas = Vec::with_capacity(row_writes.len());
+        for (cname, key, val) in row_writes {
+            let cid = self.collection_id(&cname);
+            let edit = match val {
+                Some(value) => Exact3DeltaEdit::Put { key, value },
+                None => Exact3DeltaEdit::Remove { key },
+            };
+            deltas.push(Exact3Delta {
+                collection: cid,
+                edit,
+            });
+        }
+        self.apply_sequenced(Exact3SourceState::Keep, deltas, driver_records)
+    }
+
+    fn detach_partition_phase_a(
+        &mut self,
+        partition_canonical_key: &str,
+        root_removal: Option<(String, String)>,
+        driver_records: Vec<DriverRecordWrite>,
+    ) -> Result<(), PortError> {
+        let mut deltas = Vec::new();
+        let eager_pfx = format!("eager:{partition_canonical_key}::");
+        let seg_pfx = format!("seg:{partition_canonical_key}:");
+        let matching_cids: Vec<CollectionId> = self
+            .collections
+            .iter()
+            .filter(|(name, _)| name.starts_with(&eager_pfx) || name.starts_with(&seg_pfx))
+            .map(|(_, &cid)| cid)
+            .collect();
+        if matching_cids.is_empty() {
+            // Partition-prefixed multi-partition collection: mark the partition prefix Hole!
+            let span = Exact3Span {
+                prefix: vec![partition_canonical_key.to_owned()],
+                lo: Exact3Cut::Low,
+                hi: Exact3Cut::High,
+            };
+            for &cid in self.collections.values() {
+                deltas.push(Exact3Delta {
+                    collection: cid,
+                    edit: Exact3DeltaEdit::MarkHole { span: span.clone() },
+                });
+            }
+        } else {
+            let span = Exact3Span::full();
+            for cid in matching_cids {
+                deltas.push(Exact3Delta {
+                    collection: cid,
+                    edit: Exact3DeltaEdit::MarkHole { span: span.clone() },
+                });
+            }
+        }
+        if let Some((root_coll, root_id)) = root_removal {
+            let root_cid = self.collection_id(&root_coll);
+            deltas.push(Exact3Delta {
+                collection: root_cid,
+                edit: Exact3DeltaEdit::Remove { key: root_id },
+            });
+        }
+        // Strictly `SourceState::Keep`: C NEVER advances during Phase-A detach!
+        self.apply_sequenced(Exact3SourceState::Keep, deltas, driver_records)
+    }
+
+    fn commit_phase_b(
+        &mut self,
+        _expected_cut: u64,
+        next_cut: u64,
+        published_unit_rows: Vec<PublishedUnitRows>,
+        delta_writes: Vec<RowWriteEntry>,
+        driver_records: Vec<DriverRecordWrite>,
+    ) -> Result<(), PortError> {
+        let mut deltas = Vec::new();
+        let mut newly_marked = BTreeSet::new();
+        for (_unit_key, rows) in published_unit_rows {
+            let mut by_cid: BTreeMap<CollectionId, Vec<(String, Vec<u8>)>> = BTreeMap::new();
+            for (cname, key, val) in rows {
+                let cid = self.collection_id(&cname);
+                by_cid.entry(cid).or_default().push((key, val));
+            }
+            for (cid, page_rows) in by_cid {
+                let ticket = self
+                    .inner
+                    .begin_page(cid, &Exact3Span::full())
+                    .map_err(PortError::Io)?;
+                deltas.push(Exact3Delta {
+                    collection: cid,
+                    edit: Exact3DeltaEdit::ReplacePage {
+                        ticket,
+                        rows: page_rows,
+                    },
+                });
+                newly_marked.insert(cid);
+            }
+        }
+        for (cname, key, val) in delta_writes {
+            let cid = self.collection_id(&cname);
+            if !self.marked_collections.contains(&cid) && newly_marked.insert(cid) {
+                deltas.push(Exact3Delta {
+                    collection: cid,
+                    edit: Exact3DeltaEdit::MarkFullLoaded,
+                });
+            }
+            let edit = match val {
+                Some(value) => Exact3DeltaEdit::Put { key, value },
+                None => Exact3DeltaEdit::Remove { key },
+            };
+            deltas.push(Exact3Delta {
+                collection: cid,
+                edit,
+            });
+        }
+        let target_pos = self.source_pos.max(next_cut);
+        self.apply_sequenced(
+            Exact3SourceState::Advance {
+                expected: self.source_pos,
+                next: target_pos,
+            },
+            deltas,
+            driver_records,
+        )?;
+        self.source_pos = target_pos;
+        self.marked_collections.extend(newly_marked);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1025,5 +1160,117 @@ mod tests {
                 .unwrap();
         assert_eq!(adapter.handshake(), Some(&base));
         assert_eq!(adapter.collection_id("solved_puzzles"), 1);
+    }
+
+    #[test]
+    fn tier3_driver_over_exact3_preview_adapter_runs_replace_page_and_phase_a_mark_hole() {
+        use snapback6_core::tier3_driver::{Tier3DriverLimits, Tier3SyncDriver, UnitCoverage};
+        use snapback6_wire::tier3_wire::{
+            DurabilityModeFlag, PartitionId, StagedPage, Tier3SyncReply, Tier3SyncResponse, UnitId,
+        };
+
+        let chat = PartitionId::Root {
+            group: "chats".into(),
+            root_id: "c1".into(),
+        };
+        let chat_u = UnitId::PartitionEager(chat.clone());
+        let roots_coll = format!("{}::chats", UnitId::AccountRoots.canonical_key());
+        let msgs_coll = format!("{}::messages", chat_u.canonical_key());
+
+        let adapter = Exact3PreviewAdapter::new(
+            ShadowSlotExact3Double::default(),
+            [(roots_coll, 10u32), (msgs_coll, 11u32)],
+        )
+        .unwrap();
+        let mut drv = Tier3SyncDriver::open_or_init(
+            adapter,
+            Tier3DriverLimits::default(),
+            1,
+            [5u8; 16],
+            "bob",
+            1,
+            1,
+        )
+        .unwrap();
+
+        let req = drv.prepare_request().unwrap();
+        drv.install_reply(
+            Tier3SyncReply::Ok(Tier3SyncResponse {
+                incarnation: 1,
+                installation: [5u8; 16],
+                base: 0,
+                position: 10,
+                durable_position: 10,
+                durability_mode: DurabilityModeFlag::SyncArchive,
+                frontier: 0,
+                chain: req.chain,
+                attached_version: 1,
+                attached_digest: req.attached_digest,
+                outcomes: Vec::new(),
+                directory_deltas: Vec::new(),
+                detached_partitions: Vec::new(),
+                unit_deltas: Vec::new(),
+                staged_pages: vec![
+                    StagedPage {
+                        unit: UnitId::AccountRoots,
+                        target_cut: 10,
+                        page_index: 0,
+                        total_pages: 1,
+                        rows: vec![("chats".into(), "c1".into(), b"Alpha".to_vec())],
+                        tombstones: Vec::new(),
+                        next_cursor: None,
+                        restart_required: false,
+                        publish: true,
+                    },
+                    StagedPage {
+                        unit: chat_u.clone(),
+                        target_cut: 10,
+                        page_index: 0,
+                        total_pages: 1,
+                        rows: vec![("messages".into(), "m1".into(), b"hello".to_vec())],
+                        tombstones: Vec::new(),
+                        next_cursor: None,
+                        restart_required: false,
+                        publish: true,
+                    },
+                ],
+                deferred_units: Vec::new(),
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(drv.port().inner().source_pos, 10);
+        assert_eq!(drv.read_unit(&chat_u, &["messages"], 100).unwrap().rows.len(), 1);
+
+        // Detach `c1`: Phase-A runs `Keep` + `MarkHole` + AccountRoots `Remove`, then Phase-B advances `source_pos` to 11!
+        drv.install_reply(
+            Tier3SyncReply::Ok(Tier3SyncResponse {
+                incarnation: 1,
+                installation: [5u8; 16],
+                base: 10,
+                position: 11,
+                durable_position: 11,
+                durability_mode: DurabilityModeFlag::SyncArchive,
+                frontier: 0,
+                chain: drv.head().frontier_chain,
+                attached_version: 2,
+                attached_digest: drv.head().attached_digest,
+                outcomes: Vec::new(),
+                directory_deltas: Vec::new(),
+                detached_partitions: vec![chat],
+                unit_deltas: Vec::new(),
+                staged_pages: Vec::new(),
+                deferred_units: Vec::new(),
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(drv.port().inner().source_pos, 11);
+        assert_eq!(
+            drv.read_unit(&chat_u, &["messages"], 100).unwrap().coverage,
+            UnitCoverage::NotAttached
+        );
+        assert!(drv.port().inner().scan_all(11).unwrap().0.is_empty());
+        assert!(drv.port().inner().scan_all(10).unwrap().0.is_empty());
     }
 }

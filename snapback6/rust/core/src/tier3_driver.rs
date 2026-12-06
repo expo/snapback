@@ -22,6 +22,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
+use snapback6_wire::row::{Operation, Row};
 use snapback6_wire::tier3_wire::{
     DurabilityModeFlag, PartitionId, Role, StagedPage, Tier3Action, Tier3Outcome, Tier3Refusal,
     Tier3SubmittedAction, Tier3SyncReply, Tier3SyncRequest, TransferCursor, UnitId,
@@ -30,9 +31,9 @@ use snapback6_wire::tier3_wire::{
 use snapback6_wire::{Chain, Digest32, Installation, Salt, genesis_chain, next_chain, reason};
 
 use crate::TerminalState;
-use crate::port::{Batch, Port, PortError, Snapshot};
+use crate::port::{Batch, DriverRecordWrite, Port, PortError, PublishedUnitRows, Snapshot};
 
-type RowWrite = (String, String, Option<Vec<u8>>);
+type PhaseADetachSpec = (String, Option<(String, String)>, Vec<DriverRecordWrite>);
 
 const REC_T3_HEAD: &str = "sb6/t3/head";
 const REC_T3_UNIT_CUT_PREFIX: &str = "sb6/t3/unit_cut/";
@@ -414,7 +415,6 @@ impl<P: Port> Tier3SyncDriver<P> {
         let mut want_attach: BTreeSet<UnitId> = read_json_set(&snap, REC_T3_WANT_ATTACH)?;
         let mut want_release: BTreeSet<UnitId> = read_json_set(&snap, REC_T3_WANT_RELEASE)?;
         let mut held = self.held_units()?;
-        let row_deletes = collect_unit_row_deletes(&snap, &unit)?;
         drop(snap);
 
         want_attach.remove(&unit);
@@ -424,27 +424,33 @@ impl<P: Port> Tier3SyncDriver<P> {
         let mut next_head = self.head.clone();
         next_head.attached_digest = attached_units_digest(&held_vec);
 
-        self.port.commit(Batch {
-            row_writes: row_deletes,
-            replace_all_rows: false,
-            driver_records: vec![
-                (unit_cut_key(&unit), None),
-                (transfer_key(&unit), None),
-                (staged_key(&unit), None),
-                (
-                    REC_T3_WANT_ATTACH.into(),
-                    Some(serde_json::to_vec(&want_attach).unwrap()),
-                ),
-                (
-                    REC_T3_WANT_RELEASE.into(),
-                    Some(serde_json::to_vec(&want_release).unwrap()),
-                ),
-                (
-                    REC_T3_HEAD.into(),
-                    Some(serde_json::to_vec(&next_head).unwrap()),
-                ),
-            ],
-        })?;
+        let records = vec![
+            (unit_cut_key(&unit), None),
+            (transfer_key(&unit), None),
+            (staged_key(&unit), None),
+            (
+                REC_T3_WANT_ATTACH.into(),
+                Some(serde_json::to_vec(&want_attach).unwrap()),
+            ),
+            (
+                REC_T3_WANT_RELEASE.into(),
+                Some(serde_json::to_vec(&want_release).unwrap()),
+            ),
+            (
+                REC_T3_HEAD.into(),
+                Some(serde_json::to_vec(&next_head).unwrap()),
+            ),
+        ];
+        if let Some(p) = unit.partition() {
+            self.port
+                .detach_partition_phase_a(&p.canonical_key(), None, records)?;
+        } else {
+            self.port.commit(Batch {
+                row_writes: Vec::new(),
+                replace_all_rows: false,
+                driver_records: records,
+            })?;
+        }
         self.head = next_head;
         Ok(())
     }
@@ -602,6 +608,28 @@ impl<P: Port> Tier3SyncDriver<P> {
         pending.sort_by_key(|p| p.number);
         for p in &pending {
             apply_local_overlay(unit, &p.action, &mut rows, Some(&mut pending_keys));
+        }
+
+        // Non-destructive read-time expiry filter for AccountRoots rows (`LLP 5000.006 §3.2`).
+        if unit == &UnitId::AccountRoots {
+            let mut expired_keys = Vec::new();
+            for (group, root_id) in rows.keys() {
+                let pid = PartitionId::Root {
+                    group: group.clone(),
+                    root_id: root_id.clone(),
+                };
+                if let Some(bytes) = snap.get_driver_record(&readership_key(&pid))? {
+                    let meta: ReadershipMeta = serde_json::from_slice(&bytes)
+                        .map_err(|e| PortError::Corrupt(e.to_string()))?;
+                    if meta.expires_at.is_some_and(|exp| now_ms >= exp) {
+                        expired_keys.push((group.clone(), root_id.clone()));
+                    }
+                }
+            }
+            for k in expired_keys {
+                rows.remove(&k);
+                pending_keys.remove(&k);
+            }
         }
 
         Ok(Tier3UnitView {
@@ -1201,7 +1229,7 @@ impl<P: Port> Tier3SyncDriver<P> {
             }
         }
 
-        // 2. Directory deltas + detached partitions (P12 atomic drop in same commit!).
+        // 2. Directory deltas + detached partitions (`LLP 5000.006 §3.2` 3-phase pipeline!).
         let mut to_detach_partitions: BTreeSet<PartitionId> =
             resp.detached_partitions.iter().cloned().collect();
         for dd in &resp.directory_deltas {
@@ -1220,8 +1248,13 @@ impl<P: Port> Tier3SyncDriver<P> {
                 to_detach_partitions.insert(dd.partition.clone());
             }
         }
+
+        // Prepare Phase-A detach-first records per revoked partition (executed BEFORE Phase-B advance!).
+        let mut phase_a_detaches: Vec<PhaseADetachSpec> = Vec::new();
+        let mut needs_pre_phase_a = false;
         for p in &to_detach_partitions {
-            driver_records.push((readership_key(p), None));
+            let mut p_records: Vec<(String, Option<Vec<u8>>)> = Vec::new();
+            p_records.push((readership_key(p), None));
             let drop_units: Vec<UnitId> = held
                 .keys()
                 .filter(|u| u.partition() == Some(p))
@@ -1229,12 +1262,26 @@ impl<P: Port> Tier3SyncDriver<P> {
                 .collect();
             for u in drop_units {
                 held.remove(&u);
-                driver_records.push((unit_cut_key(&u), None));
-                driver_records.push((transfer_key(&u), None));
-                driver_records.push((staged_key(&u), None));
-                row_writes.extend(collect_unit_row_deletes(&snap, &u)?);
+                p_records.push((unit_cut_key(&u), None));
+                p_records.push((transfer_key(&u), None));
+                p_records.push((staged_key(&u), None));
             }
             want_attach.retain(|u| u.partition() != Some(p));
+            p_records.push((
+                format!("sb6/t3/detached/{}", p.canonical_key()),
+                Some(resp.position.to_be_bytes().to_vec()),
+            ));
+            let root_removal = match p {
+                PartitionId::Root { group, root_id } => Some((
+                    scoped_collection_name(&UnitId::AccountRoots, group),
+                    root_id.clone(),
+                )),
+                _ => None,
+            };
+            if pending_by_num.values().any(|pend| action_partition(&pend.action) == Some(p)) {
+                needs_pre_phase_a = true;
+            }
+            phase_a_detaches.push((p.canonical_key(), root_removal, p_records));
         }
 
         // 3. Apply unit deltas!
@@ -1271,14 +1318,16 @@ impl<P: Port> Tier3SyncDriver<P> {
         }
 
         // 4. Apply staged pages (unpublished rows stay invisible in `sb6/t3/staged/` until `publish == true`!).
+        //    Published units are handed to `commit_phase_b` as whole unit replacements (`Replace(Page)` in Exact3!).
         let mut published_units = Vec::new();
+        let mut published_unit_rows: Vec<PublishedUnitRows> = Vec::new();
         for page in &resp.staged_pages {
             apply_staged_page_into_batch(
                 &snap,
                 page,
                 &mut held,
                 &mut want_attach,
-                &mut row_writes,
+                &mut published_unit_rows,
                 &mut driver_records,
                 &mut published_units,
             )?;
@@ -1307,6 +1356,25 @@ impl<P: Port> Tier3SyncDriver<P> {
 
         drop(snap);
 
+        // Execute strictly ordered `LLP 5000.006 §3.2` 3-phase commit pipeline:
+        // Step 0: Pre-Phase-A (`Keep <= 4 MiB`) if detaching partitions intersect pending overlays.
+        if needs_pre_phase_a {
+            self.port.pre_phase_a_cleanup(
+                Vec::new(),
+                vec![(
+                    "sb6/t3/pre_phase_a_demoted".into(),
+                    Some(resp.position.to_be_bytes().to_vec()),
+                )],
+            )?;
+        }
+        // Step 1: Phase-A detach-first (`Keep <= 4,096 B` per revoked partition, BEFORE advancing `C`!).
+        for (pkey, root_rem, p_records) in phase_a_detaches {
+            self.port
+                .detach_partition_phase_a(&pkey, root_rem, p_records)?;
+        }
+
+        // Step 2: Phase-B atomic publish + surviving deltas + `SourceState::Advance` (`C_old -> C_new`)!
+        let old_cut = self.head.cut;
         let next_head = Tier3DriverHead {
             incarnation: self.head.incarnation,
             installation: self.head.installation,
@@ -1335,11 +1403,13 @@ impl<P: Port> Tier3SyncDriver<P> {
             Some(serde_json::to_vec(&next_head).unwrap()),
         ));
 
-        self.port.commit(Batch {
+        self.port.commit_phase_b(
+            old_cut,
+            resp.position,
+            published_unit_rows,
             row_writes,
-            replace_all_rows: false,
             driver_records,
-        })?;
+        )?;
         self.head = next_head;
 
         Ok(Tier3InstallOutcome::Applied {
@@ -1358,8 +1428,8 @@ fn apply_staged_page_into_batch<S: Snapshot>(
     page: &StagedPage,
     held: &mut BTreeMap<UnitId, u64>,
     want_attach: &mut BTreeSet<UnitId>,
-    row_writes: &mut Vec<(String, String, Option<Vec<u8>>)>,
-    driver_records: &mut Vec<(String, Option<Vec<u8>>)>,
+    published_unit_rows: &mut Vec<PublishedUnitRows>,
+    driver_records: &mut Vec<DriverRecordWrite>,
     published_units: &mut Vec<UnitId>,
 ) -> Result<(), Tier3DriverError> {
     if page.restart_required {
@@ -1396,9 +1466,11 @@ fn apply_staged_page_into_batch<S: Snapshot>(
             unit_cut_key(&page.unit),
             Some(serde_json::to_vec(&(page.unit.clone(), page.target_cut)).unwrap()),
         ));
-        for ((c, k), v) in staged_rows {
-            row_writes.push((scoped_collection_name(&page.unit, &c), k, Some(v)));
-        }
+        let rows: Vec<(String, String, Vec<u8>)> = staged_rows
+            .into_iter()
+            .map(|((c, k), v)| (scoped_collection_name(&page.unit, &c), k, v))
+            .collect();
+        published_unit_rows.push((page.unit.canonical_key(), rows));
         held.insert(page.unit.clone(), page.target_cut);
         want_attach.remove(&page.unit);
         published_units.push(page.unit.clone());
@@ -1426,34 +1498,102 @@ fn apply_staged_page_into_batch<S: Snapshot>(
     Ok(())
 }
 
+fn action_partition(action: &Tier3Action) -> Option<&PartitionId> {
+    match action {
+        Tier3Action::RowWrite { partition, .. }
+        | Tier3Action::RowOp { partition, .. }
+        | Tier3Action::GrantMember { partition, .. }
+        | Tier3Action::RevokeMember { partition, .. }
+        | Tier3Action::LeavePartition { partition }
+        | Tier3Action::DeleteRoot { partition }
+        | Tier3Action::ConditionalBackfill { partition, .. } => Some(partition),
+        Tier3Action::CreateRoot { parent_partition, .. } => parent_partition.as_ref(),
+    }
+}
+
 fn apply_local_overlay(
     unit: &UnitId,
     action: &Tier3Action,
     rows: &mut BTreeMap<(String, String), Vec<u8>>,
     mut pending: Option<&mut BTreeSet<(String, String)>>,
 ) {
-    if let Tier3Action::RowWrite {
-        partition,
-        collection,
-        key,
-        value,
-    } = action
-    {
-        if unit.partition() != Some(partition) {
-            return;
-        }
-        let target = (collection.clone(), key.clone());
-        match value {
-            Some(v) => {
-                rows.insert(target.clone(), v.clone());
+    match action {
+        Tier3Action::RowWrite {
+            partition,
+            collection,
+            key,
+            value,
+        } => {
+            if unit.partition() != Some(partition) {
+                return;
             }
-            None => {
-                rows.remove(&target);
+            let target = (collection.clone(), key.clone());
+            match value {
+                Some(v) => {
+                    rows.insert(target.clone(), v.clone());
+                }
+                None => {
+                    rows.remove(&target);
+                }
+            }
+            if let Some(ref mut p) = pending {
+                p.insert(target);
             }
         }
-        if let Some(ref mut p) = pending {
-            p.insert(target);
+        Tier3Action::RowOp {
+            partition,
+            op_bytes,
+        } => {
+            if unit.partition() != Some(partition) {
+                return;
+            }
+            let Ok(op) = Operation::decode(op_bytes) else {
+                return;
+            };
+            let target = (op.collection().to_owned(), op.key().to_owned());
+            let mut cur = rows.get(&target).and_then(|b| Row::decode(b).ok());
+            if op.apply(&mut cur).is_ok() {
+                match cur {
+                    Some(r) => {
+                        rows.insert(target.clone(), r.encode());
+                    }
+                    None => {
+                        rows.remove(&target);
+                    }
+                }
+                if let Some(ref mut p) = pending {
+                    p.insert(target);
+                }
+            }
         }
+        Tier3Action::CreateRoot {
+            group,
+            root_id,
+            root_value,
+            ..
+        } => {
+            if unit != &UnitId::AccountRoots {
+                return;
+            }
+            let target = (group.clone(), root_id.clone());
+            rows.insert(target.clone(), root_value.clone());
+            if let Some(ref mut p) = pending {
+                p.insert(target);
+            }
+        }
+        Tier3Action::DeleteRoot {
+            partition: PartitionId::Root { group, root_id },
+        } => {
+            if unit != &UnitId::AccountRoots {
+                return;
+            }
+            let target = (group.clone(), root_id.clone());
+            rows.remove(&target);
+            if let Some(ref mut p) = pending {
+                p.insert(target);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1487,15 +1627,6 @@ fn read_json_set<T: for<'de> Deserialize<'de> + Ord>(
         }
         None => Ok(BTreeSet::new()),
     }
-}
-
-fn collect_unit_row_deletes<S: Snapshot>(
-    _snap: &S,
-    _unit: &UnitId,
-) -> Result<Vec<RowWrite>, Tier3DriverError> {
-    // Rows remain scoped by unit key; callers using `Exact3PreviewAdapter` also issue
-    // Phase-A `Mark(Hole)` per `LLP 5000.006 §3.1`.
-    Ok(Vec::new())
 }
 
 #[cfg(test)]
@@ -1893,5 +2024,245 @@ mod tests {
         assert_eq!(cvs[0].number, 2);
         assert!(cvs[0].prior_accepted);
         assert!(!cvs[0].new_accepted);
+    }
+
+    #[test]
+    fn phase_a_power_cut_hides_revoked_partition_before_c_advances_and_recovers_cleanly() {
+        let mut drv = Tier3SyncDriver::open_or_init(
+            MemoryPort::new(),
+            Tier3DriverLimits::default(),
+            1,
+            [7u8; 16],
+            "bob",
+            1,
+            1,
+        )
+        .unwrap();
+        let chat = PartitionId::Root {
+            group: "chats".into(),
+            root_id: "c_secret".into(),
+        };
+        let chat_u = UnitId::PartitionEager(chat.clone());
+        let req0 = drv.prepare_request().unwrap();
+        drv.install_reply(
+            Tier3SyncReply::Ok(Tier3SyncResponse {
+                incarnation: 1,
+                installation: [7u8; 16],
+                base: 0,
+                position: 5,
+                durable_position: 5,
+                durability_mode: DurabilityModeFlag::SyncArchive,
+                frontier: 0,
+                chain: req0.chain,
+                attached_version: 1,
+                attached_digest: req0.attached_digest,
+                outcomes: Vec::new(),
+                directory_deltas: Vec::new(),
+                detached_partitions: Vec::new(),
+                unit_deltas: Vec::new(),
+                staged_pages: vec![
+                    StagedPage {
+                        unit: UnitId::AccountRoots,
+                        target_cut: 5,
+                        page_index: 0,
+                        total_pages: 1,
+                        rows: vec![("chats".into(), "c_secret".into(), b"Secret".to_vec())],
+                        tombstones: Vec::new(),
+                        next_cursor: None,
+                        restart_required: false,
+                        publish: true,
+                    },
+                    StagedPage {
+                        unit: chat_u.clone(),
+                        target_cut: 5,
+                        page_index: 0,
+                        total_pages: 1,
+                        rows: vec![("msgs".into(), "m1".into(), b"classified".to_vec())],
+                        tombstones: Vec::new(),
+                        next_cursor: None,
+                        restart_required: false,
+                        publish: true,
+                    },
+                ],
+                deferred_units: Vec::new(),
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(drv.read_unit(&chat_u, &["msgs"], 100).unwrap().rows.len(), 1);
+
+        // Inject a power cut RIGHT AFTER Phase-A detach (commit N+1 succeeds, commit N+2 Phase-B fails!).
+        let mut port = drv.into_port();
+        let commits_before = port.commits;
+        port.fail_commit_on = Some(commits_before + 2);
+        let mut drv = Tier3SyncDriver::open_or_init(
+            port,
+            Tier3DriverLimits::default(),
+            1,
+            [7u8; 16],
+            "bob",
+            1,
+            1,
+        )
+        .unwrap();
+
+        let detach_reply = Tier3SyncReply::Ok(Tier3SyncResponse {
+            incarnation: 1,
+            installation: [7u8; 16],
+            base: 5,
+            position: 6,
+            durable_position: 6,
+            durability_mode: DurabilityModeFlag::SyncArchive,
+            frontier: 0,
+            chain: drv.head().frontier_chain,
+            attached_version: 2,
+            attached_digest: drv.head().attached_digest,
+            outcomes: Vec::new(),
+            directory_deltas: Vec::new(),
+            detached_partitions: vec![chat],
+            unit_deltas: Vec::new(),
+            staged_pages: Vec::new(),
+            deferred_units: Vec::new(),
+        });
+        assert!(matches!(
+            drv.install_reply(detach_reply.clone(), None),
+            Err(Tier3DriverError::Port(PortError::FaultInjected(_)))
+        ));
+
+        // Reopen after crash: Phase-A ALREADY hid `c_secret` and removed it from `AccountRoots`,
+        // while `head.cut` is STILL 5 (`SourceState::Keep`!)!
+        let port_after_crash = drv.into_port();
+        let mut reopened = Tier3SyncDriver::open_or_init(
+            port_after_crash,
+            Tier3DriverLimits::default(),
+            1,
+            [7u8; 16],
+            "bob",
+            1,
+            1,
+        )
+        .unwrap();
+        assert_eq!(reopened.head().cut, 5);
+        assert_eq!(
+            reopened.read_unit(&chat_u, &["msgs"], 100).unwrap().coverage,
+            UnitCoverage::NotAttached
+        );
+        assert!(
+            !reopened
+                .read_unit(&UnitId::AccountRoots, &["chats"], 100)
+                .unwrap()
+                .rows
+                .contains_key(&("chats".into(), "c_secret".into()))
+        );
+
+        // Replaying the exact same reply now completes Phase-B cleanly to cut = 6!
+        reopened.install_reply(detach_reply, None).unwrap();
+        assert_eq!(reopened.head().cut, 6);
+    }
+
+    #[test]
+    fn local_overlay_folds_row_op_join_and_create_delete_root() {
+        use snapback6_wire::row::{FieldValue, JoinKind};
+
+        let mut drv = Tier3SyncDriver::open_or_init(
+            MemoryPort::new(),
+            Tier3DriverLimits::default(),
+            1,
+            [8u8; 16],
+            "alice",
+            1,
+            1,
+        )
+        .unwrap();
+        let acct = PartitionId::Account("alice".into());
+        let acct_u = UnitId::PartitionEager(acct.clone());
+
+        // Attach AccountRoots at cut 0 so CreateRoot/DeleteRoot overlay is immediately visible!
+        let req0 = drv.prepare_request().unwrap();
+        drv.install_reply(
+            Tier3SyncReply::Ok(Tier3SyncResponse {
+                incarnation: 1,
+                installation: [8u8; 16],
+                base: 0,
+                position: 0,
+                durable_position: 0,
+                durability_mode: DurabilityModeFlag::Ephemeral,
+                frontier: 0,
+                chain: req0.chain,
+                attached_version: 1,
+                attached_digest: req0.attached_digest,
+                outcomes: Vec::new(),
+                directory_deltas: Vec::new(),
+                detached_partitions: Vec::new(),
+                unit_deltas: Vec::new(),
+                staged_pages: vec![StagedPage {
+                    unit: UnitId::AccountRoots,
+                    target_cut: 0,
+                    page_index: 0,
+                    total_pages: 1,
+                    rows: Vec::new(),
+                    tombstones: Vec::new(),
+                    next_cursor: None,
+                    restart_required: false,
+                    publish: true,
+                }],
+                deferred_units: Vec::new(),
+            }),
+            None,
+        )
+        .unwrap();
+
+        // 1. RowOp PutIfAbsent + Join(Max) folded locally!
+        let mut r = Row::new();
+        r.set(1, FieldValue::Int(42));
+        let op1 = Operation::PutIfAbsent {
+            collection: "scores".into(),
+            key: "lvl1".into(),
+            row: r,
+        };
+        let op2 = Operation::Join {
+            collection: "scores".into(),
+            key: "lvl1".into(),
+            joins: vec![(1, JoinKind::Max, FieldValue::Int(99))],
+        };
+        drv.act(
+            Tier3Action::RowOp {
+                partition: acct.clone(),
+                op_bytes: op1.encode(),
+            },
+            [1; 8],
+        )
+        .unwrap();
+        drv.act(
+            Tier3Action::RowOp {
+                partition: acct,
+                op_bytes: op2.encode(),
+            },
+            [2; 8],
+        )
+        .unwrap();
+        let v = drv.read_unit(&acct_u, &["scores"], 100).unwrap();
+        let raw = v.rows.get(&("scores".into(), "lvl1".into())).unwrap();
+        assert_eq!(Row::decode(raw).unwrap().get(1), Some(&FieldValue::Int(99)));
+        assert!(v.pending_keys.contains(&("scores".into(), "lvl1".into())));
+
+        // 2. CreateRoot overlays onto AccountRoots immediately!
+        drv.act(
+            Tier3Action::CreateRoot {
+                group: "chats".into(),
+                root_id: "c_local".into(),
+                parent_partition: None,
+                root_value: b"Draft Room".to_vec(),
+            },
+            [3; 8],
+        )
+        .unwrap();
+        let rv = drv
+            .read_unit(&UnitId::AccountRoots, &["chats"], 100)
+            .unwrap();
+        assert_eq!(
+            rv.rows.get(&("chats".into(), "c_local".into())),
+            Some(&b"Draft Room".to_vec())
+        );
     }
 }

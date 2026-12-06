@@ -652,14 +652,15 @@ impl ReferenceTier3Server {
                 detached_set.insert(p.clone());
             }
         }
-        // Also detect newly deleted/revoked partitions visible in AccountRoots when attached.
+        // Also detect newly deleted/revoked/expired partitions visible in AccountRoots when attached.
         if attached_set.contains(&UnitId::AccountRoots) {
             for (p, meta) in &self.partitions {
                 if let PartitionId::Root { .. } = p
-                    && meta.deleted_at_pos.is_some_and(|dp| dp > req.base)
-                    && self
+                    && let Some(mem) = self
                         .memberships
-                        .contains_key(&(p.clone(), account_id.to_owned()))
+                        .get(&(p.clone(), account_id.to_owned()))
+                    && (meta.deleted_at_pos.is_some_and(|dp| dp > req.base)
+                        || mem.expires_at.is_some_and(|exp| now_ms >= exp))
                 {
                     detached_set.insert(p.clone());
                 }
@@ -1029,8 +1030,10 @@ impl ReferenceTier3Server {
                 by_key.entry((c.clone(), k.clone())).or_insert(None);
             }
         }
-        // For AccountRoots, emit removals for partitions this viewer lost access to
-        // (via deletion, revoke, leave, or `through` ancestor revocation) with zero §8.4 leakage!
+        // For AccountRoots, emit additions for newly-granted partitions (and their `through`
+        // descendants whose root rows predate `base`!) and removals for partitions this viewer
+        // lost access to (via deletion, revoke, leave, or `through` ancestor revocation) with
+        // zero §8.4 leakage!
         if unit == &UnitId::AccountRoots {
             for (p, meta) in &self.partitions {
                 if let PartitionId::Root { group, root_id } = p
@@ -1042,15 +1045,32 @@ impl ReferenceTier3Server {
                     by_key.insert((group.clone(), root_id.clone()), None);
                 }
             }
-            for dd in directory_deltas {
-                if !dd.attached {
-                    for desc in self.expand_through_descendants(&dd.partition) {
-                        if let PartitionId::Root { group, root_id } = desc
-                            && !self.can_read(account_id, &PartitionId::Root {
-                                group: group.clone(),
-                                root_id: root_id.clone(),
-                            }, now_ms)
-                        {
+            let effective_dds: Vec<DirectoryDelta> = self
+                .dir_log
+                .iter()
+                .filter(|(pos, acct, _)| *pos > base && acct == account_id)
+                .map(|(_, _, d)| d.clone())
+                .collect();
+            let effective_dds = if effective_dds.is_empty() && !directory_deltas.is_empty() {
+                directory_deltas.to_vec()
+            } else {
+                effective_dds
+            };
+            for dd in &effective_dds {
+                for desc in self.expand_through_descendants(&dd.partition) {
+                    if let PartitionId::Root { group, root_id } = desc {
+                        let pid = PartitionId::Root {
+                            group: group.clone(),
+                            root_id: root_id.clone(),
+                        };
+                        if dd.attached {
+                            if self.can_read(account_id, &pid, now_ms)
+                                && let Some(entry) =
+                                    self.rows.get(&(pid, group.clone(), root_id.clone()))
+                            {
+                                by_key.insert((group, root_id), Some(entry.value.clone()));
+                            }
+                        } else if !self.can_read(account_id, &pid, now_ms) {
                             by_key.insert((group, root_id), None);
                         }
                     }
@@ -1059,10 +1079,14 @@ impl ReferenceTier3Server {
             for p in detached_set {
                 for desc in self.expand_through_descendants(p) {
                     if let PartitionId::Root { group, root_id } = desc
-                        && !self.can_read(account_id, &PartitionId::Root {
-                            group: group.clone(),
-                            root_id: root_id.clone(),
-                        }, now_ms)
+                        && !self.can_read(
+                            account_id,
+                            &PartitionId::Root {
+                                group: group.clone(),
+                                root_id: root_id.clone(),
+                            },
+                            now_ms,
+                        )
                     {
                         by_key.insert((group, root_id), None);
                     }

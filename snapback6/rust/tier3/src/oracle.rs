@@ -225,6 +225,17 @@ impl Tier3DeviceClient {
             apply_local_overlay(unit, &sub.action, &mut rows, Some(&mut pending_keys));
         }
 
+        // P12 non-destructive read-time expiry filter for AccountRoots rows (`LLP 5000.006 §3.2`).
+        if unit == &UnitId::AccountRoots {
+            rows.retain(|(group, root_id), _| {
+                let pid = PartitionId::Root {
+                    group: group.clone(),
+                    root_id: root_id.clone(),
+                };
+                !matches!(self.readership_expires_at.get(&pid), Some(Some(exp)) if now_ms >= *exp)
+            });
+        }
+
         UnitView {
             coverage,
             rows,

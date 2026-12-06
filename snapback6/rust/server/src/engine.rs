@@ -184,6 +184,7 @@ impl ServerEngine {
         let conn = Connection::open(sqlite_path).map_err(|e| e.to_string())?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
+             PRAGMA busy_timeout = 5000;
              PRAGMA synchronous = FULL;
              CREATE TABLE IF NOT EXISTS sb6_meta (
                  id INTEGER PRIMARY KEY CHECK (id = 1),

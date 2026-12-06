@@ -538,11 +538,12 @@ fn thousand_concurrent_parked_hint_waiters_wake_cleanly_with_compact_memory() {
             .unwrap()
             .as_nanos()
     ));
-    let cfg = UnifiedServerConfig::dev_default(
+    let mut cfg = UnifiedServerConfig::dev_default(
         tmp.join("data"),
         test_public_schema(),
         chat_tier3_schema(),
     );
+    cfg.max_hints_per_account = 2_000;
     let server = UnifiedServerHandle::start(cfg).unwrap();
     let addr = server.addr;
 
@@ -751,5 +752,486 @@ fn real_disk_synchronous_full_group_commit_and_concurrent_wal_readers_zero_tear(
     let _set: BTreeSet<u64> = BTreeSet::new();
 
     drop(server);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn unified_single_sqlite_group_commit_expiry_sweep_and_vacuum_commit_batch_restore() {
+    use snapback6_server::archive::backup_sqlite_file;
+    use snapback6_server::runtime::DirectoryCommitArchive;
+    use snapback6_tier3::sqlite::{CommitGroupLogBatch, Tier3SqlServer};
+    use snapback6_tier3::types::DurabilityModeFlag;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "sb6-unified-restore-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let data_dir = tmp.join("data");
+    let arch_dir = tmp.join("archive");
+
+    let mut cfg = UnifiedServerConfig::dev_default(
+        data_dir.clone(),
+        test_public_schema(),
+        chat_tier3_schema(),
+    );
+    cfg.durability = DurabilityMode::AsyncArchive;
+    cfg.archive_dir = Some(arch_dir.clone());
+    cfg.expiry_sweep_interval_ms = 60_000; // trigger explicitly in test
+
+    let server = UnifiedServerHandle::start(cfg).unwrap();
+    let addr = server.addr;
+
+    // 1. Prove ONE single unified SQLite file (`snapback6.sqlite`), ZERO split DB files!
+    assert!(data_dir.join("snapback6.sqlite").exists());
+    assert!(!data_dir.join("tier3.sqlite").exists());
+    assert!(!data_dir.join("store.sqlite").exists());
+    assert!(!data_dir.join("worker.sqlite").exists());
+    assert_eq!(server.db_path(), data_dir.join("snapback6.sqlite"));
+
+    // 2. Concurrent multi-client group-commit coalescing (8 simultaneous client threads)!
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let mut handles = Vec::new();
+    for i in 0..8u8 {
+        let acct = format!("user_{i}");
+        let tok = format!("tok_{i}");
+        let inst = [0x40 + i; 16];
+        server.register_bearer_session(tok.clone(), acct.clone());
+        server.register_tier3_installation(&acct, inst).unwrap();
+        let b = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            let http = Tier3HttpClient::from_addr(addr, tok);
+            let mut drv = Tier3SyncDriver::open_or_init(
+                MemoryPort::new(),
+                Tier3DriverLimits::default(),
+                1,
+                inst,
+                acct.clone(),
+                1,
+                1,
+            )
+            .unwrap();
+            drv.act(
+                Tier3Action::RowWrite {
+                    partition: PartitionId::Account(acct.clone()),
+                    collection: "notes".into(),
+                    key: format!("n_{i}"),
+                    value: Some(format!("payload-{i}").into_bytes()),
+                },
+                [i; 8],
+            )
+            .unwrap();
+            b.wait();
+            let req = drv.prepare_request().unwrap();
+            let rep = http.sync(&req).unwrap();
+            let out = drv.install_reply(rep, None).unwrap();
+            assert!(matches!(out, Tier3InstallOutcome::Applied { .. }));
+            drv
+        }));
+    }
+    let mut drivers: Vec<Tier3SyncDriver<MemoryPort>> =
+        handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(server.latest_snapshot().position, 8);
+
+    // 3. Take ONE live non-blocking `VACUUM INTO` snapshot of `snapback6.sqlite` at pos=8!
+    let backup_path = tmp.join("backup-pos8.sqlite");
+    let manifest = backup_sqlite_file(server.db_path(), &backup_path).unwrap();
+    assert!(backup_path.exists());
+    assert!(!manifest.sha256.is_empty());
+
+    // 4. Perform post-backup writes: user_0 creates chat `c_exp`, grants expiring membership to
+    //    `user_1` (expires_at = 5_000), then server runs real SQLite expiry sweep at t = 10_000!
+    let http0 = Tier3HttpClient::from_addr(addr, "tok_0");
+    let chat_p = PartitionId::Root {
+        group: "chats".into(),
+        root_id: "c_exp".into(),
+    };
+    drivers[0]
+        .act(
+            Tier3Action::CreateRoot {
+                group: "chats".into(),
+                root_id: "c_exp".into(),
+                parent_partition: None,
+                root_value: b"Ephemeral Room".to_vec(),
+            },
+            [0xA1; 8],
+        )
+        .unwrap();
+    drivers[0]
+        .act(
+            Tier3Action::GrantMember {
+                partition: chat_p.clone(),
+                target_account: "user_1".into(),
+                role: Role::Member,
+                expires_at: Some(5_000),
+            },
+            [0xA2; 8],
+        )
+        .unwrap();
+    let req0 = drivers[0].prepare_request().unwrap();
+    let rep0 = http0.sync(&req0).unwrap();
+    assert!(matches!(
+        drivers[0].install_reply(rep0, None).unwrap(),
+        Tier3InstallOutcome::Applied { .. }
+    ));
+    assert_eq!(server.latest_snapshot().position, 10);
+
+    // Trigger real SQLite expiry sweep at `now_ms = 10_000` (after expires_at = 5_000)!
+    let swept = server.sweep_expired_memberships_now(10_000).unwrap();
+    assert_eq!(swept, 1, "expired membership for user_1 MUST be removed from SQLite!");
+    assert!(!server.latest_snapshot().can_read("user_1", &chat_p, 10_000));
+    assert_eq!(server.latest_snapshot().position, 11);
+
+    // Wait for off-machine commit-group archive to reach D == 11!
+    assert!(server.wait_for_durable(11, Duration::from_secs(3)));
+    let archived = server
+        .commit_archive()
+        .unwrap()
+        .list_commit_batches(1)
+        .unwrap();
+    assert!(!archived.is_empty());
+
+    // 5. Disaster restore from `VACUUM INTO` base backup (pos 8) + commit-group archive batches (9..=11)
+    //    into a fresh DB under strictly new incarnation = 2 (`P13`)!
+    let mut commit_batches = Vec::new();
+    for (_s, _e, bytes) in &archived {
+        let (_inc, bs, be, recs) = DirectoryCommitArchive::verify_batch_object(bytes).unwrap();
+        commit_batches.push(CommitGroupLogBatch {
+            batch_start: bs,
+            batch_end: be,
+            records: recs,
+        });
+    }
+    let restored_path = tmp.join("restored-inc2.sqlite");
+    let mut restored = Tier3SqlServer::restore_from_commit_batches(
+        Some(&backup_path),
+        &restored_path,
+        chat_tier3_schema(),
+        2,
+        DurabilityModeFlag::AsyncArchive,
+        &commit_batches,
+    )
+    .unwrap();
+    assert_eq!(restored.incarnation(), 2);
+    assert_eq!(restored.position(), 11);
+    assert!(restored.stamps_snapshot().can_read("user_0", &chat_p, 10_000));
+    assert!(
+        !restored.stamps_snapshot().can_read("user_1", &chat_p, 10_000),
+        "replayed expiry sweep MUST keep user_1 revoked after restore!"
+    );
+
+    // 6. Prove `user_0` (still on incarnation=1 with a new offline write #4) reconciles via
+    //    `WrongIncarnation` chain equality against the restored inc=2 server without data loss!
+    drivers[0]
+        .act(
+            Tier3Action::RowWrite {
+                partition: chat_p.clone(),
+                collection: "messages".into(),
+                key: "after_restore".into(),
+                value: Some(b"survived!".to_vec()),
+            },
+            [0xA3; 8],
+        )
+        .unwrap();
+    let req_old_inc = drivers[0].prepare_request().unwrap();
+    let rep_wrong_inc = restored
+        .handle_sync("user_0", 12_000, &req_old_inc)
+        .unwrap();
+    let out_inc = drivers[0].install_reply(rep_wrong_inc, None).unwrap();
+    assert!(matches!(
+        out_inc,
+        Tier3InstallOutcome::ServerRestored {
+            new_incarnation: 2,
+            preserved_frontier: 3,
+            ..
+        }
+    ));
+    let req_new_inc = drivers[0].prepare_request().unwrap();
+    assert_eq!(req_new_inc.incarnation, 2);
+    let rep_ok = restored
+        .handle_sync("user_0", 12_001, &req_new_inc)
+        .unwrap();
+    assert!(matches!(
+        drivers[0].install_reply(rep_ok, None).unwrap(),
+        Tier3InstallOutcome::Applied { .. }
+    ));
+    assert_eq!(restored.position(), 12);
+
+    drop(server);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn hardening_tls_keep_alive_reuse_slowloris_timeout_429_hint_cap_and_503_conn_cap() {
+    use snapback6_online::EndpointTransport;
+    use std::io::{BufReader, Read, Write};
+    use std::net::TcpStream;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "sb6-hardening-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Plain HTTP server with strict slowloris timeout (250ms), max_hints_per_account = 2,
+    //    and max_connections = 3 -> verify keep-alive reuse, 429 hint cap, 503 conn cap, slowloris!
+    let mut cfg = UnifiedServerConfig::dev_default(
+        tmp.join("plain-data"),
+        test_public_schema(),
+        chat_tier3_schema(),
+    );
+    cfg.io_timeout_ms = 250;
+    cfg.max_hints_per_account = 2;
+    cfg.max_connections = 3;
+    let server = UnifiedServerHandle::start(cfg).unwrap();
+    let addr = server.addr;
+    server.register_bearer_session("tok-alice", "alice");
+    let inst = [0x91u8; 16];
+    server.register_tier3_installation("alice", inst).unwrap();
+
+    // 1a. Verify HTTP/1.1 keep-alive connection reuse across 5 consecutive Tier-3 `sync()` calls!
+    let client = Tier3HttpClient::from_addr(addr, "tok-alice");
+    let mut drv = Tier3SyncDriver::open_or_init(
+        MemoryPort::new(),
+        Tier3DriverLimits::default(),
+        1,
+        inst,
+        "alice",
+        1,
+        1,
+    )
+    .unwrap();
+    for i in 0..5u8 {
+        drv.act(
+            Tier3Action::RowWrite {
+                partition: PartitionId::Account("alice".into()),
+                collection: "notes".into(),
+                key: format!("ka_{i}"),
+                value: Some(vec![i]),
+            },
+            [i; 8],
+        )
+        .unwrap();
+        let req = drv.prepare_request().unwrap();
+        let rep = client.sync(&req).unwrap();
+        assert!(matches!(
+            drv.install_reply(rep, None).unwrap(),
+            Tier3InstallOutcome::Applied { .. }
+        ));
+    }
+    assert!(
+        client.transport().reused_connection_count() >= 4,
+        "EndpointTransport MUST reuse HTTP/1.1 keep-alive TCP connections (got {})!",
+        client.transport().reused_connection_count()
+    );
+    drop(client); // close pooled idle socket before testing exact connection caps
+
+    // Give server a moment to drop idle keep-alive socket after `io_timeout_ms = 250ms`.
+    thread::sleep(Duration::from_millis(320));
+
+    // 1b. Verify slowloris defense: partial HTTP headers with no `\r\n\r\n` MUST be dropped promptly!
+    {
+        let mut slow = TcpStream::connect(addr).unwrap();
+        slow.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        slow.write_all(b"GET /healthz HTTP/1.1\r\nHost: local").unwrap();
+        slow.flush().unwrap();
+        let t0 = Instant::now();
+        let mut buf = [0u8; 64];
+        let n = slow.read(&mut buf).unwrap_or(0);
+        assert_eq!(n, 0, "slowloris connection MUST be closed by io_timeout");
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "slowloris disconnect took too long: {:?}",
+            t0.elapsed()
+        );
+    }
+
+    // 1c. Verify per-account `/v1/hint` waiter cap (`max_hints_per_account = 2` -> 3rd gets HTTP 429)
+    //     AND global connection cap (`max_connections = 3` -> 4th concurrent socket gets HTTP 503)!
+    {
+        let open_hint_socket = || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let req = "GET /v1/hint?after=999&timeout_ms=5000 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok-alice\r\nConnection: close\r\n\r\n";
+            s.write_all(req.as_bytes()).unwrap();
+            s.flush().unwrap();
+            s
+        };
+        let _h1 = open_hint_socket();
+        let _h2 = open_hint_socket();
+        let t_wait = Instant::now();
+        while server.hint_broker().parked_waiters() < 2 && t_wait.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(server.hint_broker().parked_waiters(), 2);
+
+        // 3rd hint for same account -> HTTP 429 Too Many Requests!
+        let mut h3 = open_hint_socket();
+        let mut resp3 = String::new();
+        let _ = h3.read_to_string(&mut resp3);
+        assert!(
+            resp3.starts_with("HTTP/1.1 429 "),
+            "3rd hint waiter MUST get 429 Too Many Requests, got: {resp3}"
+        );
+
+        // Hold a 3rd raw socket open (consuming all 3 `max_connections` slots) -> 4th gets HTTP 503!
+        let _raw3 = TcpStream::connect(addr).unwrap();
+        thread::sleep(Duration::from_millis(30));
+        let mut over = TcpStream::connect(addr).unwrap();
+        over.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let _ = over.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        let mut resp4 = String::new();
+        let _ = over.read_to_string(&mut resp4);
+        assert!(
+            resp4.starts_with("HTTP/1.1 503 "),
+            "connection beyond max_connections MUST get 503 Service Unavailable, got: {resp4}"
+        );
+    }
+    drop(server);
+
+    // 2. Real `rustls` HTTPS on `UnifiedServerHandle` using ephemeral OpenSSL test CA + leaf cert!
+    let ca_key_path = tmp.join("test-ca-key.pem");
+    let ca_cert_path = tmp.join("test-ca-cert.pem");
+    let leaf_key_path = tmp.join("localhost-key.pem");
+    let leaf_csr_path = tmp.join("localhost.csr");
+    let leaf_cert_path = tmp.join("localhost-cert.pem");
+    let ext_path = tmp.join("leaf.ext");
+    std::fs::write(
+        &ext_path,
+        "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n",
+    )
+    .unwrap();
+    let run_ossl = |args: &[&str]| {
+        let out = std::process::Command::new("openssl")
+            .args(args)
+            .output()
+            .expect("openssl available for ephemeral TLS cert test");
+        assert!(
+            out.status.success(),
+            "openssl {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_ossl(&[
+        "req",
+        "-x509",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:prime256v1",
+        "-nodes",
+        "-keyout",
+        ca_key_path.to_str().unwrap(),
+        "-out",
+        ca_cert_path.to_str().unwrap(),
+        "-subj",
+        "/CN=Snapback6TestCA",
+        "-addext",
+        "basicConstraints=critical,CA:TRUE",
+        "-days",
+        "1",
+    ]);
+    run_ossl(&[
+        "req",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:prime256v1",
+        "-nodes",
+        "-keyout",
+        leaf_key_path.to_str().unwrap(),
+        "-out",
+        leaf_csr_path.to_str().unwrap(),
+        "-subj",
+        "/CN=localhost",
+    ]);
+    run_ossl(&[
+        "x509",
+        "-req",
+        "-in",
+        leaf_csr_path.to_str().unwrap(),
+        "-CA",
+        ca_cert_path.to_str().unwrap(),
+        "-CAkey",
+        ca_key_path.to_str().unwrap(),
+        "-CAcreateserial",
+        "-out",
+        leaf_cert_path.to_str().unwrap(),
+        "-days",
+        "1",
+        "-extfile",
+        ext_path.to_str().unwrap(),
+    ]);
+    let ca_cert_pem = std::fs::read(&ca_cert_path).unwrap();
+    let cert_pem = std::fs::read(&leaf_cert_path).unwrap();
+    let key_pem = std::fs::read(&leaf_key_path).unwrap();
+    let mut ca_reader = BufReader::new(ca_cert_pem.as_slice());
+    let cert_ders: Vec<Vec<u8>> = rustls_pemfile::certs(&mut ca_reader)
+        .map(|r| r.unwrap().to_vec())
+        .collect();
+
+    let mut tls_cfg = UnifiedServerConfig::dev_default(
+        tmp.join("tls-data"),
+        test_public_schema(),
+        chat_tier3_schema(),
+    );
+    tls_cfg.tls_cert_pem = Some(cert_pem);
+    tls_cfg.tls_key_pem = Some(key_pem);
+    let tls_server = UnifiedServerHandle::start(tls_cfg).unwrap();
+    tls_server.register_bearer_session("tok-tls", "alice");
+    let tls_inst = [0x92u8; 16];
+    tls_server
+        .register_tier3_installation("alice", tls_inst)
+        .unwrap();
+
+    let https_url = format!("https://localhost:{}", tls_server.addr.port());
+    let tls_transport = EndpointTransport::from_url(&https_url)
+        .unwrap()
+        .with_extra_root_certs(&cert_ders)
+        .unwrap();
+    assert!(tls_transport.is_https());
+
+    // Verify GET /healthz over real rustls HTTPS!
+    let hz = tls_transport.request("GET", "/healthz", &[], b"").unwrap();
+    assert_eq!(hz.status, 200);
+    assert!(String::from_utf8_lossy(&hz.body).contains("\"ok\":true"));
+
+    // Verify binary Tier-3 `POST /v1/sync` over real rustls HTTPS!
+    let tls_client = Tier3HttpClient::new(tls_transport, "tok-tls");
+    let mut tls_drv = Tier3SyncDriver::open_or_init(
+        MemoryPort::new(),
+        Tier3DriverLimits::default(),
+        1,
+        tls_inst,
+        "alice",
+        1,
+        1,
+    )
+    .unwrap();
+    tls_drv
+        .act(
+            Tier3Action::RowWrite {
+                partition: PartitionId::Account("alice".into()),
+                collection: "notes".into(),
+                key: "over_tls".into(),
+                value: Some(b"encrypted-in-flight".to_vec()),
+            },
+            [0x77; 8],
+        )
+        .unwrap();
+    let req = tls_drv.prepare_request().unwrap();
+    let rep = tls_client.sync(&req).unwrap();
+    assert!(matches!(
+        tls_drv.install_reply(rep, None).unwrap(),
+        Tier3InstallOutcome::Applied { cut: 1, .. }
+    ));
+
+    drop(tls_server);
     let _ = std::fs::remove_dir_all(&tmp);
 }

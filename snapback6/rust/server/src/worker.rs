@@ -75,6 +75,7 @@ impl WorkerStore {
     fn init(conn: Connection) -> Result<Self, String> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
+             PRAGMA busy_timeout = 5000;
              PRAGMA synchronous = FULL;
              CREATE TABLE IF NOT EXISTS sb6_effects (
                  effect_id TEXT PRIMARY KEY,

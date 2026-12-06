@@ -8,5 +8,6 @@
 
 pub mod oracle;
 pub mod reference;
+pub mod sim;
 pub mod sqlite;
 pub mod types;
