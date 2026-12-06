@@ -28,6 +28,46 @@ pub type SourceId = u32;
 pub type RecordList = Vec<(Vec<u8>, Vec<u8>)>;
 pub type ScanRows = Vec<(String, Vec<u8>)>;
 
+/// Mirrors Exact3 `LLP 1203.004` D1's dual 256-bit SHA-256 schema identity handshake
+/// (`logical_digest` independent of field declaration order vs. positional `storage_layout_digest`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Exact3SchemaHandshake {
+    pub source: SourceId,
+    pub logical_digest: [u8; 32],
+    pub storage_layout_digest: [u8; 32],
+    pub collections: BTreeMap<String, CollectionId>,
+}
+
+impl Exact3SchemaHandshake {
+    /// Checks whether a peer/backend handshake matches both logical wire compatibility and
+    /// positional local storage layout.
+    pub fn check_peer(&self, peer: &Exact3SchemaHandshake) -> Result<(), PortError> {
+        if self.source != peer.source {
+            return Err(PortError::Corrupt(format!(
+                "source mismatch: expected {}, got {}",
+                self.source, peer.source
+            )));
+        }
+        if self.logical_digest != peer.logical_digest {
+            return Err(PortError::Corrupt(
+                "Exact3 D1 logical_digest mismatch between host and Tier-3 driver".into(),
+            ));
+        }
+        if self.storage_layout_digest != peer.storage_layout_digest {
+            return Err(PortError::Corrupt(
+                "Exact3 D1 storage_layout_digest mismatch (positional Row layout changed)".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Byte-framed transport abstraction for exercising Exact3's `SourcePort::dispatch_wire`
+/// (`LLP 1203.004` D5 qualification mileage).
+pub trait Exact3WireTransport {
+    fn dispatch_wire(&mut self, request_bytes: &[u8]) -> Result<Vec<u8>, String>;
+}
+
 /// Deterministic non-zero `u32` collection id derived from a Snapback 6 collection name,
 /// unless overridden by an explicit Exact3 descriptor manifest mapping.
 pub fn default_collection_id(name: &str) -> CollectionId {
@@ -111,6 +151,7 @@ pub trait Exact3PreviewPort {
 pub struct Exact3PreviewAdapter<P: Exact3PreviewPort> {
     inner: P,
     collections: BTreeMap<String, CollectionId>,
+    handshake: Option<Exact3SchemaHandshake>,
     marked_collections: BTreeSet<CollectionId>,
     next_seq: u64,
     source_pos: u64,
@@ -122,6 +163,21 @@ impl<P: Exact3PreviewPort> Exact3PreviewAdapter<P> {
     pub fn new(
         inner: P,
         collections: impl IntoIterator<Item = (String, CollectionId)>,
+    ) -> Result<Self, PortError> {
+        Self::new_with_handshake(inner, collections, None)
+    }
+
+    /// Constructs an adapter bound to an Exact3 `LLP 1203.004` D1 [`Exact3SchemaHandshake`],
+    /// deriving the collection name-to-id map directly from the handshake.
+    pub fn from_handshake(inner: P, handshake: Exact3SchemaHandshake) -> Result<Self, PortError> {
+        let collections = handshake.collections.clone();
+        Self::new_with_handshake(inner, collections, Some(handshake))
+    }
+
+    fn new_with_handshake(
+        inner: P,
+        collections: impl IntoIterator<Item = (String, CollectionId)>,
+        handshake: Option<Exact3SchemaHandshake>,
     ) -> Result<Self, PortError> {
         if inner.preview_abi_version() != EXACT3_PORT_ABI_PREVIEW_VERSION {
             return Err(PortError::Corrupt(format!(
@@ -142,12 +198,17 @@ impl<P: Exact3PreviewPort> Exact3PreviewAdapter<P> {
         Ok(Self {
             inner,
             collections,
+            handshake,
             marked_collections: BTreeSet::new(),
             next_seq: head_seq + 1,
             source_pos,
             next_stage_id: max_open_stage + 1,
             active_stage: None,
         })
+    }
+
+    pub fn handshake(&self) -> Option<&Exact3SchemaHandshake> {
+        self.handshake.as_ref()
     }
 
     pub fn register_collection(&mut self, name: impl Into<String>, id: CollectionId) {
@@ -800,5 +861,34 @@ mod tests {
         let view = driver.view_collection("solved_puzzles").unwrap();
         assert!(view.contains_key("fox:1"));
         assert!(view.contains_key("owl:9"));
+    }
+
+    #[test]
+    fn schema_handshake_detects_source_logical_and_storage_layout_drift() {
+        let base = Exact3SchemaHandshake {
+            source: 10,
+            logical_digest: [0xAA; 32],
+            storage_layout_digest: [0xBB; 32],
+            collections: BTreeMap::from([("solved_puzzles".into(), 1)]),
+        };
+        assert!(base.check_peer(&base).is_ok());
+
+        let mut wrong_source = base.clone();
+        wrong_source.source = 11;
+        assert!(base.check_peer(&wrong_source).is_err());
+
+        let mut wrong_logical = base.clone();
+        wrong_logical.logical_digest[0] ^= 1;
+        assert!(base.check_peer(&wrong_logical).is_err());
+
+        let mut wrong_storage = base.clone();
+        wrong_storage.storage_layout_digest[0] ^= 1;
+        assert!(base.check_peer(&wrong_storage).is_err());
+
+        let adapter =
+            Exact3PreviewAdapter::from_handshake(ShadowSlotExact3Double::default(), base.clone())
+                .unwrap();
+        assert_eq!(adapter.handshake(), Some(&base));
+        assert_eq!(adapter.collection_id("solved_puzzles"), 1);
     }
 }
