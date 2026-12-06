@@ -42,6 +42,11 @@ its LLPs are numbered 4000 and up. Nothing below this line about gates,
 inventories, bootstraps or proofs applies there. Snapback 4's gates do not
 apply inside that fence except the inherited wasm budget.
 
+**Working on Snapback 6?** Snapback 6 moved to its own canonical repository at
+<https://github.com/expo/snapback6> (migrated from `expo/snapback@304f68bffc`).
+Do **not** commit Snapback 6 code under `snapback6/` here; work in
+`expo/snapback6` instead (see [`snapback6/README.md`](./snapback6/README.md)).
+
 This project uses **Linked Literate Programming (LLP)**. The upstream LLP
 workflow is maintained at <https://github.com/ccheever/llp>; this repository
 keeps its own LLP corpus under [`llp/`](./llp/).
