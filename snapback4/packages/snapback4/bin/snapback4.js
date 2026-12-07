@@ -49,6 +49,26 @@ if (process.argv[2] === "day2-check") {
     printProofReport("serve-check", report, presentation); process.exitCode = report.commandCode !== undefined && report.commandCode !== 0 ? report.commandCode : report.ok ? 0 : 1;
   } catch (error) { if (process.argv.includes("--json")) console.log(JSON.stringify({ok:false,denied:{code:"E_SERVE_CHECK",message:error.message}})); else console.error(`E_SERVE_CHECK: ${error.message}`); process.exitCode = 2; }
 } else {
+// `snapback4 <verb> --hosted`: the backend hosted by Expo. The verbs are the local ones (deploy, releases,
+// rollback) plus the hosted-only ones; the work is done by the control plane, not by the binary here,
+// which deploy resolves for the local check before an upload (the other verbs need no platform package).
+// @ref LLP 3000.044#1 — one CLI, the Expo login.
+if (process.argv.includes("--hosted")) {
+  const { runHosted } = await import("./hosted.js");
+  try { process.exitCode = await runHosted(process.argv.slice(2).filter(arg => arg !== "--hosted"), resolveBinary); }
+  catch (error) {
+    // The control plane's answers get a stable code and a way out, like the local CLI's E_* messages.
+    const code = { 409: "E_BUSY", 404: "E_NOT_FOUND", 503: "E_CAPACITY", 403: "E_FORBIDDEN" }[error.status];
+    const hint = { E_BUSY: "follow it with `snapback4 status --hosted`, then retry",
+      E_NOT_FOUND: "deploy first (`snapback4 deploy --hosted`), or check --app-id and --env",
+      E_CAPACITY: "the region has no room for a new app right now: retry later",
+      E_FORBIDDEN: "this Expo session cannot act on that app or environment: `snapback4 whoami --hosted`" }[code];
+    console.error(error.message.startsWith("E_") ? error.message : `${code ?? "E_HOSTED"}: ${error.message}${hint ? `\n  rewrite: ${hint}` : ""}`);
+    process.exitCode = 1;
+  }
+  process.exit();
+}
+
 let binary;
 try { binary = resolveBinary(); }
 catch (error) { console.error(error.message); process.exit(2); }
