@@ -174,9 +174,8 @@ project-local skill discovery path:
 - OpenCode: `.opencode/skills`
 
 The aggregate entries are symlinks into `vendor/llp`, `vendor/cdcstack`
-(`orchestrate`, and `panel`: four blind model families, one pass, for hard
-directional decisions and RFC/LLP refinement — use it instead of
-`llp-super-refine` in almost every case), and `vendor/ccheever-skills`. Run `scripts/sync-agent-skills` after pulling upstream
+(`panel`: three blind model families, one pass, for hard directional
+decisions and RFC/LLP refinement — use it instead of `llp-super-refine`), and `vendor/ccheever-skills`. Run `scripts/sync-agent-skills` after pulling upstream
 skill changes; this repo also uses tracked Git hooks in `.githooks/` to refresh
 them after normal checkout/merge operations in this local clone.
 
