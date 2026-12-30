@@ -72,11 +72,9 @@ for dir in vendor/llp/skills/*/; do
   [ -f "$dir/SKILL.md" ] || continue
   link "../vendor/llp/skills/$skill" "skills/$skill"
 done
-# cdcstack ships its own repository guidance (style) alongside the
-# working-posture skills; only the latter apply here, so this is a list.
-for skill in orchestrate panel; do
-  link "../vendor/cdcstack/skills/$skill" "skills/$skill"
-done
+# cdcstack ships its own repository guidance (style) alongside the panel; only
+# the panel applies here.
+link "../vendor/cdcstack/skills/panel" "skills/panel"
 link "../vendor/ccheever-skills/cdc-linear-do" "skills/cdc-linear-do"
 
 link ../skills .agents/skills
